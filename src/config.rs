@@ -287,6 +287,9 @@ pub struct Settings {
     /// Draw the visualisers that can in colours that flow along them. Off: in
     /// the theme's one colour.
     pub visual_gradient: bool,
+    /// Let the styles drawn around the cover (Ring, Spokes, Halo) turn slowly
+    /// while music plays. Off: they stand upright.
+    pub visual_rotate: bool,
     /// Behind the visualiser: the cover, blurred. Read it with `backdrop`.
     pub visual_backdrop: Option<bool>,
     /// Where the cover and the lyrics stand in the visualiser.
@@ -326,6 +329,7 @@ impl Default for Settings {
             visual_lyrics: true,
             visual_translation: false,
             visual_gradient: true,
+            visual_rotate: false,
             visual_backdrop: None,
             visual_layout: VisualLayout::default(),
             lyrics_size: LyricsSize::Medium,
@@ -522,6 +526,16 @@ mod tests {
         let off = Settings { visual_gradient: false, ..Settings::default() };
         let read: Settings = serde_json::from_str(&serde_json::to_string(&off).unwrap()).unwrap();
         assert!(!read.visual_gradient);
+    }
+
+    #[test]
+    fn the_ring_styles_stand_still_until_told_to_turn() {
+        assert!(!Settings::default().visual_rotate);
+        let before: Settings = serde_json::from_str(r#"{"visualizer":"ring"}"#).unwrap();
+        assert!(!before.visual_rotate, "settings saved before this choice existed");
+        let on = Settings { visual_rotate: true, ..Settings::default() };
+        let read: Settings = serde_json::from_str(&serde_json::to_string(&on).unwrap()).unwrap();
+        assert!(read.visual_rotate);
     }
 
     #[test]

@@ -650,7 +650,8 @@ pub struct Shell {
     analyzer: crate::visualizer::Analyzer,
     /// When the visualiser last advanced, to know how much time a frame covers.
     visual_frame: std::time::Instant,
-    /// How far the circular visualisers have turned, in radians.
+    /// How far the circular visualisers turn when rotation is on, in radians.
+    /// It moves on either way: the backdrop drifts by it too.
     visual_turn: f32,
     /// The main colours of the playing track's cover, and the loop the
     /// visualiser and the progress bar flow through. `flow_key` is what that was last made from:
@@ -4866,7 +4867,8 @@ impl Shell {
                 levels: if style == Visualizer::Wave { waves.clone() } else { sample.clone() },
                 motion: Motion::sample(style),
                 ink: self.visual_ink(style, p),
-                turn: 0.4,
+                // A little way round, as it would be caught while turning.
+                turn: ring_turn(self.settings.visual_rotate, 0.4),
                 p,
             };
             let radius = PICTURE.1 * 0.84 * drawing.cover_radius();
@@ -5096,6 +5098,14 @@ impl Shell {
                 cx,
             ))
             .child(switch(
+                "visual-rotate",
+                "Rotation",
+                settings.visual_rotate,
+                is_ring(style),
+                |settings, on| settings.visual_rotate = on,
+                cx,
+            ))
+            .child(switch(
                 "visual-logo",
                 "sympHH mark",
                 settings.visual_logo,
@@ -5211,7 +5221,7 @@ impl Shell {
             levels,
             motion: self.visual_motion(style),
             ink: self.visual_ink(style, p),
-            turn: self.visual_turn,
+            turn: ring_turn(self.settings.visual_rotate, self.visual_turn),
             p,
         };
         let ring = is_ring(style);
@@ -7635,8 +7645,9 @@ impl Render for Shell {
                     *peak = (*peak * fade).max(loudest);
                 }
             }
-            // The ring turns while music plays: a full turn about every 50 seconds,
-            // a little quicker when the music is loud.
+            // Time moves on while music plays, a little quicker when it is loud.
+            // The backdrop drifts by it, and with rotation switched on the ring
+            // styles turn by it: a full turn about every 50 seconds.
             if self.playing {
                 let energy = self.levels.iter().sum::<f32>() / self.levels.len().max(1) as f32;
                 self.visual_turn = (self.visual_turn + seconds.min(0.1) * (0.08 + 0.25 * energy)) % std::f32::consts::TAU;
@@ -8002,6 +8013,13 @@ impl Ink {
     }
 }
 
+/// How far the styles drawn around the cover are turned: by `turn` when
+/// rotation is switched on, and not at all otherwise, which leaves them
+/// upright and the same on both sides.
+fn ring_turn(rotate: bool, turn: f32) -> f32 {
+    if rotate { turn } else { 0. }
+}
+
 /// Draw one of the drawn (non-ASCII) visualiser styles into `bounds`.
 fn paint_visualizer(
     style: Visualizer,
@@ -8080,7 +8098,7 @@ fn paint_visualizer(
             // Quiet detail is lifted so the ring is never a bare circle.
             let lift = |level: f32| level.powf(0.7);
             let spot = |i: usize, r: f32| {
-                let angle = std::f32::consts::TAU * i as f32 / total as f32 - std::f32::consts::FRAC_PI_2 + turn;
+                let angle = drawing::angle_at(i, total, turn);
                 at(cx + r * angle.cos(), cy + r * angle.sin())
             };
             if style == Visualizer::Ring {
@@ -8130,7 +8148,7 @@ struct Drawing {
     levels: Vec<f32>,
     motion: Motion,
     ink: Ink,
-    /// How far the ring has turned.
+    /// How far the styles drawn around the cover have turned, in radians.
     turn: f32,
     p: Palette,
 }
@@ -8147,7 +8165,7 @@ impl Drawing {
         let Self { style, levels, motion, ink, turn, p } = self;
         let radius = f32::from(bounds.size.width.min(bounds.size.height)) * self.cover_radius();
         match motion {
-            Motion::Halo(past) => drawing::paint_halo(past, bounds, radius, ink, *p, window),
+            Motion::Halo(past) => drawing::paint_halo(past, bounds, radius, *turn, ink, *p, window),
             Motion::Ridges { past, part, number } => {
                 drawing::paint_ridges(levels, (past, *part, *number), bounds, ink, *p, window)
             }
@@ -8557,7 +8575,7 @@ mod tests {
     // Not `super::*`: GPUI has a `test` attribute of its own.
     use super::{
         Duration, HashMap, HashSet, Library, Locator, PathBuf, PlaylistInfo, QUIET_ENERGY, ServerPlaylists, SourceArtist,
-        SourceConfig, Status, Thinned, Track, TrackKey, album_tracks, all_read, covers_in_use,
+        SourceConfig, Status, Thinned, Track, TrackKey, album_tracks, all_read, covers_in_use, ring_turn,
         artist_tracks, colour_pieces, drifted, held_tracks, mixed, no_rows_text, seek_redraw, server_playlist_detail, thin_out,
         unknown_tracks, wanted_pictures,
     };
@@ -8704,6 +8722,12 @@ mod tests {
         let titles: Vec<&str> =
             held_tracks(&after, &keys).into_iter().map(|i| after.tracks[i].title.as_str()).collect();
         assert_eq!(titles, ["1", "2", "2", "3"]);
+    }
+
+    #[test]
+    fn the_ring_stands_upright_unless_rotation_is_on() {
+        assert_eq!(ring_turn(false, 1.2), 0.);
+        assert_eq!(ring_turn(true, 1.2), 1.2);
     }
 
     #[test]

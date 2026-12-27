@@ -66,9 +66,25 @@ fn plain(bounds: Bounds<Pixels>) -> (f32, f32, f32, f32) {
     (bounds.origin.x.into(), bounds.origin.y.into(), bounds.size.width.into(), bounds.size.height.into())
 }
 
+/// The direction, in radians, of point `i` of `total` set evenly around a
+/// circle: the first straight up, the rest clockwise, all of them `turn`
+/// further round.
+pub fn angle_at(i: usize, total: usize, turn: f32) -> f32 {
+    std::f32::consts::TAU * i as f32 / total.max(1) as f32 - std::f32::consts::FRAC_PI_2 + turn
+}
+
 /// Closed shapes behind the cover, each showing the sound a moment later than
-/// the one in front of it, so that a beat bursts out in colours.
-pub fn paint_halo(past: &[Vec<f32>], bounds: Bounds<Pixels>, radius: f32, ink: &Ink, p: Palette, window: &mut Window) {
+/// the one in front of it, so that a beat bursts out in colours. `turn` is
+/// how far round they have turned, in radians.
+pub fn paint_halo(
+    past: &[Vec<f32>],
+    bounds: Bounds<Pixels>,
+    radius: f32,
+    turn: f32,
+    ink: &Ink,
+    p: Palette,
+    window: &mut Window,
+) {
     // How far each layer looks to its sides; the later ones are rounder.
     const SOFT: [usize; HALO_LAYERS] = [1, 2, 2, 3, 4, 5];
     let (left, top, width, height) = plain(bounds);
@@ -79,13 +95,12 @@ pub fn paint_halo(past: &[Vec<f32>], bounds: Bounds<Pixels>, radius: f32, ink: &
         let k = layer as f32;
         let Some(levels) = past.get(layer * HALO_LAG).or(past.last()) else { return };
         let around = halo(levels, SOFT[layer]);
-        let total = around.len() as f32;
         let mut shape = PathBuilder::fill();
         for (i, level) in around.iter().enumerate() {
             // A sliver of every colour shows even when the sound stands still.
             let rise = (0.035 * k + (0.62 + 0.075 * k) * level.powf(1.1)).min(1.);
             let r = radius + rim + reach * rise;
-            let angle = std::f32::consts::TAU * i as f32 / total - std::f32::consts::FRAC_PI_2;
+            let angle = angle_at(i, around.len(), turn);
             let to = at(cx + r * angle.cos(), cy + r * angle.sin());
             if i == 0 { shape.move_to(to) } else { shape.line_to(to) }
         }
@@ -286,5 +301,20 @@ pub fn paint_ascii(style: Visualizer, levels: &[f32], bounds: Bounds<Pixels>, in
                 _ => {}
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    // Not `super::*`: GPUI has a `test` attribute of its own.
+    use super::angle_at;
+
+    #[test]
+    fn a_ring_starts_at_the_top_and_turns_by_what_it_is_given() {
+        use std::f32::consts::{FRAC_PI_2, TAU};
+        assert_eq!(angle_at(0, 8, 0.), -FRAC_PI_2, "straight up");
+        assert!(angle_at(2, 8, 0.).abs() < 1e-6, "a quarter of the way round points right");
+        assert!((angle_at(0, 8, 0.5) - (0.5 - FRAC_PI_2)).abs() < 1e-6);
+        assert!((angle_at(8, 8, 0.) - angle_at(0, 8, 0.) - TAU).abs() < 1e-5, "once round");
     }
 }
