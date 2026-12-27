@@ -123,13 +123,14 @@ const ABOUT_SERVICES: [(&str, &str, &str); 6] = [
 ];
 
 /// The software, data and fonts inside sympHH.
-const ABOUT_BUILT_WITH: [(&str, &str, &str); 13] = [
+const ABOUT_BUILT_WITH: [(&str, &str, &str); 14] = [
     ("GPUI", "The interface framework from the Zed editor.", "https://github.com/zed-industries/gpui"),
     ("GPUI Kit", "Buttons, sliders, menus and the rest of the widgets, from Longbridge.", "https://github.com/longbridge/gpui-kit"),
     ("Lucide", "The icons.", "https://lucide.dev"),
     ("rodio and Symphonia", "Decoding and playing audio.", "https://github.com/RustAudio/rodio"),
     ("Lofty", "Reading tags and embedded covers from music files.", "https://github.com/Serial-ATA/lofty-rs"),
     ("Lindera and IPADIC", "Splitting Japanese into words and finding their readings, with the IPA dictionary.", "https://github.com/lindera/lindera"),
+    ("SudachiDict", "A larger dictionary for Japanese readings, from Works Applications.", "https://github.com/WorksApplications/SudachiDict"),
     ("pinyin", "Readings for Chinese lyrics.", "https://github.com/mozillazg/rust-pinyin"),
     ("material-colors", "Material You colour schemes from an album cover.", "https://github.com/Aiving/material-colors"),
     ("souvlaki", "Media keys and desktop media controls.", "https://github.com/Sinono3/souvlaki"),
@@ -515,6 +516,37 @@ struct DictionaryDownload {
     running: bool,
     /// Why it failed, once it has.
     failed: Option<String>,
+}
+
+/// Where a dictionary stands, as its row in Settings shows it.
+#[derive(Debug, PartialEq)]
+enum DictionaryRow {
+    Missing,
+    /// Being downloaded, so many percent done.
+    Downloading(u8),
+    /// Its download failed, for this reason.
+    Failed(String),
+    Installed,
+    InUse,
+}
+
+fn dictionary_row(
+    dictionary: Dictionary,
+    in_use: Option<Dictionary>,
+    installed: bool,
+    download: Option<&DictionaryDownload>,
+) -> DictionaryRow {
+    match download {
+        Some(download) if download.running => {
+            let got = download.got.load(std::sync::atomic::Ordering::Relaxed);
+            // The last percent is the unpacking.
+            DictionaryRow::Downloading((got * 100 / dictionary.pin().bytes.max(1)).min(99) as u8)
+        }
+        _ if installed && in_use == Some(dictionary) => DictionaryRow::InUse,
+        _ if installed => DictionaryRow::Installed,
+        Some(DictionaryDownload { failed: Some(reason), .. }) => DictionaryRow::Failed(reason.clone()),
+        _ => DictionaryRow::Missing,
+    }
 }
 
 /// Whether to start downloading a dictionary: not when it is here already,
@@ -2203,6 +2235,66 @@ impl Shell {
         // Its files go once reading has moved to the one in use now.
         self.read_with_dictionary(Some(dictionary), cx);
         cx.notify();
+    }
+
+    /// Settings: the dictionaries Japanese lyrics can be read with, one row
+    /// each, and a row for reading with none.
+    fn dictionary_rows(&self, card: Div, p: Palette, cx: &mut Context<Self>) -> Div {
+        let in_use = self.settings.japanese_dictionary;
+        let root = dictionary::root().ok();
+        let button = |id: &'static str, label: &'static str| {
+            Button::new(id).ghost().rounded(ButtonRounded::Size(px(20.))).label(label)
+        };
+        let said = |text: String| div().flex_none().text_sm().text_color(p.on_surface_variant).child(text);
+        let none = match in_use {
+            None => said("In use".into()).into_any_element(),
+            Some(_) => button("dictionary-none", "Use")
+                .on_click(cx.listener(|this, _, _, cx| this.use_dictionary(None, cx)))
+                .into_any_element(),
+        };
+        let mut rows = card.child(setting_row(
+            "No dictionary",
+            "Kana are still read. Kanji stay as they are, without furigana.",
+            none,
+            p,
+        ));
+        for dictionary in Dictionary::ALL {
+            let installed = root.as_ref().is_some_and(|root| dictionary::is_installed(root, dictionary));
+            let state = dictionary_row(dictionary, in_use, installed, self.dictionary_downloads.get(&dictionary));
+            let (first, second) = match dictionary {
+                Dictionary::Ipadic => ("dictionary-ipadic", "dictionary-ipadic-remove"),
+                Dictionary::Sudachi => ("dictionary-sudachi", "dictionary-sudachi-remove"),
+            };
+            let get = || {
+                button(first, "Get").on_click(cx.listener(move |this, _, _, cx| this.get_dictionary(dictionary, cx)))
+            };
+            let remove = || {
+                button(second, "Remove")
+                    .on_click(cx.listener(move |this, _, _, cx| this.remove_dictionary(dictionary, cx)))
+            };
+            let mut detail = format!("{}. {}", dictionary.sizes(), dictionary.blurb());
+            let controls = h_flex().flex_none().gap_2().items_center();
+            let controls = match state {
+                DictionaryRow::Missing => controls.child(get()),
+                DictionaryRow::Downloading(percent) => controls.child(said(format!("{percent}%"))).child(
+                    button(second, "Cancel")
+                        .on_click(cx.listener(move |this, _, _, cx| this.cancel_dictionary(dictionary, cx))),
+                ),
+                DictionaryRow::Failed(reason) => {
+                    detail = format!("Could not get it: {reason}");
+                    controls.child(get())
+                }
+                DictionaryRow::Installed => controls
+                    .child(
+                        button(first, "Use")
+                            .on_click(cx.listener(move |this, _, _, cx| this.use_dictionary(Some(dictionary), cx))),
+                    )
+                    .child(remove()),
+                DictionaryRow::InUse => controls.child(said("In use".into())).child(remove()),
+            };
+            rows = rows.child(setting_row(dictionary.name(), detail, controls, p));
+        }
+        rows
     }
 
     /// Redraw the window a few times a second while a dictionary downloads,
@@ -6239,6 +6331,7 @@ impl Shell {
                         p,
                     ))
             }))
+            .children((tab == 2).then(|| self.dictionary_rows(card("Japanese dictionary"), p, cx)))
             .children((tab == 3).then(|| {
                 card("Library")
                     .child(setting_row(
@@ -8623,7 +8716,7 @@ fn filter_chip(id: impl Into<ElementId>, label: String, selected: bool, p: Palet
 }
 
 /// One row on the Settings page: label and detail on the left, control on the right.
-fn setting_row(label: &'static str, detail: &'static str, control: impl IntoElement, p: Palette) -> Div {
+fn setting_row(label: impl IntoElement, detail: impl IntoElement, control: impl IntoElement, p: Palette) -> Div {
     h_flex()
         .gap_6()
         .items_center()
@@ -8881,9 +8974,10 @@ fn colour_pieces(length: f32) -> Vec<(f32, f32)> {
 mod tests {
     // Not `super::*`: GPUI has a `test` attribute of its own.
     use super::{
-        Dictionary, DictionaryDownload, Duration, HashMap, HashSet, Library, Locator, LyricFit, LyricLine, PathBuf,
+        Arc, AtomicU64, Dictionary, DictionaryDownload, DictionaryRow, Duration, HashMap, HashSet, Library, Locator, LyricFit, LyricLine, PathBuf,
         PlaylistInfo, QUIET_ENERGY, ServerPlaylists, SourceArtist,
-        SourceConfig, Status, Thinned, Track, TrackKey, album_tracks, all_read, covers_in_use, lyric_block, readings_of,
+        SourceConfig, Status, Thinned, Track, TrackKey, album_tracks, all_read, covers_in_use, dictionary_row, lyric_block,
+        readings_of,
         ring_turn, ruby_spread, should_fetch,
         artist_tracks, colour_pieces, drifted, held_tracks, mixed, no_rows_text, seek_redraw, server_playlist_detail, thin_out,
         unknown_tracks, wanted_pictures,
@@ -9088,6 +9182,26 @@ mod tests {
         assert!(should_fetch(&downloads, Dictionary::Sudachi, false));
         downloads.insert(Dictionary::Ipadic, download(false, Some("offline")));
         assert!(should_fetch(&downloads, Dictionary::Ipadic, false), "one that failed can be tried again");
+    }
+
+    #[test]
+    fn a_dictionarys_row_shows_where_it_stands() {
+        use Dictionary::{Ipadic, Sudachi};
+        let download = |got: u64, running, failed: Option<&str>| DictionaryDownload {
+            got: Arc::new(AtomicU64::new(got)),
+            cancel: Default::default(),
+            running,
+            failed: failed.map(str::to_string),
+        };
+        assert_eq!(dictionary_row(Ipadic, None, false, None), DictionaryRow::Missing);
+        assert_eq!(dictionary_row(Ipadic, Some(Ipadic), true, None), DictionaryRow::InUse);
+        assert_eq!(dictionary_row(Ipadic, Some(Sudachi), true, None), DictionaryRow::Installed);
+        let half = download(Ipadic.pin().bytes.div_ceil(2), true, None);
+        assert_eq!(dictionary_row(Ipadic, Some(Ipadic), false, Some(&half)), DictionaryRow::Downloading(50));
+        let whole = download(Ipadic.pin().bytes, true, None);
+        assert_eq!(dictionary_row(Ipadic, None, false, Some(&whole)), DictionaryRow::Downloading(99), "unpacking still");
+        let failed = download(0, false, Some("offline"));
+        assert_eq!(dictionary_row(Ipadic, Some(Ipadic), false, Some(&failed)), DictionaryRow::Failed("offline".into()));
     }
 
     #[test]
