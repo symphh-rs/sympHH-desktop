@@ -216,8 +216,12 @@ pub fn fetch(dictionary: Dictionary, got: &AtomicU64, cancelled: &AtomicBool) ->
 /// its final place, and then given its name. Whatever goes wrong, and a
 /// cancel, leaves nothing behind.
 pub fn install(root: &Path, pin: &Pin, source: &mut dyn Read, got: &AtomicU64, cancelled: &AtomicBool) -> Result<()> {
-    let part = root.join(format!("{}.zip.part", pin.folder));
-    let unpacked = root.join(format!("{}.tmp", pin.folder));
+    // Names of this install's own, so that one being cancelled and one just
+    // started for the same dictionary do not write each other's files.
+    static INSTALLS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    let nth = INSTALLS.fetch_add(1, Ordering::Relaxed);
+    let part = root.join(format!("{}.{nth}.zip.part", pin.folder));
+    let unpacked = root.join(format!("{}.{nth}.tmp", pin.folder));
     let installed = (|| {
         download(&part, pin, source, got, cancelled)?;
         let _ = std::fs::remove_dir_all(&unpacked);

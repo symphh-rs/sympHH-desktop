@@ -6,6 +6,8 @@ use std::ops::Range;
 use std::cell::Cell;
 use std::path::PathBuf;
 use std::rc::Rc;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64};
 use std::time::Duration;
 
 use gpui_kit::assets::IconName as Lucide;
@@ -24,6 +26,7 @@ use gpui_kit::prelude::*;
 use gpui_kit::*;
 
 use crate::backdrop::{self, Mood};
+use crate::dictionary::{self, Dictionary};
 use crate::drawing::{self, Motion};
 use crate::config::{self, Across, Collections, LyricPlace, Levelling, LyricsChoice, Playlist, Repeat, ColorStyle, LyricsSize, PlayerPanel, VisualLayout, Visualizer, Settings, SourceConfig, SourceKind, ThemeChoice};
 use crate::library::{Library, LyricLine, Locator, SourceArtist, Track, TrackKey, current_lyric, format_time, hue_of, lyric_move, next_lyric_at, parse_lyrics};
@@ -503,6 +506,32 @@ fn ruby_line(pieces: Vec<crate::romanize::Ruby>, size: f32) -> Div {
     }))
 }
 
+/// A dictionary on its way to this computer, or one that did not make it.
+struct DictionaryDownload {
+    /// The bytes downloaded so far.
+    got: Arc<AtomicU64>,
+    /// Set to stop it.
+    cancel: Arc<AtomicBool>,
+    running: bool,
+    /// Why it failed, once it has.
+    failed: Option<String>,
+}
+
+/// Whether to start downloading a dictionary: not when it is here already,
+/// and not when a download of it is under way, however often it is asked for.
+fn should_fetch(downloads: &HashMap<Dictionary, DictionaryDownload>, dictionary: Dictionary, installed: bool) -> bool {
+    !installed && !downloads.get(&dictionary).is_some_and(|download| download.running)
+}
+
+/// The romanised reading of each lyric line and, for Japanese, its furigana,
+/// with the dictionary in use now.
+fn readings_of(lines: &[LyricLine]) -> (Vec<Option<String>>, Vec<Option<Vec<crate::romanize::Ruby>>>) {
+    let japanese = crate::romanize::looks_japanese(lines.iter().map(|l| l.text.as_str()));
+    let readings = lines.iter().map(|l| crate::romanize::romanize(&l.text, japanese)).collect();
+    let ruby = lines.iter().map(|l| if japanese { crate::romanize::furigana(&l.text) } else { None }).collect();
+    (readings, ruby)
+}
+
 /// Lyrics of the playing track.
 enum Lyrics {
     /// Not asked for yet (the Lyrics panel has not been shown for this track).
@@ -601,6 +630,10 @@ pub struct Shell {
     /// Where the covers being downloaded right now will be kept, so that none
     /// is downloaded twice at once.
     downloading: HashSet<PathBuf>,
+    /// The dictionaries being downloaded, and those whose download failed.
+    dictionary_downloads: HashMap<Dictionary, DictionaryDownload>,
+    /// Whether the window is being redrawn for a download's progress.
+    watching_downloads: bool,
     /// The playlists kept by servers, per source id.
     server_playlists: HashMap<String, ServerPlaylists>,
     /// What is being asked for: a source id for its list of playlists, or a
@@ -929,6 +962,8 @@ impl Shell {
             synced: HashMap::new(),
             artist_pictures: HashMap::new(),
             downloading: HashSet::new(),
+            dictionary_downloads: HashMap::new(),
+            watching_downloads: false,
             server_playlists: HashMap::new(),
             fetching: HashSet::new(),
             library: Library::default(),
@@ -1074,6 +1109,16 @@ impl Shell {
         this.restore_session(window, cx);
         for source in this.enabled_sources().cloned().collect::<Vec<_>>() {
             this.sync(source, cx);
+        }
+        // Read Japanese with the dictionary in use, and fetch what is wanted
+        // and not here: a download that failed or was cut off last time, or
+        // other files than the last version read.
+        this.read_with_dictionary(None, cx);
+        if let Ok(root) = dictionary::root() {
+            dictionary::clear_leftovers(&root);
+            for wanted in dictionary::missing(&root, &this.settings.dictionaries_wanted) {
+                this.get_dictionary(wanted, cx);
+            }
         }
 
         // Twice a second: move the seek bar and go to the next track at the end.
@@ -1966,15 +2011,12 @@ impl Shell {
             let origin = found.as_ref().map(|found| (found.origin, found.other));
             let lines = found.map(|found| parse_lyrics(&found.text)).unwrap_or_default();
             let japanese = crate::romanize::looks_japanese(lines.iter().map(|l| l.text.as_str()));
-            let readings: Vec<Option<String>> =
-                lines.iter().map(|l| crate::romanize::romanize(&l.text, japanese)).collect();
-            let ruby: Vec<Option<Vec<crate::romanize::Ruby>>> = lines
-                .iter()
-                .map(|l| if japanese { crate::romanize::furigana(&l.text) } else { None })
-                .collect();
+            // Which dictionary these are read with, to notice a change meanwhile.
+            let read_with = crate::romanize::generation();
+            let (readings, ruby) = readings_of(&lines);
             let texts: Vec<String> = lines.iter().map(|l| l.text.clone()).collect();
             let language = sources::translate::source_language(&texts, japanese);
-            anyhow::Ok((lines, readings, ruby, language, origin))
+            anyhow::Ok((lines, readings, ruby, language, origin, read_with))
         });
         cx.spawn(async move |this, cx| {
             let result = task.await;
@@ -1984,9 +2026,9 @@ impl Shell {
                     return;
                 }
                 let failed = result.is_err();
-                let (lines, readings, ruby, language, origin) = result.unwrap_or_else(|err| {
+                let (lines, readings, ruby, language, origin, read_with) = result.unwrap_or_else(|err| {
                     log::warn!("lyrics: {err:#}");
-                    (Vec::new(), Vec::new(), Vec::new(), None, None)
+                    (Vec::new(), Vec::new(), Vec::new(), None, None, crate::romanize::generation())
                 });
                 this.lyric_origin = origin;
                 this.lyric_readings = readings;
@@ -1997,9 +2039,191 @@ impl Shell {
                     true => Lyrics::Missing,
                     false => Lyrics::Ready(lines),
                 };
+                // The dictionary was changed while these were read.
+                if crate::romanize::generation() != read_with {
+                    this.reread_lyrics(cx);
+                }
                 cx.notify();
             })
             .ok();
+        })
+        .detach();
+    }
+
+    /// Work out the readings and furigana of the lyrics on screen again, with
+    /// the dictionary in use now.
+    fn reread_lyrics(&mut self, cx: &mut Context<Self>) {
+        let Lyrics::Ready(lines) = &self.lyrics else { return };
+        let (lines, generation) = (lines.clone(), self.generation);
+        let task = cx.background_executor().spawn(async move {
+            let read_with = crate::romanize::generation();
+            (readings_of(&lines), read_with)
+        });
+        cx.spawn(async move |this, cx| {
+            let ((readings, ruby), read_with) = task.await;
+            this.update(cx, |this, cx| {
+                // Another track started meanwhile: its lyrics are read as they load.
+                if this.generation != generation {
+                    return;
+                }
+                // Changed again while these were read: once more.
+                if crate::romanize::generation() != read_with {
+                    this.reread_lyrics(cx);
+                    return;
+                }
+                this.lyric_readings = readings;
+                this.lyric_ruby = ruby;
+                this.lyric_line = None;
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    /// Open the dictionary in use, if it is on this computer, and read
+    /// Japanese with it from now on; with none otherwise. `remove` names a
+    /// dictionary to delete once nothing reads with it any more.
+    fn read_with_dictionary(&mut self, remove: Option<Dictionary>, cx: &mut Context<Self>) {
+        let in_use = self.settings.japanese_dictionary;
+        let task = cx.background_executor().spawn(async move {
+            let root = dictionary::root()?;
+            let kind = dictionary::readable(&root, in_use);
+            let opened = kind.map(|kind| crate::romanize::open(kind, &dictionary::folder(&root, kind))).transpose();
+            let broken = opened.as_ref().err().map(|err| format!("{err:#}"));
+            crate::romanize::set_reader(opened.unwrap_or(None));
+            if let Some(remove) = remove {
+                dictionary::remove(&root, remove)?;
+            }
+            anyhow::Ok(kind.filter(|_| broken.is_some()))
+        });
+        cx.spawn(async move |this, cx| {
+            let result = task.await;
+            this.update(cx, |this, cx| {
+                match result {
+                    Ok(None) => {}
+                    Ok(Some(broken)) => {
+                        this.notice = Some(format!("{} could not be opened. Get it again in Settings.", broken.name()));
+                    }
+                    Err(err) => this.notice = Some(format!("Dictionaries: {err:#}")),
+                }
+                this.reread_lyrics(cx);
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    /// Choose the dictionary Japanese is read with, or none.
+    fn use_dictionary(&mut self, dictionary: Option<Dictionary>, cx: &mut Context<Self>) {
+        self.settings.japanese_dictionary = dictionary;
+        self.save_settings();
+        self.read_with_dictionary(None, cx);
+        cx.notify();
+    }
+
+    /// Get a dictionary: it is wanted from now on, and downloaded unless it
+    /// is here or on its way already.
+    fn get_dictionary(&mut self, dictionary: Dictionary, cx: &mut Context<Self>) {
+        let settings = &mut self.settings;
+        dictionary::want(&mut settings.japanese_dictionary, &mut settings.dictionaries_wanted, dictionary);
+        self.save_settings();
+        cx.notify();
+        let installed = dictionary::root().is_ok_and(|root| dictionary::is_installed(&root, dictionary));
+        if !should_fetch(&self.dictionary_downloads, dictionary, installed) {
+            // Here already, and perhaps in use only since a moment ago.
+            if installed {
+                self.read_with_dictionary(None, cx);
+            }
+            return;
+        }
+        let (got, cancel) = (Arc::new(AtomicU64::new(0)), Arc::new(AtomicBool::new(false)));
+        let download = DictionaryDownload { got: got.clone(), cancel: cancel.clone(), running: true, failed: None };
+        self.dictionary_downloads.insert(dictionary, download);
+        self.watch_downloads(cx);
+        let task = cx.background_executor().spawn({
+            let cancel = cancel.clone();
+            async move { dictionary::fetch(dictionary, &got, &cancel) }
+        });
+        cx.spawn(async move |this, cx| {
+            let result = task.await;
+            this.update(cx, |this, cx| {
+                // A download cancelled and asked for again is another one's business.
+                let ours = this.dictionary_downloads.get(&dictionary).is_some_and(|d| Arc::ptr_eq(&d.cancel, &cancel));
+                match result {
+                    Ok(()) => {
+                        if ours {
+                            this.dictionary_downloads.remove(&dictionary);
+                        }
+                        if this.settings.japanese_dictionary == Some(dictionary) {
+                            this.read_with_dictionary(None, cx);
+                        }
+                    }
+                    Err(err) if err.is::<dictionary::Cancelled>() => {}
+                    Err(err) => {
+                        let reason = format!("{err:#}");
+                        this.notice = Some(format!(
+                            "Could not get {}: {reason}. sympHH will try again the next time it starts.",
+                            dictionary.name()
+                        ));
+                        if let Some(download) = this.dictionary_downloads.get_mut(&dictionary).filter(|_| ours) {
+                            download.running = false;
+                            download.failed = Some(reason);
+                        }
+                    }
+                }
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    /// Stop a dictionary's download; it is no longer wanted.
+    fn cancel_dictionary(&mut self, dictionary: Dictionary, cx: &mut Context<Self>) {
+        if let Some(download) = self.dictionary_downloads.remove(&dictionary) {
+            download.cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+        }
+        let settings = &mut self.settings;
+        dictionary::forget(&mut settings.japanese_dictionary, &mut settings.dictionaries_wanted, dictionary);
+        self.save_settings();
+        self.read_with_dictionary(None, cx);
+        cx.notify();
+    }
+
+    /// Delete a dictionary from this computer; it is no longer wanted.
+    fn remove_dictionary(&mut self, dictionary: Dictionary, cx: &mut Context<Self>) {
+        if let Some(download) = self.dictionary_downloads.remove(&dictionary) {
+            download.cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+        }
+        let settings = &mut self.settings;
+        dictionary::forget(&mut settings.japanese_dictionary, &mut settings.dictionaries_wanted, dictionary);
+        self.save_settings();
+        // Its files go once reading has moved to the one in use now.
+        self.read_with_dictionary(Some(dictionary), cx);
+        cx.notify();
+    }
+
+    /// Redraw the window a few times a second while a dictionary downloads,
+    /// so that its progress moves.
+    fn watch_downloads(&mut self, cx: &mut Context<Self>) {
+        if std::mem::replace(&mut self.watching_downloads, true) {
+            return;
+        }
+        cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor().timer(Duration::from_millis(250)).await;
+                let running = this.update(cx, |this, cx| {
+                    let running = this.dictionary_downloads.values().any(|download| download.running);
+                    this.watching_downloads = running;
+                    cx.notify();
+                    running
+                });
+                if !matches!(running, Ok(true)) {
+                    break;
+                }
+            }
         })
         .detach();
     }
@@ -8657,10 +8881,10 @@ fn colour_pieces(length: f32) -> Vec<(f32, f32)> {
 mod tests {
     // Not `super::*`: GPUI has a `test` attribute of its own.
     use super::{
-        Duration, HashMap, HashSet, Library, Locator, LyricFit, PathBuf, PlaylistInfo, QUIET_ENERGY, ServerPlaylists,
-        SourceArtist,
-        SourceConfig, Status, Thinned, Track, TrackKey, album_tracks, all_read, covers_in_use, lyric_block, ring_turn,
-        ruby_spread,
+        Dictionary, DictionaryDownload, Duration, HashMap, HashSet, Library, Locator, LyricFit, LyricLine, PathBuf,
+        PlaylistInfo, QUIET_ENERGY, ServerPlaylists, SourceArtist,
+        SourceConfig, Status, Thinned, Track, TrackKey, album_tracks, all_read, covers_in_use, lyric_block, readings_of,
+        ring_turn, ruby_spread, should_fetch,
         artist_tracks, colour_pieces, drifted, held_tracks, mixed, no_rows_text, seek_redraw, server_playlist_detail, thin_out,
         unknown_tracks, wanted_pictures,
     };
@@ -8846,6 +9070,32 @@ mod tests {
         let line = [piece("志", Some("こころざし")), piece("を", None), piece("一", Some("ひと")), piece("つに", None)];
         assert_eq!(ruby_spread(&line, 40.), 60.);
         assert_eq!(ruby_spread(&[], 40.), 0.);
+    }
+
+    #[test]
+    fn a_dictionary_is_downloaded_once() {
+        let download = |running, failed: Option<&str>| DictionaryDownload {
+            got: Default::default(),
+            cancel: Default::default(),
+            running,
+            failed: failed.map(str::to_string),
+        };
+        let mut downloads: HashMap<Dictionary, DictionaryDownload> = HashMap::new();
+        assert!(should_fetch(&downloads, Dictionary::Ipadic, false));
+        assert!(!should_fetch(&downloads, Dictionary::Ipadic, true), "already there");
+        downloads.insert(Dictionary::Ipadic, download(true, None));
+        assert!(!should_fetch(&downloads, Dictionary::Ipadic, false), "asked for twice");
+        assert!(should_fetch(&downloads, Dictionary::Sudachi, false));
+        downloads.insert(Dictionary::Ipadic, download(false, Some("offline")));
+        assert!(should_fetch(&downloads, Dictionary::Ipadic, false), "one that failed can be tried again");
+    }
+
+    #[test]
+    fn readings_come_line_by_line() {
+        let line = |text: &str| LyricLine { at: None, text: text.into() };
+        let (readings, ruby) = readings_of(&[line("君の名は"), line("hello"), line("")]);
+        assert_eq!(readings, [Some("kimi no na wa".to_string()), None, None]);
+        assert!(ruby[0].is_some() && ruby[1].is_none() && ruby[2].is_none());
     }
 
     #[test]
