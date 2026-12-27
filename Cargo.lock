@@ -7258,7 +7258,7 @@ dependencies = [
 
 [[package]]
 name = "symphh"
-version = "0.0.8-beta"
+version = "0.0.9-beta"
 dependencies = [
  "anyhow",
  "dirs 7.0.0",
