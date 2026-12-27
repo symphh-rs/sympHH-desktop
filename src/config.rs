@@ -6,6 +6,8 @@ use std::path::PathBuf;
 use anyhow::{Context as _, Result};
 use serde::{Deserialize, Serialize};
 
+use crate::dictionary::Dictionary;
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "lowercase")]
 pub enum SourceKind {
@@ -299,6 +301,16 @@ pub struct Settings {
     pub romanize_lyrics: bool,
     /// Print the hiragana reading above kanji in Japanese lyrics.
     pub furigana: bool,
+    /// The dictionary kanji in Japanese lyrics are read with. `None`: kana
+    /// are still read, kanji are left as they are. It may name one that has
+    /// not arrived yet.
+    pub japanese_dictionary: Option<Dictionary>,
+    /// The dictionaries to keep on this computer. One that is missing at
+    /// start is fetched again.
+    pub dictionaries_wanted: Vec<Dictionary>,
+    /// Whether the question on first start, which dictionary to get, has
+    /// been answered. Settings from before there was a choice say no.
+    pub dictionary_asked: bool,
     /// Fade lyrics out at the top and bottom edges of their panel.
     pub lyrics_fade: bool,
     /// Draw the played part of the seek bar as a wave.
@@ -335,6 +347,9 @@ impl Default for Settings {
             lyrics_size: LyricsSize::Medium,
             romanize_lyrics: true,
             furigana: true,
+            japanese_dictionary: None,
+            dictionaries_wanted: Vec::new(),
+            dictionary_asked: false,
             lyrics_fade: true,
             wavy_seek: true,
             animate_progress: true,
@@ -534,6 +549,21 @@ mod tests {
         let off = Settings { visual_gradient: false, ..Settings::default() };
         let read: Settings = serde_json::from_str(&serde_json::to_string(&off).unwrap()).unwrap();
         assert!(!read.visual_gradient);
+    }
+
+    #[test]
+    fn settings_from_before_dictionaries_ask_which_to_get() {
+        let before: Settings = serde_json::from_str(r#"{"theme":"dark","furigana":true}"#).unwrap();
+        assert_eq!((before.japanese_dictionary, before.dictionary_asked), (None, false));
+        assert!(before.dictionaries_wanted.is_empty());
+        let chosen = Settings {
+            japanese_dictionary: Some(Dictionary::Sudachi),
+            dictionaries_wanted: vec![Dictionary::Ipadic, Dictionary::Sudachi],
+            dictionary_asked: true,
+            ..Settings::default()
+        };
+        let read: Settings = serde_json::from_str(&serde_json::to_string(&chosen).unwrap()).unwrap();
+        assert_eq!(read, chosen);
     }
 
     #[test]

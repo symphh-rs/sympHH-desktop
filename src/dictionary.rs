@@ -149,6 +149,36 @@ pub fn remove(root: &Path, dictionary: Dictionary) -> Result<()> {
     Ok(())
 }
 
+/// A dictionary is asked for: it is wanted from now on, and the one in use
+/// if none was.
+pub fn want(in_use: &mut Option<Dictionary>, wanted: &mut Vec<Dictionary>, dictionary: Dictionary) {
+    if !wanted.contains(&dictionary) {
+        wanted.push(dictionary);
+    }
+    in_use.get_or_insert(dictionary);
+}
+
+/// A dictionary is removed, or its download cancelled: it is no longer
+/// wanted. If it was the one in use, another wanted one takes over, and
+/// failing that none.
+pub fn forget(in_use: &mut Option<Dictionary>, wanted: &mut Vec<Dictionary>, dictionary: Dictionary) {
+    wanted.retain(|kept| *kept != dictionary);
+    if *in_use == Some(dictionary) {
+        *in_use = wanted.first().copied();
+    }
+}
+
+/// The wanted dictionaries that are not on this computer in the version this
+/// sympHH reads: the ones to fetch.
+pub fn missing(root: &Path, wanted: &[Dictionary]) -> Vec<Dictionary> {
+    wanted.iter().copied().filter(|dictionary| !is_installed(root, *dictionary)).collect()
+}
+
+/// The dictionary to read with now: the one in use, once it is here.
+pub fn readable(root: &Path, in_use: Option<Dictionary>) -> Option<Dictionary> {
+    in_use.filter(|dictionary| is_installed(root, *dictionary))
+}
+
 /// A download was stopped by whoever asked for it, which is not a failure.
 #[derive(Debug)]
 pub struct Cancelled;
@@ -373,6 +403,39 @@ mod tests {
         fetch(Dictionary::Ipadic, &got, &go).unwrap();
         assert_eq!(got.load(Ordering::Relaxed), Dictionary::Ipadic.pin().bytes);
         assert!(is_installed(&root().unwrap(), Dictionary::Ipadic));
+    }
+
+    #[test]
+    fn getting_and_removing_move_the_one_in_use() {
+        use Dictionary::{Ipadic, Sudachi};
+        let (mut in_use, mut wanted) = (None, Vec::new());
+        want(&mut in_use, &mut wanted, Ipadic);
+        assert_eq!((in_use, wanted.clone()), (Some(Ipadic), vec![Ipadic]), "the first one got is the one in use");
+        want(&mut in_use, &mut wanted, Sudachi);
+        want(&mut in_use, &mut wanted, Sudachi);
+        assert_eq!((in_use, wanted.clone()), (Some(Ipadic), vec![Ipadic, Sudachi]), "a second one changes nothing in use");
+        forget(&mut in_use, &mut wanted, Ipadic);
+        assert_eq!((in_use, wanted.clone()), (Some(Sudachi), vec![Sudachi]), "the other takes over");
+        forget(&mut in_use, &mut wanted, Sudachi);
+        assert_eq!((in_use, wanted.clone()), (None, vec![]));
+        // Removing one that is not in use leaves the one in use alone.
+        let (mut in_use, mut wanted) = (Some(Sudachi), vec![Ipadic, Sudachi]);
+        forget(&mut in_use, &mut wanted, Ipadic);
+        assert_eq!((in_use, wanted), (Some(Sudachi), vec![Sudachi]));
+    }
+
+    #[test]
+    fn what_is_wanted_but_not_there_is_fetched_and_not_read_with() {
+        let root = scratch("missing");
+        std::fs::create_dir_all(folder(&root, Dictionary::Ipadic)).unwrap();
+        std::fs::write(folder(&root, Dictionary::Ipadic).join("metadata.json"), b"{}").unwrap();
+        // A folder of another version does not count.
+        std::fs::create_dir_all(root.join("sudachidict-7.0.0")).unwrap();
+        assert_eq!(missing(&root, &[Dictionary::Ipadic, Dictionary::Sudachi]), [Dictionary::Sudachi]);
+        assert_eq!(readable(&root, Some(Dictionary::Ipadic)), Some(Dictionary::Ipadic));
+        assert_eq!(readable(&root, Some(Dictionary::Sudachi)), None, "not arrived yet: as with none");
+        assert_eq!(readable(&root, None), None);
+        std::fs::remove_dir_all(&root).unwrap();
     }
 
     #[test]
