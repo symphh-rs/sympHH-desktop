@@ -179,6 +179,21 @@ pub fn readable(root: &Path, in_use: Option<Dictionary>) -> Option<Dictionary> {
     in_use.filter(|dictionary| is_installed(root, *dictionary))
 }
 
+/// A dictionary is chosen to read with, or none is. One that is read with
+/// is wanted too, or it would not be fetched again when it goes missing.
+pub fn use_one(in_use: &mut Option<Dictionary>, wanted: &mut Vec<Dictionary>, dictionary: Option<Dictionary>) {
+    if let Some(dictionary) = dictionary.filter(|dictionary| !wanted.contains(dictionary)) {
+        wanted.push(dictionary);
+    }
+    *in_use = dictionary;
+}
+
+/// How long a download of `bytes` may take: enough for a line that manages
+/// 20 kB a second, and never under ten minutes.
+fn time_allowed(bytes: u64) -> std::time::Duration {
+    std::time::Duration::from_secs((bytes / 20_000).max(10 * 60) + 60)
+}
+
 /// A download was stopped by whoever asked for it, which is not a failure.
 #[derive(Debug)]
 pub struct Cancelled;
@@ -198,7 +213,7 @@ pub fn fetch(dictionary: Dictionary, got: &AtomicU64, cancelled: &AtomicBool) ->
     let root = root()?;
     let pin = dictionary.pin();
     let agent: ureq::Agent = ureq::Agent::config_builder()
-        .timeout_global(Some(std::time::Duration::from_secs(30 * 60)))
+        .timeout_global(Some(time_allowed(pin.bytes)))
         .user_agent(concat!("symphh/", env!("CARGO_PKG_VERSION")))
         .build()
         .into();
@@ -214,7 +229,7 @@ pub fn fetch(dictionary: Dictionary, got: &AtomicU64, cancelled: &AtomicBool) ->
 /// The zip is written out while its checksum is worked out, as the updater
 /// does; only one that is whole and is the pinned file is unpacked, beside
 /// its final place, and then given its name. Whatever goes wrong, and a
-/// cancel, leaves nothing behind.
+/// cancel at any time before that, leaves nothing behind.
 pub fn install(root: &Path, pin: &Pin, source: &mut dyn Read, got: &AtomicU64, cancelled: &AtomicBool) -> Result<()> {
     // Names of this install's own, so that one being cancelled and one just
     // started for the same dictionary do not write each other's files.
@@ -222,10 +237,13 @@ pub fn install(root: &Path, pin: &Pin, source: &mut dyn Read, got: &AtomicU64, c
     let nth = INSTALLS.fetch_add(1, Ordering::Relaxed);
     let part = root.join(format!("{}.{nth}.zip.part", pin.folder));
     let unpacked = root.join(format!("{}.{nth}.tmp", pin.folder));
+    let stopped = || if cancelled.load(Ordering::Relaxed) { Err(Cancelled) } else { Ok(()) };
     let installed = (|| {
         download(&part, pin, source, got, cancelled)?;
         let _ = std::fs::remove_dir_all(&unpacked);
-        unpack(&part, &unpacked)?;
+        unpack(&part, &unpacked, cancelled)?;
+        // The last moment a cancel can still leave nothing behind.
+        stopped()?;
         let dest = root.join(pin.folder);
         if dest.exists() {
             std::fs::remove_dir_all(&dest).with_context(|| format!("replacing {}", dest.display()))?;
@@ -256,7 +274,10 @@ fn download(part: &Path, pin: &Pin, source: &mut dyn Read, got: &AtomicU64, canc
         }
         hasher.update(&buffer[..read]);
         file.write_all(&buffer[..read]).with_context(|| format!("writing {}", part.display()))?;
-        got.fetch_add(read as u64, Ordering::Relaxed);
+        // More than the file holds is not the file: no need to take it all.
+        if got.fetch_add(read as u64, Ordering::Relaxed) + read as u64 > pin.bytes {
+            bail!("the download is larger than it should be");
+        }
     }
     file.sync_all()?;
     if got.load(Ordering::Relaxed) != pin.bytes {
@@ -272,12 +293,15 @@ fn download(part: &Path, pin: &Pin, source: &mut dyn Read, got: &AtomicU64, canc
 /// Unpack a dictionary's zip into `dest`. The zip holds one folder with the
 /// dictionary's files in it, and that is all it may hold: a name that would
 /// land anywhere else is refused.
-fn unpack(zip: &Path, dest: &Path) -> Result<()> {
+fn unpack(zip: &Path, dest: &Path, cancelled: &AtomicBool) -> Result<()> {
     let file = std::fs::File::open(zip).with_context(|| format!("opening {}", zip.display()))?;
     let mut archive = zip::ZipArchive::new(file).context("the download is not a zip file")?;
     std::fs::create_dir_all(dest).with_context(|| format!("creating {}", dest.display()))?;
     let mut folder: Option<String> = None;
     for index in 0..archive.len() {
+        if cancelled.load(Ordering::Relaxed) {
+            return Err(Cancelled.into());
+        }
         let mut entry = archive.by_index(index).context("reading the zip file")?;
         let name = entry.name().context("reading the zip file")?.into_owned();
         let Some((_, inside)) = entry_place(&name).filter(|(top, _)| folder.get_or_insert_with(|| top.to_string()) == top)
@@ -375,6 +399,58 @@ mod tests {
         let root = scratch("unwritable").join("file");
         std::fs::write(&root, b"").unwrap();
         assert!(install(&root, &pin_of(&zip), &mut zip.as_slice(), &got, &go).is_err());
+    }
+
+    #[test]
+    fn a_cancel_while_unpacking_installs_nothing() {
+        /// A download whose switch is thrown just as it ends.
+        struct ThenCancel<'a>(&'a [u8], &'a AtomicBool);
+        impl Read for ThenCancel<'_> {
+            fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
+                let read = self.0.read(buffer)?;
+                if read == 0 {
+                    self.1.store(true, Ordering::Relaxed);
+                }
+                Ok(read)
+            }
+        }
+        let zip = zipped(&[("d/metadata.json", b"{}"), ("d/dict.words", b"words")]);
+        let root = scratch("cancel-late");
+        let (got, cancelled) = (AtomicU64::new(0), AtomicBool::new(false));
+        let err = install(&root, &pin_of(&zip), &mut ThenCancel(&zip, &cancelled), &got, &cancelled).unwrap_err();
+        assert!(err.is::<Cancelled>(), "{err:#}");
+        assert_eq!(std::fs::read_dir(&root).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn a_download_longer_than_pinned_is_dropped_early() {
+        let zip = zipped(&[("d/metadata.json", b"{}")]);
+        let root = scratch("too-long");
+        let (got, go) = (AtomicU64::new(0), AtomicBool::new(false));
+        // What is sent goes on for ten megabytes after the file.
+        let mut endless = zip.as_slice().chain(std::io::repeat(0).take(10 << 20));
+        assert!(install(&root, &pin_of(&zip), &mut endless, &got, &go).is_err());
+        assert!(got.load(Ordering::Relaxed) < zip.len() as u64 + (1 << 17), "it stops soon after the pinned size");
+        assert_eq!(std::fs::read_dir(&root).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn a_large_dictionary_is_given_longer_to_arrive() {
+        let (small, large) = (Dictionary::Ipadic.pin().bytes, Dictionary::Sudachi.pin().bytes);
+        // A slow line gets there too: 20 kB a second is enough.
+        assert!(time_allowed(large) >= std::time::Duration::from_secs(large / 20_000));
+        assert!(time_allowed(small) >= std::time::Duration::from_secs(10 * 60));
+        assert!(time_allowed(large) > time_allowed(small));
+    }
+
+    #[test]
+    fn using_a_dictionary_keeps_it_wanted() {
+        use Dictionary::{Ipadic, Sudachi};
+        let (mut in_use, mut wanted) = (Some(Ipadic), vec![Ipadic]);
+        use_one(&mut in_use, &mut wanted, Some(Sudachi));
+        assert_eq!((in_use, wanted.clone()), (Some(Sudachi), vec![Ipadic, Sudachi]));
+        use_one(&mut in_use, &mut wanted, None);
+        assert_eq!((in_use, wanted), (None, vec![Ipadic, Sudachi]), "reading with none forgets nothing");
     }
 
     #[test]

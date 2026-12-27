@@ -588,6 +588,38 @@ fn dictionary_row(
     }
 }
 
+/// Counts the times something was asked for, so that an answer can tell
+/// whether it is still the one wanted. A dictionary is opened off the UI
+/// thread, and of two changes close together the earlier may finish last.
+#[derive(Default)]
+struct Asked(u64);
+
+impl Asked {
+    /// Asked once more: the number of this asking.
+    fn again(&mut self) -> u64 {
+        self.0 += 1;
+        self.0
+    }
+
+    /// Whether nothing was asked since asking number `asked`.
+    fn is_latest(&self, asked: u64) -> bool {
+        asked == self.0
+    }
+}
+
+/// The buttons a dictionary's row has for where it stands. One whose
+/// download failed can be tried again or given up: it stays wanted, and so
+/// is fetched at every start, until it is.
+fn dictionary_actions(row: &DictionaryRow) -> Vec<&'static str> {
+    match row {
+        DictionaryRow::Missing => vec!["Get"],
+        DictionaryRow::Downloading(_) => vec!["Cancel"],
+        DictionaryRow::Failed(_) => vec!["Get", "Cancel"],
+        DictionaryRow::Installed => vec!["Use", "Remove"],
+        DictionaryRow::InUse => vec!["Remove"],
+    }
+}
+
 /// Whether to start downloading a dictionary: not when it is here already,
 /// and not when a download of it is under way, however often it is asked for.
 fn should_fetch(downloads: &HashMap<Dictionary, DictionaryDownload>, dictionary: Dictionary, installed: bool) -> bool {
@@ -708,6 +740,10 @@ pub struct Shell {
     dictionary_downloads: HashMap<Dictionary, DictionaryDownload>,
     /// Whether the window is being redrawn for a download's progress.
     watching_downloads: bool,
+    /// How often the dictionary to read with has been changed.
+    reader_asked: Asked,
+    /// Dictionaries to delete once nothing reads with them any more.
+    dictionary_removals: Vec<Dictionary>,
     /// The playlists kept by servers, per source id.
     server_playlists: HashMap<String, ServerPlaylists>,
     /// What is being asked for: a source id for its list of playlists, or a
@@ -1039,6 +1075,8 @@ impl Shell {
             dictionary_choice: (!settings.dictionary_asked).then(DictionaryChoice::start),
             dictionary_downloads: HashMap::new(),
             watching_downloads: false,
+            reader_asked: Asked::default(),
+            dictionary_removals: Vec::new(),
             server_playlists: HashMap::new(),
             fetching: HashSet::new(),
             library: Library::default(),
@@ -1188,11 +1226,12 @@ impl Shell {
         // Read Japanese with the dictionary in use, and fetch what is wanted
         // and not here: a download that failed or was cut off last time, or
         // other files than the last version read.
-        this.read_with_dictionary(None, cx);
+        this.read_with_dictionary(cx);
         if let Ok(root) = dictionary::root() {
             dictionary::clear_leftovers(&root);
+            // Fetched only: which one is in use, or that none is, stays as chosen.
             for wanted in dictionary::missing(&root, &this.settings.dictionaries_wanted) {
-                this.get_dictionary(wanted, cx);
+                this.fetch_dictionary(wanted, cx);
             }
         }
 
@@ -2157,32 +2196,43 @@ impl Shell {
     }
 
     /// Open the dictionary in use, if it is on this computer, and read
-    /// Japanese with it from now on; with none otherwise. `remove` names a
-    /// dictionary to delete once nothing reads with it any more.
-    fn read_with_dictionary(&mut self, remove: Option<Dictionary>, cx: &mut Context<Self>) {
+    /// Japanese with it from now on; with none otherwise. Of several changes
+    /// close together only the last takes effect, whichever is opened first.
+    fn read_with_dictionary(&mut self, cx: &mut Context<Self>) {
+        let asked = self.reader_asked.again();
         let in_use = self.settings.japanese_dictionary;
         let task = cx.background_executor().spawn(async move {
             let root = dictionary::root()?;
             let kind = dictionary::readable(&root, in_use);
             let opened = kind.map(|kind| crate::romanize::open(kind, &dictionary::folder(&root, kind))).transpose();
-            let broken = opened.as_ref().err().map(|err| format!("{err:#}"));
-            crate::romanize::set_reader(opened.unwrap_or(None));
-            if let Some(remove) = remove {
-                dictionary::remove(&root, remove)?;
-            }
-            anyhow::Ok(kind.filter(|_| broken.is_some()))
+            anyhow::Ok((kind, opened))
         });
         cx.spawn(async move |this, cx| {
             let result = task.await;
             this.update(cx, |this, cx| {
-                match result {
-                    Ok(None) => {}
-                    Ok(Some(broken)) => {
-                        this.notice = Some(format!("{} could not be opened. Get it again in Settings.", broken.name()));
-                    }
-                    Err(err) => this.notice = Some(format!("Dictionaries: {err:#}")),
+                // Overtaken by a later change, which reads with what is chosen now.
+                if !this.reader_asked.is_latest(asked) {
+                    return;
                 }
+                let reader = match result {
+                    Ok((_, Ok(reader))) => reader,
+                    Ok((kind, Err(err))) => {
+                        log::warn!("dictionary: {err:#}");
+                        let name = kind.map_or("The dictionary", Dictionary::name);
+                        this.notice = Some(format!("{name} could not be opened. Remove it in Settings and get it again."));
+                        None
+                    }
+                    Err(err) => {
+                        this.notice = Some(format!("Dictionaries: {err:#}"));
+                        None
+                    }
+                };
+                crate::romanize::set_reader(reader);
+                // Search reads names with the dictionary too, and keeps what it read.
+                this.library.forget_readings();
+                this.refresh_results(cx);
                 this.reread_lyrics(cx);
+                this.delete_removed_dictionaries(cx);
                 cx.notify();
             })
             .ok();
@@ -2190,27 +2240,55 @@ impl Shell {
         .detach();
     }
 
+    /// Delete the dictionaries that were removed, now that reading has moved
+    /// on from them.
+    fn delete_removed_dictionaries(&mut self, cx: &mut Context<Self>) {
+        let removed = std::mem::take(&mut self.dictionary_removals);
+        if removed.is_empty() {
+            return;
+        }
+        let task = cx.background_executor().spawn(async move {
+            let root = dictionary::root()?;
+            removed.into_iter().try_for_each(|dictionary| dictionary::remove(&root, dictionary))
+        });
+        cx.spawn(async move |this, cx| {
+            if let Err(err) = task.await {
+                this.update(cx, |this, cx| {
+                    this.notice = Some(format!("Could not remove the dictionary: {err:#}"));
+                    cx.notify();
+                })
+                .ok();
+            }
+        })
+        .detach();
+    }
+
     /// Choose the dictionary Japanese is read with, or none.
     fn use_dictionary(&mut self, dictionary: Option<Dictionary>, cx: &mut Context<Self>) {
-        self.settings.japanese_dictionary = dictionary;
+        let settings = &mut self.settings;
+        dictionary::use_one(&mut settings.japanese_dictionary, &mut settings.dictionaries_wanted, dictionary);
         self.save_settings();
-        self.read_with_dictionary(None, cx);
+        self.read_with_dictionary(cx);
         cx.notify();
     }
 
-    /// Get a dictionary: it is wanted from now on, and downloaded unless it
-    /// is here or on its way already.
+    /// Get a dictionary: it is wanted from now on, the one in use if none
+    /// was, and downloaded unless it is here or on its way already.
     fn get_dictionary(&mut self, dictionary: Dictionary, cx: &mut Context<Self>) {
         let settings = &mut self.settings;
         dictionary::want(&mut settings.japanese_dictionary, &mut settings.dictionaries_wanted, dictionary);
         self.save_settings();
+        // Here already, perhaps, and in use only since a moment ago.
+        self.read_with_dictionary(cx);
+        self.fetch_dictionary(dictionary, cx);
+    }
+
+    /// Download a dictionary unless it is here or on its way already. What
+    /// is wanted and what is in use stay as they are.
+    fn fetch_dictionary(&mut self, dictionary: Dictionary, cx: &mut Context<Self>) {
         cx.notify();
         let installed = dictionary::root().is_ok_and(|root| dictionary::is_installed(&root, dictionary));
         if !should_fetch(&self.dictionary_downloads, dictionary, installed) {
-            // Here already, and perhaps in use only since a moment ago.
-            if installed {
-                self.read_with_dictionary(None, cx);
-            }
             return;
         }
         let (got, cancel) = (Arc::new(AtomicU64::new(0)), Arc::new(AtomicBool::new(false)));
@@ -2232,7 +2310,7 @@ impl Shell {
                             this.dictionary_downloads.remove(&dictionary);
                         }
                         if this.settings.japanese_dictionary == Some(dictionary) {
-                            this.read_with_dictionary(None, cx);
+                            this.read_with_dictionary(cx);
                         }
                     }
                     Err(err) if err.is::<dictionary::Cancelled>() => {}
@@ -2263,7 +2341,7 @@ impl Shell {
         let settings = &mut self.settings;
         dictionary::forget(&mut settings.japanese_dictionary, &mut settings.dictionaries_wanted, dictionary);
         self.save_settings();
-        self.read_with_dictionary(None, cx);
+        self.read_with_dictionary(cx);
         cx.notify();
     }
 
@@ -2276,7 +2354,8 @@ impl Shell {
         dictionary::forget(&mut settings.japanese_dictionary, &mut settings.dictionaries_wanted, dictionary);
         self.save_settings();
         // Its files go once reading has moved to the one in use now.
-        self.read_with_dictionary(Some(dictionary), cx);
+        self.dictionary_removals.push(dictionary);
+        self.read_with_dictionary(cx);
         cx.notify();
     }
 
@@ -2346,8 +2425,9 @@ impl Shell {
                     .bg(p.surface_container_high)
                     .child(div().font_family(DISPLAY_FONT).text_size(px(24.)).child("Japanese lyrics"))
                     .child(div().text_sm().text_color(p.on_surface_variant).child(
-                        "sympHH can show furigana and a romanised line for Japanese lyrics. For kanji it needs a \
-                         dictionary. Choose which to get. You can change this later in Settings.",
+                        "sympHH can show furigana and a romanised line for Japanese lyrics, and find Japanese \
+                         names by how they are read. For kanji it needs a dictionary. Choose which to get. You \
+                         can change this later in Settings.",
                     ))
                     .children(rows)
                     .child(
@@ -2398,7 +2478,8 @@ impl Shell {
         };
         let mut rows = card.child(setting_row(
             "No dictionary",
-            "Kana are still read. Kanji stay as they are, without furigana.",
+            "Kana are still read. Kanji stay as they are, without furigana, and search does not find them by \
+             how they are read.",
             none,
             p,
         ));
@@ -2409,33 +2490,26 @@ impl Shell {
                 Dictionary::Ipadic => ("dictionary-ipadic", "dictionary-ipadic-remove"),
                 Dictionary::Sudachi => ("dictionary-sudachi", "dictionary-sudachi-remove"),
             };
-            let get = || {
-                button(first, "Get").on_click(cx.listener(move |this, _, _, cx| this.get_dictionary(dictionary, cx)))
-            };
-            let remove = || {
-                button(second, "Remove")
-                    .on_click(cx.listener(move |this, _, _, cx| this.remove_dictionary(dictionary, cx)))
-            };
             let mut detail = format!("{}. {}", dictionary.sizes(), dictionary.blurb());
-            let controls = h_flex().flex_none().gap_2().items_center();
-            let controls = match state {
-                DictionaryRow::Missing => controls.child(get()),
-                DictionaryRow::Downloading(percent) => controls.child(said(format!("{percent}%"))).child(
-                    button(second, "Cancel")
+            let mut controls = h_flex().flex_none().gap_2().items_center();
+            match &state {
+                DictionaryRow::Downloading(percent) => controls = controls.child(said(format!("{percent}%"))),
+                DictionaryRow::InUse => controls = controls.child(said("In use".into())),
+                DictionaryRow::Failed(reason) => detail = format!("Could not get it: {reason}"),
+                DictionaryRow::Missing | DictionaryRow::Installed => {}
+            }
+            for action in dictionary_actions(&state) {
+                controls = controls.child(match action {
+                    "Get" => button(first, "Get")
+                        .on_click(cx.listener(move |this, _, _, cx| this.get_dictionary(dictionary, cx))),
+                    "Use" => button(first, "Use")
+                        .on_click(cx.listener(move |this, _, _, cx| this.use_dictionary(Some(dictionary), cx))),
+                    "Cancel" => button(second, "Cancel")
                         .on_click(cx.listener(move |this, _, _, cx| this.cancel_dictionary(dictionary, cx))),
-                ),
-                DictionaryRow::Failed(reason) => {
-                    detail = format!("Could not get it: {reason}");
-                    controls.child(get())
-                }
-                DictionaryRow::Installed => controls
-                    .child(
-                        button(first, "Use")
-                            .on_click(cx.listener(move |this, _, _, cx| this.use_dictionary(Some(dictionary), cx))),
-                    )
-                    .child(remove()),
-                DictionaryRow::InUse => controls.child(said("In use".into())).child(remove()),
-            };
+                    _ => button(second, "Remove")
+                        .on_click(cx.listener(move |this, _, _, cx| this.remove_dictionary(dictionary, cx))),
+                });
+            }
             rows = rows.child(setting_row(dictionary.name(), detail, controls, p));
         }
         rows
@@ -9121,9 +9195,10 @@ fn colour_pieces(length: f32) -> Vec<(f32, f32)> {
 mod tests {
     // Not `super::*`: GPUI has a `test` attribute of its own.
     use super::{
-        Arc, AtomicU64, Dictionary, DictionaryChoice, DictionaryDownload, DictionaryRow, Duration, HashMap, HashSet, Library, Locator, LyricFit, LyricLine, PathBuf,
+        Arc, Asked, AtomicU64, Dictionary, DictionaryChoice, DictionaryDownload, DictionaryRow, Duration, HashMap, HashSet, Library, Locator, LyricFit, LyricLine, PathBuf,
         PlaylistInfo, QUIET_ENERGY, ServerPlaylists, SourceArtist,
-        SourceConfig, Status, Thinned, Track, TrackKey, album_tracks, all_read, covers_in_use, dictionary_row, lyric_block,
+        SourceConfig, Status, Thinned, Track, TrackKey, album_tracks, all_read, covers_in_use, dictionary_actions, dictionary_row,
+        lyric_block,
         readings_of,
         ring_turn, ruby_spread, should_fetch,
         artist_tracks, colour_pieces, drifted, held_tracks, mixed, no_rows_text, seek_redraw, server_playlist_detail, thin_out,
@@ -9348,6 +9423,24 @@ mod tests {
         assert_eq!(choice.in_use, Some(Sudachi), "ticking with none in use marks it");
         choice.mark(Ipadic);
         assert_eq!((choice.ticked.len(), choice.in_use), (2, Some(Ipadic)), "marking one ticks it");
+    }
+
+    #[test]
+    fn a_dictionarys_row_offers_what_can_be_done() {
+        assert_eq!(dictionary_actions(&DictionaryRow::Missing), ["Get"]);
+        assert_eq!(dictionary_actions(&DictionaryRow::Downloading(40)), ["Cancel"]);
+        let failed = DictionaryRow::Failed("offline".into());
+        assert_eq!(dictionary_actions(&failed), ["Get", "Cancel"], "one that failed can be given up");
+        assert_eq!(dictionary_actions(&DictionaryRow::Installed), ["Use", "Remove"]);
+        assert_eq!(dictionary_actions(&DictionaryRow::InUse), ["Remove"]);
+    }
+
+    #[test]
+    fn only_the_last_change_of_dictionary_takes_effect() {
+        let mut asked = Asked::default();
+        let (first, second) = (asked.again(), asked.again());
+        assert!(!asked.is_latest(first), "overtaken while its dictionary was being opened");
+        assert!(asked.is_latest(second));
     }
 
     #[test]

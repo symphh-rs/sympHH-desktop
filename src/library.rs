@@ -390,6 +390,13 @@ impl Library {
         wanted
     }
 
+    /// Forget how search reads the names. It reads kanji with the dictionary
+    /// in use when it first needs them, so a change of dictionary makes what
+    /// it kept out of date.
+    pub fn forget_readings(&mut self) {
+        self.search_text = Default::default();
+    }
+
     /// Cover for a track: its album's cover, when one is on disk.
     pub fn cover_of(&self, track: usize) -> Option<&PathBuf> {
         self.albums[self.album_of[track]].cover.as_ref()
@@ -785,6 +792,17 @@ mod tests {
         let members = vec![a, c, d, e];
         assert_eq!(lib.wanted_collages(), [(crate::sources::collage::path(&members), members)]);
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn what_search_knows_of_readings_can_be_forgotten() {
+        let mut lib = Library::build(vec![track("Mira", "Tide", 1, "桜の木", 0)]);
+        // Read with the dictionary, so its reading finds it.
+        assert_eq!(lib.search("sakura"), [0]);
+        assert!(lib.search_text.get().is_some());
+        lib.forget_readings();
+        assert!(lib.search_text.get().is_none(), "the next search reads the names again");
+        assert_eq!(lib.search("sakura"), [0]);
     }
 
     #[test]

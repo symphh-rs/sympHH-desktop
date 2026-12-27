@@ -495,9 +495,11 @@ pub fn config_dir() -> Result<PathBuf> {
 }
 
 /// Where sympHH keeps what it fetched for good, such as dictionaries: unlike
-/// the cache, nothing here is expected to be cleared by anything else.
+/// the cache, nothing here is expected to be cleared by anything else. It is
+/// the folder for this computer only: on Windows the other one follows the
+/// user from machine to machine, which hundreds of megabytes should not.
 pub fn data_dir() -> Result<PathBuf> {
-    let dir = dirs::data_dir().context("no data directory on this system")?.join("symphh");
+    let dir = dirs::data_local_dir().context("no data directory on this system")?.join("symphh");
     std::fs::create_dir_all(&dir).with_context(|| format!("creating {}", dir.display()))?;
     Ok(dir)
 }

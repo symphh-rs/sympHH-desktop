@@ -152,8 +152,8 @@ fn in_ipadics_shape(kind: Dictionary, words: Vec<(String, Vec<String>)>) -> Vec<
 
 /// What 何 keeps its なん before: で, だ, と, の, て, なら, and counters. Before
 /// anything else, and at the end, it is なに.
-const AFTER_NAN: [&str; 18] =
-    ["で", "だ", "と", "の", "て", "なら", "度", "回", "人", "年", "日", "時", "分", "枚", "本", "個", "歳", "色"];
+const AFTER_NAN: [&str; 17] =
+    ["で", "だ", "と", "の", "て", "なら", "度", "回", "人", "年", "日", "時", "分", "枚", "本", "個", "歳"];
 
 /// SudachiDict's words as the rules here read them, with its common
 /// misreadings of lyrics put right.
@@ -162,7 +162,7 @@ const AFTER_NAN: [&str; 18] =
 /// sub-classes, the conjugation type and form, the reading and the normal
 /// form. Its tags are UniDic's: a suffix is a class of its own (接尾辞), and a
 /// verb or adjective that may lean on the word before it is 非自立可能 whether
-/// it does so here or not. It does after て, で and ば: 歩いて+いる.
+/// it does so here or not. It does after the joining て, で and ば: 歩いて+いる.
 fn sudachis_in_ipadics_shape(words: Vec<(String, Vec<String>)>) -> Vec<(String, Vec<String>)> {
     let mut out: Vec<(String, Vec<String>)> = Vec::with_capacity(words.len());
     let mut words = words.into_iter().peekable();
@@ -177,9 +177,12 @@ fn sudachis_in_ipadics_shape(words: Vec<(String, Vec<String>)>) -> Vec<(String, 
         let next = words.peek().map_or("", |(next, _)| next.as_str());
         let after = |tag: &str| out.last().is_some_and(|(_, before)| before.get(1).is_some_and(|kind| kind == tag));
         let after_word = |word: &str| out.last().is_some_and(|(before, _)| before == word);
+        // Only after the て, で and ば that join verbs, and after じゃ. Not after
+        // other joining particles (泣いたけど 来た), nor the で that is "by" (車で 来た).
+        let leans = after_word("じゃ") || after("接続助詞") && ["て", "で", "ば"].iter().any(|word| after_word(word));
         if class == "接尾辞" {
             (class, kind) = ("名詞".to_string(), "接尾".to_string());
-        } else if kind == "非自立可能" && (class == "動詞" || class == "形容詞") && (after("接続助詞") || after_word("じゃ")) {
+        } else if kind == "非自立可能" && (class == "動詞" || class == "形容詞") && leans {
             kind = "非自立".to_string();
         } else if class == "助動詞" && (surface == "じゃ" || surface == "だ" && next == "って") {
             // じゃない and だって are words of their own after what they follow,
@@ -1002,12 +1005,13 @@ mod tests {
     }
 
     /// Phrases written for the SudachiDict tests, never lines of lyrics.
-    const SUDACHI_PHRASES: [&str; 34] = [
+    const SUDACHI_PHRASES: [&str; 39] = [
         "東京へ行った", "歩いている", "食べてしまった", "行かない", "好きです", "君を見ていた", "二人で歩いた",
         "何すればいい", "何を見ているの", "夢は何", "何で泣くの", "何度も言った", "何だろう", "私は歩く",
         "明日もまた会える", "鏡よ", "形になる", "悪か正義か", "今は眠ろう", "時が過ぎた", "身体が動く", "彷徨う心",
         "此方へ来て", "鏡よ鏡", "道を　形にする", "空を翔て", "星は瞬く", "夜の灯火", "ここに集いし者", "夢の欠片",
-        "夢じゃない", "嘘じゃなくて", "いつだって", "誰だって笑う",
+        "夢じゃない", "嘘じゃなくて", "いつだって", "誰だって笑う", "遠いから見えない", "泣いたけど来た", "寒いので帰る",
+        "何色の空", "車で来た",
     ];
 
     /// Prints what the installed SudachiDict gives for each phrase, as the
@@ -1224,6 +1228,36 @@ mod tests {
                 ("って", "って,助詞,副助詞,*,*,*,*,ッテ,って"),
                 ("笑う", "笑う,動詞,一般,*,*,五段-ワア行,終止形-一般,ワラウ,笑う"),
             ]),
+            ("遠いから見えない", &[
+                ("遠い", "遠い,形容詞,一般,*,*,形容詞,終止形-一般,トオイ,遠い"),
+                ("から", "から,助詞,接続助詞,*,*,*,*,カラ,から"),
+                ("見え", "見え,動詞,一般,*,*,下一段-ア行,未然形-一般,ミエ,見える"),
+                ("ない", "ない,助動詞,*,*,*,助動詞-ナイ,終止形-一般,ナイ,ない"),
+            ]),
+            ("泣いたけど来た", &[
+                ("泣い", "泣い,動詞,一般,*,*,五段-カ行,連用形-イ音便,ナイ,泣く"),
+                ("た", "た,助動詞,*,*,*,助動詞-タ,終止形-一般,タ,た"),
+                ("けど", "けど,助詞,接続助詞,*,*,*,*,ケド,けれど"),
+                ("来", "来,動詞,非自立可能,*,*,カ行変格,連用形-一般,キ,来る"),
+                ("た", "た,助動詞,*,*,*,助動詞-タ,終止形-一般,タ,た"),
+            ]),
+            ("寒いので帰る", &[
+                ("寒い", "寒い,形容詞,一般,*,*,形容詞,連体形-一般,サムイ,寒い"),
+                ("の", "の,助詞,準体助詞,*,*,*,*,ノ,の"),
+                ("で", "で,助動詞,*,*,*,助動詞-ダ,連用形-一般,デ,だ"),
+                ("帰る", "帰る,動詞,一般,*,*,五段-ラ行,終止形-一般,カエル,帰る"),
+            ]),
+            ("何色の空", &[
+                ("何色", "何色,名詞,普通名詞,一般,*,*,*,ナニイロ,何色"),
+                ("の", "の,助詞,格助詞,*,*,*,*,ノ,の"),
+                ("空", "空,名詞,普通名詞,一般,*,*,*,ソラ,空"),
+            ]),
+            ("車で来た", &[
+                ("車", "車,名詞,普通名詞,一般,*,*,*,クルマ,車"),
+                ("で", "で,助詞,格助詞,*,*,*,*,デ,で"),
+                ("来", "来,動詞,非自立可能,*,*,カ行変格,連用形-一般,キ,来る"),
+                ("た", "た,助動詞,*,*,*,助動詞-タ,終止形-一般,タ,た"),
+            ]),
         ];
         let (_, words) = ENTRIES.iter().find(|(known, _)| *known == phrase).expect("a recorded phrase");
         let fields = |details: &str| details.split(',').map(str::to_string).collect();
@@ -1265,6 +1299,18 @@ mod tests {
         assert_eq!(sudachi("星は瞬く"), "hoshi wa matataku");
         assert_eq!(sudachi("夜の灯火"), "yoru no tomoshibi");
         assert_eq!(sudachi("ここに集いし者"), "koko ni tsudoishi mono");
+    }
+
+    #[test]
+    fn sudachidict_words_lean_on_the_one_before_only_after_te_and_ba() {
+        // 来る may lean on a verb before it (持って来た), but not across けど.
+        assert_eq!(sudachi("泣いたけど来た"), "naitakedo kita");
+        assert_eq!(sudachi("遠いから見えない"), "tooikara mienai");
+        assert_eq!(sudachi("歩いている"), "aruiteiru");
+        // Nor after the で that is "by": 車で 来た.
+        assert_eq!(sudachi("車で来た"), "kuruma de kita");
+        // One word to it, and なに.
+        assert_eq!(sudachi("何色の空"), "naniiro no sora");
     }
 
     /// Reads the lines of the dictionary trial (kept outside the repository,
