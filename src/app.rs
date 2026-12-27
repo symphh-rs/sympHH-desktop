@@ -1391,7 +1391,7 @@ impl Shell {
                 match result {
                     Ok(artists) => {
                         this.artist_pictures.insert(source.id.clone(), artists);
-                        this.show_artist_pictures();
+                        this.show_artist_pictures(cx);
                         cx.notify();
                         this.fetch_covers(source, cx);
                         this.tidy_covers(cx);
@@ -1406,10 +1406,44 @@ impl Shell {
     }
 
     /// Give the library's artists the pictures the enabled sources have of them.
-    fn show_artist_pictures(&mut self) {
+    fn show_artist_pictures(&mut self, cx: &mut Context<Self>) {
         let listed: Vec<SourceArtist> =
             self.enabled_sources().filter_map(|s| self.artist_pictures.get(&s.id)).flatten().cloned().collect();
         self.library.set_artist_pictures(&listed);
+        self.make_collages(cx);
+    }
+
+    /// Make the collages that credits of several artists still lack, out of
+    /// the pictures of theirs that are on disk by now.
+    fn make_collages(&mut self, cx: &mut Context<Self>) {
+        let mut wanted = self.library.wanted_collages();
+        wanted.retain(|(collage, _)| self.downloading.insert(collage.clone()));
+        if wanted.is_empty() {
+            return;
+        }
+        cx.spawn(async move |this, cx| {
+            let making = cx.background_executor().spawn({
+                let wanted = wanted.clone();
+                async move {
+                    for (collage, pictures) in &wanted {
+                        if let Err(err) = sources::collage::build(pictures, collage) {
+                            log::warn!("collage not made: {err:#}");
+                        }
+                    }
+                }
+            });
+            making.await;
+            this.update(cx, |this, cx| {
+                for (collage, _) in &wanted {
+                    this.downloading.remove(collage);
+                }
+                if this.library.refresh_covers() {
+                    cx.notify();
+                }
+            })
+            .ok();
+        })
+        .detach();
     }
 
     /// Download the covers and artists' pictures a remote source has that are
@@ -1453,6 +1487,9 @@ impl Shell {
                         this.publish_media();
                         this.update_scheme(cx);
                         cx.notify();
+                    }
+                    if alive {
+                        this.make_collages(cx);
                     }
                     alive
                 });
@@ -1507,7 +1544,7 @@ impl Shell {
             .cloned()
             .collect();
         self.library = Library::build(tracks);
-        self.show_artist_pictures();
+        self.show_artist_pictures(cx);
         if self.source_filter.as_ref().is_some_and(|id| !self.is_enabled(id)) {
             self.source_filter = None;
         }
@@ -8405,12 +8442,15 @@ fn artist_tracks(library: &Library, name: &str) -> Vec<usize> {
 
 /// Every file in the cover cache that something may still show: the covers of
 /// the songs read from each source and of those in the queue, the covers
-/// albums may get from elsewhere, and artists' pictures.
+/// albums may get from elsewhere, and artists' pictures with the collages
+/// made of them, also the ones still being made.
 fn covers_in_use(synced: &HashMap<String, Vec<Track>>, library: &Library, queue: &[Track]) -> HashSet<PathBuf> {
     let songs = synced.values().flatten().chain(queue).filter_map(|track| track.cover.as_ref());
     let albums = library.albums.iter().flat_map(|album| &album.cover_candidates);
-    let artists = library.artists.iter().flat_map(|artist| &artist.picture_candidates);
-    songs.chain(albums).chain(artists).cloned().collect()
+    let artists = library.artists.iter().flat_map(|artist| artist.members.iter().flatten().chain(&artist.picture));
+    let mut in_use: HashSet<PathBuf> = songs.chain(albums).chain(artists).cloned().collect();
+    in_use.extend(library.wanted_collages().into_iter().map(|(collage, _)| collage));
+    in_use
 }
 
 /// Whether every source is switched on and has been read, its artists
@@ -8430,7 +8470,7 @@ fn all_read(
 /// The pictures a source has of artists the library shows, each once, as
 /// `(server id, where it is kept)`.
 fn wanted_pictures(library: &Library, listed: &[SourceArtist]) -> Vec<(String, PathBuf)> {
-    let shown: HashSet<&PathBuf> = library.artists.iter().flat_map(|a| &a.picture_candidates).collect();
+    let shown: HashSet<&PathBuf> = library.artists.iter().flat_map(|a| a.members.iter().flatten()).collect();
     let mut wanted: Vec<(String, PathBuf)> = listed
         .iter()
         .filter_map(|artist| Some((artist.picture_id.clone()?, artist.picture.clone()?)))
@@ -8705,6 +8745,33 @@ mod tests {
         let expected: HashSet<PathBuf> =
             [PathBuf::from("/c/one"), online, picture, PathBuf::from("/c/queued")].into();
         assert_eq!(in_use, expected);
+    }
+
+    #[test]
+    fn a_collage_is_in_use_before_and_after_it_is_made() {
+        let dir = std::env::temp_dir().join(format!("symphh-collage-in-use-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (one, two) = (dir.join("one"), dir.join("two"));
+        for path in [&one, &two] {
+            std::fs::write(path, crate::sources::tiny_picture()).unwrap();
+        }
+        let mut joint = song("1");
+        joint.album_artist = "One & Two".into();
+        let mut library = Library::build(vec![joint]);
+        let artist = |name: &str, picture: &PathBuf| SourceArtist {
+            name: name.into(),
+            picture_id: Some(name.into()),
+            picture: Some(picture.clone()),
+        };
+        library.set_artist_pictures(&[artist("One", &one), artist("Two", &two)]);
+        let collage = crate::sources::collage::path(&[one.clone(), two.clone()]);
+        // Being made: clearing it out now would only have it made again.
+        let in_use = covers_in_use(&HashMap::new(), &library, &[]);
+        assert!(in_use.contains(&collage) && in_use.contains(&one) && in_use.contains(&two));
+        std::fs::write(&collage, crate::sources::tiny_picture()).unwrap();
+        assert!(library.refresh_covers());
+        assert!(covers_in_use(&HashMap::new(), &library, &[]).contains(&collage));
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

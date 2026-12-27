@@ -186,8 +186,35 @@ impl Client {
     }
 
     /// The server's artists, each with the picture it has of them, if any.
+    /// A paged `search3` with an empty query names them all, also those only
+    /// credited on songs, whom `getArtists` leaves out. A server that finds
+    /// nobody that way is asked for `getArtists` instead.
     pub fn artists(&self, source_id: &str) -> Result<Vec<SourceArtist>> {
-        self.get_json("getArtists", &[]).map(|response| artists_from(response, source_id))
+        let mut artists = Vec::new();
+        let mut offset = 0usize;
+        loop {
+            let response = self.get_json(
+                "search3",
+                &[
+                    ("query", "\"\""),
+                    ("artistCount", &PAGE.to_string()),
+                    ("artistOffset", &offset.to_string()),
+                    ("albumCount", "0"),
+                    ("songCount", "0"),
+                ],
+            )?;
+            let found = response.search_result3.map(|r| r.artist).unwrap_or_default();
+            let count = found.len();
+            artists.extend(found.into_iter().filter_map(|artist| artist.into_artist(source_id)));
+            if count < PAGE {
+                break;
+            }
+            offset += count;
+        }
+        if artists.is_empty() {
+            artists = artists_from(self.get_json("getArtists", &[])?, source_id);
+        }
+        Ok(artists)
     }
 
     fn get_bytes(&self, endpoint: &str, params: &[(&str, &str)], limit: u64) -> Result<Vec<u8>> {
@@ -351,6 +378,8 @@ struct ApiError {
 struct SearchResult {
     #[serde(default)]
     song: Vec<Song>,
+    #[serde(default)]
+    artist: Vec<ArtistReply>,
 }
 
 #[derive(Deserialize)]
@@ -417,19 +446,22 @@ impl Song {
     }
 }
 
+impl ArtistReply {
+    /// This artist, or `None` if it has no name.
+    fn into_artist(self, source_id: &str) -> Option<SourceArtist> {
+        let name = self.name.trim();
+        let picture_id = self.cover_art.filter(|id| !id.is_empty());
+        // The same place a track's cover with this id would be kept.
+        let picture = picture_id
+            .as_ref()
+            .and_then(|id| crate::sources::cover_path(&format!("subsonic\n{source_id}\n{id}")).ok());
+        (!name.is_empty()).then(|| SourceArtist { name: name.to_string(), picture_id, picture })
+    }
+}
+
 fn artists_from(response: Response, source_id: &str) -> Vec<SourceArtist> {
     let listed = response.artists.into_iter().flat_map(|a| a.index).flat_map(|i| i.artist);
-    listed
-        .filter_map(|artist| {
-            let name = artist.name.trim();
-            let picture_id = artist.cover_art.filter(|id| !id.is_empty());
-            // The same place a track's cover with this id would be kept.
-            let picture = picture_id
-                .as_ref()
-                .and_then(|id| crate::sources::cover_path(&format!("subsonic\n{source_id}\n{id}")).ok());
-            (!name.is_empty()).then(|| SourceArtist { name: name.to_string(), picture_id, picture })
-        })
-        .collect()
+    listed.filter_map(|artist| artist.into_artist(source_id)).collect()
 }
 
 fn playlists_from(response: Response) -> Vec<PlaylistInfo> {
@@ -556,6 +588,68 @@ mod tests {
         assert!(artists_from(parse_response(absent).unwrap(), "src").is_empty());
     }
 
+    /// A stand-in server on this machine: it answers each request with the
+    /// next reply. Returns its address and, once joined, what was asked.
+    fn stand_in(replies: Vec<String>) -> (String, std::thread::JoinHandle<Vec<String>>) {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let server = std::thread::spawn(move || {
+            let mut asked = Vec::new();
+            for reply in replies {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut request = [0u8; 4096];
+                let read = stream.read(&mut request).unwrap();
+                asked.push(String::from_utf8_lossy(&request[..read]).lines().next().unwrap_or("").to_string());
+                write!(
+                    stream,
+                    "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{reply}",
+                    reply.len()
+                )
+                .unwrap();
+            }
+            asked
+        });
+        (base, server)
+    }
+
+    fn client_of(base: &str) -> Client {
+        let mut client = Client::new(base, "me", Credentials { salt: "s".into(), token: "t".into() });
+        // A proxy set on this machine must not come between the two.
+        client.agent = ureq::Agent::config_builder().proxy(None).build().into();
+        client
+    }
+
+    #[test]
+    fn asks_for_every_artist_also_those_only_credited_on_songs() {
+        // A full page, so there may be more, and then the rest.
+        let named = |n: usize| format!(r#"{{"id":"a{n}","name":"Artist {n}","coverArt":"ar-a{n}"}}"#);
+        let page = |artists: Vec<String>| {
+            format!(r#"{{"subsonic-response":{{"status":"ok","searchResult3":{{"artist":[{}]}}}}}}"#, artists.join(","))
+        };
+        let (base, server) = stand_in(vec![page((0..PAGE).map(named).collect()), page(vec![named(PAGE)])]);
+        let artists = client_of(&base).artists("src").unwrap();
+        assert_eq!(artists.len(), PAGE + 1);
+        assert_eq!(artists[PAGE].picture_id.as_deref(), Some(format!("ar-a{PAGE}").as_str()));
+        let asked = server.join().unwrap();
+        assert!(asked[0].starts_with("GET /rest/search3.view?") && asked[0].contains("&artistOffset=0"), "{}", asked[0]);
+        assert!(asked[0].contains("&artistCount=500&") && asked[0].contains("&songCount=0"), "{}", asked[0]);
+        assert!(asked[1].contains(&format!("&artistOffset={PAGE}")), "{}", asked[1]);
+    }
+
+    #[test]
+    fn a_server_that_finds_no_artists_is_asked_for_its_list_of_them() {
+        let (base, server) = stand_in(vec![
+            r#"{"subsonic-response":{"status":"ok","searchResult3":{}}}"#.to_string(),
+            r#"{"subsonic-response":{"status":"ok","artists":{"index":[{"name":"A","artist":[{"id":"a1","name":"Ado"}]}]}}}"#
+                .to_string(),
+        ]);
+        assert_eq!(client_of(&base).artists("src").unwrap()[0].name, "Ado");
+        let asked = server.join().unwrap();
+        assert!(asked[0].starts_with("GET /rest/search3.view?"), "{}", asked[0]);
+        assert!(asked[1].starts_with("GET /rest/getArtists.view?"), "{}", asked[1]);
+    }
+
     #[test]
     fn a_playlist_keeps_the_servers_order_and_its_repeats() {
         let json = r#"{"subsonic-response":{"status":"ok","playlist":{"id":"p1","name":"Mix","songCount":3,
@@ -582,46 +676,24 @@ mod tests {
     }
 
     #[test]
-    fn asks_a_server_for_its_playlists_and_artists() {
-        // A stand-in server on this machine: it answers each request with the
-        // next reply and records what was asked.
-        use std::io::{Read, Write};
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let base = format!("http://{}", listener.local_addr().unwrap());
-        let replies = [
-            r#"{"subsonic-response":{"status":"ok","playlists":{"playlist":[{"id":"p 1","name":"Mix","songCount":1}]}}}"#,
-            r#"{"subsonic-response":{"status":"ok","playlist":{"id":"p 1","name":"Mix","songCount":1,"entry":[{"id":"42"}]}}}"#,
-            r#"{"subsonic-response":{"status":"failed","error":{"code":70,"message":"not found"}}}"#,
-            r#"{"subsonic-response":{"status":"ok","artists":{"index":[{"name":"A","artist":[{"id":"a1","name":"Ado"}]}]}}}"#,
-        ];
-        let server = std::thread::spawn(move || {
-            let mut asked = Vec::new();
-            for reply in replies {
-                let (mut stream, _) = listener.accept().unwrap();
-                let mut request = [0u8; 4096];
-                let read = stream.read(&mut request).unwrap();
-                asked.push(String::from_utf8_lossy(&request[..read]).lines().next().unwrap_or("").to_string());
-                write!(
-                    stream,
-                    "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{reply}",
-                    reply.len()
-                )
-                .unwrap();
-            }
-            asked
-        });
-        let mut client = Client::new(&base, "me", Credentials { salt: "s".into(), token: "t".into() });
-        // A proxy set on this machine must not come between the two.
-        client.agent = ureq::Agent::config_builder().proxy(None).build().into();
+    fn asks_a_server_for_its_playlists() {
+        let (base, server) = stand_in(
+            [
+                r#"{"subsonic-response":{"status":"ok","playlists":{"playlist":[{"id":"p 1","name":"Mix","songCount":1}]}}}"#,
+                r#"{"subsonic-response":{"status":"ok","playlist":{"id":"p 1","name":"Mix","songCount":1,"entry":[{"id":"42"}]}}}"#,
+                r#"{"subsonic-response":{"status":"failed","error":{"code":70,"message":"not found"}}}"#,
+            ]
+            .map(str::to_string)
+            .into(),
+        );
+        let client = client_of(&base);
         assert_eq!(client.playlists().unwrap().len(), 1);
         let (_, tracks) = client.playlist("p 1", "src").unwrap().unwrap();
         assert_eq!(tracks.len(), 1);
         assert!(client.playlist("gone", "src").unwrap().is_none());
-        assert_eq!(client.artists("src").unwrap()[0].name, "Ado");
         let asked = server.join().unwrap();
         assert!(asked[0].starts_with("GET /rest/getPlaylists.view?"), "{}", asked[0]);
         assert!(asked[1].starts_with("GET /rest/getPlaylist.view?") && asked[1].contains("&id=p%201"), "{}", asked[1]);
-        assert!(asked[3].starts_with("GET /rest/getArtists.view?"), "{}", asked[3]);
         assert!(asked.iter().all(|line| line.starts_with("GET ")));
     }
 }

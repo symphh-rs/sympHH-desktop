@@ -3,6 +3,7 @@
 //! from a background thread.
 
 pub mod jellyfin;
+pub mod collage;
 pub mod coverart;
 pub mod local;
 pub mod lrclib;
