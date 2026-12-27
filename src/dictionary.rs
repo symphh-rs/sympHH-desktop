@@ -202,7 +202,7 @@ pub fn fetch(dictionary: Dictionary, got: &AtomicU64, cancelled: &AtomicBool) ->
         .user_agent(concat!("symphh/", env!("CARGO_PKG_VERSION")))
         .build()
         .into();
-    let mut response = agent.get(pin.url).call().with_context(|| format!("asking for {}", dictionary.name()))?;
+    let mut response = agent.get(pin.url).call().context("connecting to GitHub")?;
     install(&root, pin, &mut response.body_mut().as_reader(), got, cancelled)?;
     for old in other_versions(&root, dictionary) {
         let _ = std::fs::remove_dir_all(old);

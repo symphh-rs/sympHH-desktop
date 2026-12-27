@@ -77,6 +77,7 @@ pub fn set_reader(reader: Option<Reader>) {
 }
 
 /// Which dictionary is being read with.
+#[cfg(test)]
 pub fn reader_kind() -> Option<Dictionary> {
     reader().map(|reader| reader.kind)
 }
