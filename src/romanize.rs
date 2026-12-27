@@ -110,29 +110,128 @@ fn counted(number: &str, counter: char) -> Option<&'static str> {
     })
 }
 
-/// Words IPADIC cuts in two, with the reading of the whole.
-const SPLIT_WORDS: [(&str, &str, &str); 2] = [("高", "鳴り", "タカナリ"), ("エン", "タメ", "エンタメ")];
+/// Words IPADIC cuts into pieces, with the reading of the whole. Some it has
+/// no entry for and reads piece by piece: 兎に角 as a rabbit and a horn.
+const SPLIT_WORDS: [(&[&str], &str); 6] = [
+    (&["高", "鳴り"], "タカナリ"),
+    (&["エン", "タメ"], "エンタメ"),
+    (&["偶", "々"], "タマタマ"),
+    (&["所", "謂"], "イワユル"),
+    // Its entry for 或 is read ある already, and the る was then said again.
+    (&["或", "る"], "アル"),
+    (&["兎", "に", "角"], "トニカク"),
+];
 
-/// Put right readings that IPADIC's word scores get wrong. It knows 一人 and
-/// 二人 as ひとり and ふたり, but scores a number and a counter as far likelier;
-/// and for 間 and この間 it scores the less common reading higher.
+/// Words it has only as nouns, which lyrics use as verbs: the reading of the
+/// verb's stem, and the kana its endings begin with. 彷徨 is ほうこう, but
+/// 彷徨う and 彷徨って are さまよう.
+const VERB_STEMS: [(&str, &str, &str); 1] = [("彷徨", "サマヨ", "うわいっえお")];
+
+/// Words IPADIC does not have at all, with their readings. It hands such a
+/// word back without one, which left its kanji standing in the middle of a
+/// line that was otherwise read.
+const MISSING_WORDS: [(&str, &str); 9] = [
+    ("此方", "コチラ"),
+    ("其方", "ソチラ"),
+    ("其処", "ソコ"),
+    ("此奴", "コイツ"),
+    ("其奴", "ソイツ"),
+    ("此度", "コタビ"),
+    ("此岸", "シガン"),
+    ("屹度", "キット"),
+    ("檸檬", "レモン"),
+];
+
+/// Kanji it does not have either, with how each is read before the kana that
+/// follow it in a word: 此れ, 遙か, 倖せ, 嗤う. Each has one reading there.
+const MISSING_STEMS: [(&str, &str); 10] = [
+    ("此", "コ"),
+    ("其", "ソ"),
+    ("遙", "ハル"),
+    ("倖", "シアワ"),
+    ("嗤", "ワラ"),
+    ("煌", "キラメ"),
+    ("歎", "ナゲ"),
+    ("偶", "タマ"),
+    ("溢", "コボ"),
+    ("癒", "イ"),
+];
+
+/// Kana that follow a word as a particle and never as part of it, so they do
+/// not make one word with a kanji from `MISSING_STEMS`.
+const PARTICLES: [&str; 7] = ["を", "が", "は", "へ", "も", "と", "で"];
+
+/// Put right readings that IPADIC's word scores get wrong, and give one to
+/// the words it does not have. It knows 一人 and 二人 as ひとり and ふたり, but
+/// scores a number and a counter as far likelier; and for 間 and この間 it
+/// scores the less common reading higher.
 fn correct_readings(words: Vec<(String, Vec<String>)>) -> Vec<(String, Vec<String>)> {
     const READING: usize = 7;
+    // The entry of a word read as `reading`, as the dictionary would give it.
+    let read_as = |reading: &str| {
+        let mut details = vec!["*".to_string(); READING + 1];
+        details[0] = "名詞".to_string();
+        details[1] = "一般".to_string();
+        details[READING] = reading.to_string();
+        details
+    };
     let mut out: Vec<(String, Vec<String>)> = Vec::with_capacity(words.len());
     let mut words = words.into_iter().peekable();
     while let Some((mut surface, mut details)) = words.next() {
-        let whole = words
-            .peek()
-            .and_then(|(next, _)| SPLIT_WORDS.iter().find(|(first, second, _)| surface == *first && next == second));
-        if let Some((_, second, reading)) = whole {
-            surface.push_str(second);
-            let mut details = vec!["*".to_string(); READING + 1];
-            details[0] = "名詞".to_string();
-            details[1] = "一般".to_string();
-            details[READING] = reading.to_string();
-            out.push((surface, details));
-            words.next();
+        let whole = SPLIT_WORDS.iter().find(|(pieces, _)| {
+            surface == pieces[0] && words.clone().map(|(next, _)| next).take(pieces.len() - 1).eq(pieces[1..].iter().copied())
+        });
+        if let Some((pieces, reading)) = whole {
+            for piece in &pieces[1..] {
+                surface.push_str(piece);
+                words.next();
+            }
+            out.push((surface, read_as(reading)));
             continue;
+        }
+        // A noun with a verb's ending after it is that verb.
+        if let Some((_, stem, endings)) = VERB_STEMS.iter().find(|(noun, _, _)| surface == *noun)
+            && let Some((ending, ending_details)) = words.peek()
+            && ending.chars().all(is_kana)
+            && ending.chars().next().is_some_and(|first| endings.contains(first))
+        {
+            let said = ending_details.get(READING).filter(|reading| *reading != "*").unwrap_or(ending);
+            let reading = format!("{stem}{said}");
+            let negative = ending == "わ";
+            surface.push_str(ending);
+            out.push((surface, read_as(&reading)));
+            words.next();
+            // The ない after it belongs to the verb: seen after a noun, it was
+            // taken for the adjective and would stand as a word of its own.
+            if negative
+                && let Some((next, next_details)) = words.peek_mut()
+                && next.starts_with('な')
+                && next_details.first().is_some_and(|class| class == "形容詞")
+            {
+                next_details[0] = "助動詞".to_string();
+            }
+            continue;
+        }
+        // A word the dictionary does not have comes without a reading.
+        if details.get(READING).is_none_or(|reading| reading == "*") {
+            if let Some((_, reading)) = MISSING_WORDS.iter().find(|(word, _)| surface == *word) {
+                out.push((surface, read_as(reading)));
+                continue;
+            }
+            // A kanji with the kana that end its word, which the dictionary gave as a word of their own.
+            if let Some((_, stem)) = MISSING_STEMS.iter().find(|(kanji, _)| surface == *kanji)
+                && let Some((ending, ending_details)) = words.peek()
+                && !ending.is_empty()
+                && ending.chars().all(is_kana)
+                && !PARTICLES.contains(&ending.as_str())
+            {
+                let said = ending_details.get(READING).filter(|reading| *reading != "*").unwrap_or(ending);
+                let reading = format!("{stem}{said}");
+                surface.push_str(ending);
+                out.push((surface, read_as(&reading)));
+                words.next();
+                continue;
+            }
         }
         let is = |details: &[String], field: usize, value: &str| details.get(field).is_some_and(|d| d == value);
         // Part of a longer number (十二人) or an ordinal (第二) is read plainly.
@@ -164,6 +263,7 @@ fn correct_readings(words: Vec<(String, Vec<String>)>) -> Vec<(String, Vec<Strin
                 words.next();
             }
         } else if let Some(reading) = details.get_mut(READING) {
+            let before_ta_or_te = words.peek().is_some_and(|(next, _)| next.starts_with(['た', 'て']));
             // あいだ when what comes before says which: 二人の間, 長い間, 巡る間.
             // On its own it is ま (間が悪い, 間もない), as in 知らぬ間に.
             let described = out.last().is_some_and(|(before, d)| {
@@ -173,10 +273,23 @@ fn correct_readings(words: Vec<(String, Vec<String>)>) -> Vec<(String, Vec<Strin
                 "間" if reading == "マ" && described => *reading = "アイダ".to_string(),
                 "この間" => *reading = "コノアイダ".to_string(),
                 "その間" => *reading = "ソノアイダ".to_string(),
+                // It has きじょ, the formal word, which no song means.
+                "貴女" => *reading = "アナタ".to_string(),
+                // Taken for うろつい, of 彷徨く, which is only that before た or て.
+                "彷徨い" if reading == "ウロツイ" && !before_ta_or_te => *reading = "サマヨイ".to_string(),
                 _ => {}
             }
         }
         out.push((surface, details));
+    }
+    // By itself 彼方 is かなた, the far distance. Beside 此方 the two are
+    // あちら and こちら: over there and over here.
+    if out.iter().any(|(surface, _)| surface == "此方") {
+        for (_, details) in out.iter_mut().filter(|(surface, _)| surface == "彼方") {
+            if let Some(reading) = details.get_mut(READING) {
+                *reading = "アチラ".to_string();
+            }
+        }
     }
     out
 }
@@ -602,6 +715,83 @@ mod tests {
         // One reading over the whole word, since it can't be divided.
         let whole = Ruby { text: "二人".into(), reading: Some("ふたり".into()) };
         assert_eq!(furigana("二人の").unwrap()[0], whole);
+    }
+
+    #[test]
+    fn reads_words_the_dictionary_does_not_have() {
+        // It left these in kanji, in the middle of a line otherwise read.
+        assert_eq!(romanize("此方へほら", true).as_deref(), Some("kochira e hora"));
+        assert_eq!(romanize("其処にいる", true).as_deref(), Some("soko ni iru"));
+        assert_eq!(romanize("屹度", true).as_deref(), Some("kitto"));
+        assert_eq!(romanize("檸檬", true).as_deref(), Some("remon"));
+        let here = Ruby { text: "此方".into(), reading: Some("こちら".into()) };
+        assert_eq!(furigana("此方へ").unwrap()[0], here);
+    }
+
+    #[test]
+    fn reads_rare_kanji_with_the_kana_after_them() {
+        assert_eq!(romanize("此れは", true).as_deref(), Some("kore wa"));
+        assert_eq!(romanize("其れは", true).as_deref(), Some("sore wa"));
+        assert_eq!(romanize("遙か", true).as_deref(), Some("haruka"));
+        assert_eq!(romanize("倖せ", true).as_deref(), Some("shiawase"));
+        assert_eq!(romanize("嗤う", true).as_deref(), Some("warau"));
+        assert_eq!(romanize("偶に", true).as_deref(), Some("tamani"));
+        assert_eq!(romanize("偶々", true).as_deref(), Some("tamatama"));
+        // The kana are not said again over the kanji.
+        let far = Ruby { text: "遙".into(), reading: Some("はる".into()) };
+        assert_eq!(furigana("遙か").unwrap()[0], far);
+        // Without kana after it there is no telling how it is read, so it is left alone.
+        assert_eq!(romanize("遙", true), None);
+        // A particle after it is not part of its word.
+        assert_eq!(romanize("倖を", true).as_deref(), Some("倖 o"));
+    }
+
+    #[test]
+    fn over_there_and_over_here_go_together() {
+        assert_eq!(romanize("彼方へほら此方へほら", true).as_deref(), Some("achira e hora kochira e hora"));
+        let there = Ruby { text: "彼方".into(), reading: Some("あちら".into()) };
+        assert_eq!(furigana("彼方へほら此方へほら").unwrap()[0], there);
+        // On its own it is the far distance.
+        assert_eq!(romanize("空の彼方へ", true).as_deref(), Some("sora no kanata e"));
+    }
+
+    #[test]
+    fn set_words_the_dictionary_takes_apart_are_read_whole() {
+        assert_eq!(romanize("所謂", true).as_deref(), Some("iwayuru"));
+        assert_eq!(romanize("或る日", true).as_deref(), Some("aruhi"));
+        // Not a rabbit and a horn.
+        assert_eq!(romanize("兎に角", true).as_deref(), Some("tonikaku"));
+        let show = |line: &str| -> Vec<(String, Option<String>)> {
+            furigana(line).unwrap().into_iter().map(|r| (r.text, r.reading)).collect()
+        };
+        let r = |t: &str, k: &str| (t.to_string(), Some(k.to_string()));
+        let t = |t: &str| (t.to_string(), None);
+        assert_eq!(show("所謂"), [r("所謂", "いわゆる")]);
+        assert_eq!(show("或る"), [r("或", "あ"), t("る")]);
+        assert_eq!(show("兎に角"), [r("兎", "と"), t("に"), r("角", "かく")]);
+    }
+
+    #[test]
+    fn wandering_is_a_verb_when_it_ends_like_one() {
+        assert_eq!(romanize("彷徨う", true).as_deref(), Some("samayou"));
+        assert_eq!(romanize("彷徨って", true).as_deref(), Some("samayotte"));
+        assert_eq!(romanize("彷徨い", true).as_deref(), Some("samayoi"));
+        // The dictionary's other verb, 彷徨く, is left as it is.
+        assert_eq!(romanize("彷徨いた", true).as_deref(), Some("urotsuita"));
+        assert_eq!(romanize("彷徨わない", true).as_deref(), Some("samayowanai"));
+        let stem = Ruby { text: "彷徨".into(), reading: Some("さまよ".into()) };
+        assert_eq!(furigana("彷徨う").unwrap()[0], stem);
+        // As a noun it keeps the reading the dictionary has.
+        assert_eq!(romanize("彷徨を", true).as_deref(), Some("houkou o"));
+        assert_eq!(romanize("彷徨する", true).as_deref(), Some("houkou suru"));
+    }
+
+    #[test]
+    fn you_is_anata_for_a_woman_too() {
+        assert_eq!(romanize("貴女と", true).as_deref(), Some("anata to"));
+        assert_eq!(romanize("貴方と", true).as_deref(), Some("anata to"));
+        let you = Ruby { text: "貴女".into(), reading: Some("あなた".into()) };
+        assert_eq!(furigana("貴女").unwrap()[0], you);
     }
 
     #[test]
