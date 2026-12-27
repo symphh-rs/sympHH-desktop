@@ -246,7 +246,7 @@ fn unpack(zip: &Path, dest: &Path) -> Result<()> {
     for index in 0..archive.len() {
         let mut entry = archive.by_index(index).context("reading the zip file")?;
         let name = entry.name().context("reading the zip file")?.into_owned();
-        let Some((top, inside)) = entry_place(&name).filter(|(top, _)| folder.get_or_insert_with(|| top.to_string()) == top)
+        let Some((_, inside)) = entry_place(&name).filter(|(top, _)| folder.get_or_insert_with(|| top.to_string()) == top)
         else {
             bail!("unexpected file in the zip: {name}");
         };

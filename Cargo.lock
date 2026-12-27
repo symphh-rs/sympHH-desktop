@@ -4221,6 +4221,7 @@ dependencies = [
  "log",
  "md5",
  "memchr",
+ "memmap2",
  "once_cell",
  "rand 0.10.5",
  "rayon",

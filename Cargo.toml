@@ -17,7 +17,9 @@ gpui-kit = "=1.1.0"
 image = "0.25"
 keepawake = "0.6.1"
 keyring = "4.2.0"
-lindera = { version = "7.4.2", default-features = false, features = ["embed-ipadic"] }
+# Splits Japanese lyrics into words. It reads with a dictionary from a folder
+# (see src/dictionary.rs), memory-mapped, so none is inside the program.
+lindera = { version = "7.4.2", default-features = false, features = ["mmap"] }
 lofty = "0.26.0"
 log = "0.4.35"
 material-colors = { version = "0.5.0", features = ["quantize"] }
@@ -33,6 +35,10 @@ unicode-normalization = "0.1"
 ureq = "3.6.0"
 # Unpacks a downloaded dictionary. Deflate only, in Rust, which is all those use.
 zip = { version = "9", default-features = false, features = ["deflate-flate2-zlib-rs"] }
+
+[dev-dependencies]
+# The tests read with the real IPADIC, built into the test program only.
+lindera = { version = "7.4.2", default-features = false, features = ["mmap", "embed-ipadic"] }
 
 [target.'cfg(windows)'.dependencies]
 windows-registry = "0.6.1"

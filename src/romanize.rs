@@ -4,10 +4,18 @@
 //! - Korean: Revised Romanization, syllable by syllable, with the common
 //!   carry-over of a final consonant onto a following vowel.
 //! - Chinese: pinyin with tone marks (the most common reading of each character).
-//! - Japanese: words are split and read with the IPADIC dictionary (so kanji
-//!   get their reading), then written in Hepburn-style romaji.
+//! - Japanese: words are split and read with a dictionary (so kanji get their
+//!   reading), then written in Hepburn-style romaji. Which dictionary is the
+//!   user's choice, and may be none: kana are then still read, kanji are not.
 
+use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, RwLock};
+
+use anyhow::{Result, anyhow};
 use pinyin::ToPinyin as _;
+
+use crate::dictionary::Dictionary;
 
 fn is_hangul(c: char) -> bool {
     ('\u{AC00}'..='\u{D7A3}').contains(&c)
@@ -27,18 +35,66 @@ pub fn looks_japanese<'a>(lines: impl IntoIterator<Item = &'a str>) -> bool {
     lines.into_iter().any(|line| line.chars().any(|c| is_kana(c) && c != 'ー'))
 }
 
-/// The Japanese word splitter, loaded on first use. `None` if the built-in
-/// dictionary fails to load; kana are then still read, kanji are not.
-fn japanese_segmenter() -> Option<&'static lindera::segmenter::Segmenter> {
-    static SEGMENTER: std::sync::OnceLock<Option<lindera::segmenter::Segmenter>> = std::sync::OnceLock::new();
-    SEGMENTER
-        .get_or_init(|| {
-            lindera::dictionary::load_dictionary("embedded://ipadic")
-                .inspect_err(|err| log::warn!("Japanese dictionary: {err}"))
-                .ok()
-                .map(|dictionary| lindera::segmenter::Segmenter::new(lindera::mode::Mode::Normal, dictionary, None))
-        })
-        .as_ref()
+/// A dictionary opened for reading Japanese with.
+pub struct Reader {
+    kind: Dictionary,
+    segmenter: lindera::segmenter::Segmenter,
+}
+
+/// What Japanese lines are read with, and how many times that has changed.
+static READER: RwLock<Option<Arc<Reader>>> = RwLock::new(None);
+static GENERATION: AtomicU64 = AtomicU64::new(0);
+
+/// In the tests the reader starts as the real IPADIC, built into the test
+/// program, so that they need nothing installed.
+#[cfg(test)]
+static TESTS_START: std::sync::Once = std::sync::Once::new();
+
+#[cfg(test)]
+fn current_reader_for_tests() -> Option<Reader> {
+    let dictionary = lindera::dictionary::load_dictionary("embedded://ipadic").ok()?;
+    let segmenter = lindera::segmenter::Segmenter::new(lindera::mode::Mode::Normal, dictionary, None);
+    Some(Reader { kind: Dictionary::Ipadic, segmenter })
+}
+
+/// Open the dictionary kept in `folder`. Its large parts are mapped from the
+/// files, not read into memory.
+pub fn open(kind: Dictionary, folder: &Path) -> Result<Reader> {
+    let dictionary = lindera::dictionary::load_fs_dictionary(folder)
+        .map_err(|err| anyhow!("opening the dictionary in {}: {err}", folder.display()))?;
+    let segmenter = lindera::segmenter::Segmenter::new(lindera::mode::Mode::Normal, dictionary, None);
+    Ok(Reader { kind, segmenter })
+}
+
+/// Read Japanese with `reader` from now on, or with none.
+pub fn set_reader(reader: Option<Reader>) {
+    #[cfg(test)]
+    TESTS_START.call_once(|| {});
+    if let Ok(mut current) = READER.write() {
+        *current = reader.map(Arc::new);
+    }
+    GENERATION.fetch_add(1, Ordering::SeqCst);
+}
+
+/// Which dictionary is being read with.
+pub fn reader_kind() -> Option<Dictionary> {
+    reader().map(|reader| reader.kind)
+}
+
+/// A number that goes up each time the reader is changed. Readings worked
+/// out before a change are out of date after it.
+pub fn generation() -> u64 {
+    GENERATION.load(Ordering::SeqCst)
+}
+
+fn reader() -> Option<Arc<Reader>> {
+    #[cfg(test)]
+    TESTS_START.call_once(|| {
+        if let Ok(mut current) = READER.write() {
+            *current = current_reader_for_tests().map(Arc::new);
+        }
+    });
+    READER.read().ok()?.clone()
 }
 
 /// A Japanese line split into words, each with its dictionary entry's fields.
@@ -46,8 +102,8 @@ fn japanese_segmenter() -> Option<&'static lindera::segmenter::Segmenter> {
 /// ASCII punctuation is kept out of the dictionary's sight. It does not know
 /// it and takes it for a noun, which makes the word after it look like the end
 /// of a compound: the 心 (こころ) in "(hey!)心" would be read しん, as in 好奇心.
-fn japanese_words(line: &str) -> Option<Vec<(String, Vec<String>)>> {
-    let segmenter = japanese_segmenter()?;
+fn japanese_words(reader: &Reader, line: &str) -> Option<Vec<(String, Vec<String>)>> {
+    let segmenter = &reader.segmenter;
     let mut words = Vec::new();
     let mut rest = line;
     while let Some(first) = rest.chars().next() {
@@ -295,11 +351,11 @@ fn correct_readings(words: Vec<(String, Vec<String>)>) -> Vec<(String, Vec<Strin
 }
 
 /// A Japanese line read word by word with the dictionary.
-fn japanese_line(line: &str) -> Option<String> {
+fn japanese_line(reader: &Reader, line: &str) -> Option<String> {
     // Words as (kana reading or literal text, is it Japanese). Endings that
     // belong to the word before them are appended to it.
     let mut words: Vec<(String, bool)> = Vec::new();
-    for (surface, details) in japanese_words(line)? {
+    for (surface, details) in japanese_words(reader, line)? {
         let field = |i: usize| details.get(i).map(String::as_str).filter(|d| *d != "*");
         let japanese = surface.chars().any(|c| is_kana(c) || is_han(c));
         if !japanese {
@@ -400,6 +456,12 @@ fn split_at_inner_kana(core: &str, reading: &str) -> Vec<Ruby> {
 /// Kana that the word already spells out (okurigana) are left outside the
 /// reading. `None` when the line has no kanji or the dictionary is unavailable.
 pub fn furigana(line: &str) -> Option<Vec<Ruby>> {
+    furigana_with(reader().as_deref(), line)
+}
+
+/// `furigana` with a given dictionary. Without one there are none.
+fn furigana_with(reader: Option<&Reader>, line: &str) -> Option<Vec<Ruby>> {
+    let reader = reader?;
     if !line.chars().any(is_han) {
         return None;
     }
@@ -413,7 +475,7 @@ pub fn furigana(line: &str) -> Option<Vec<Ruby>> {
             _ => out.push(Ruby { text: text.to_string(), reading: None }),
         }
     };
-    for (surface, details) in japanese_words(line)? {
+    for (surface, details) in japanese_words(reader, line)? {
         let reading = details.get(7).filter(|d| *d != "*");
         let (Some(reading), true) = (reading, surface.chars().any(is_han)) else {
             plain(&mut out, &surface);
@@ -455,11 +517,17 @@ pub fn furigana(line: &str) -> Option<Vec<Ruby>> {
 /// The romanised line, or `None` when there is nothing to romanise.
 /// `japanese` says how to treat Han characters (see `looks_japanese`).
 pub fn romanize(line: &str, japanese: bool) -> Option<String> {
+    romanize_with(reader().as_deref(), line, japanese)
+}
+
+/// `romanize` with a given dictionary. Without one, kana are still read and
+/// kanji are left as they are.
+fn romanize_with(reader: Option<&Reader>, line: &str, japanese: bool) -> Option<String> {
     if !line.chars().any(|c| is_hangul(c) || is_kana(c) || is_han(c)) {
         return None;
     }
     if japanese && !line.chars().any(is_hangul) {
-        if let Some(out) = japanese_line(line) {
+        if let Some(out) = reader.and_then(|reader| japanese_line(reader, line)) {
             let out = out.split_whitespace().collect::<Vec<_>>().join(" ");
             return (out != line.trim() && !out.is_empty()).then_some(out);
         }
@@ -792,6 +860,45 @@ mod tests {
         assert_eq!(romanize("貴方と", true).as_deref(), Some("anata to"));
         let you = Ruby { text: "貴女".into(), reading: Some("あなた".into()) };
         assert_eq!(furigana("貴女").unwrap()[0], you);
+    }
+
+    #[test]
+    fn without_a_dictionary_kana_are_read_and_kanji_left() {
+        assert_eq!(romanize_with(None, "君の名は", true).as_deref(), Some("君 no 名 ha"));
+        assert_eq!(romanize_with(None, "ありがとう", true).as_deref(), Some("arigatou"));
+        assert_eq!(furigana_with(None, "君の名は"), None);
+    }
+
+    #[test]
+    fn a_change_of_dictionary_is_counted() {
+        let before = generation();
+        // The same one again: the count still moves, which is what callers watch.
+        set_reader(current_reader_for_tests());
+        assert!(generation() > before);
+        assert_eq!(reader_kind(), Some(Dictionary::Ipadic));
+    }
+
+    #[test]
+    fn a_broken_dictionary_folder_does_not_open() {
+        let dir = std::env::temp_dir().join(format!("symphh-broken-dictionary-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("metadata.json"), b"{}").unwrap();
+        assert!(open(Dictionary::Ipadic, &dir).is_err());
+        assert!(open(Dictionary::Ipadic, &dir.join("missing")).is_err());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// Needs IPADIC installed (see `dictionary::tests::fetches_the_real_ipadic`);
+    /// run with `--ignored`.
+    #[test]
+    #[ignore]
+    fn the_installed_ipadic_reads_as_the_embedded_one() {
+        let root = crate::dictionary::root().unwrap();
+        let opened = open(Dictionary::Ipadic, &crate::dictionary::folder(&root, Dictionary::Ipadic)).unwrap();
+        for line in ["君の名は", "東京へ行った", "私は音楽が好きです", "彼方へほら此方へほら", "二人で歩いた道", "胸の高鳴りを聞け"] {
+            assert_eq!(romanize_with(Some(&opened), line, true), romanize(line, true), "{line}");
+            assert_eq!(furigana_with(Some(&opened), line), furigana(line), "{line}");
+        }
     }
 
     #[test]
