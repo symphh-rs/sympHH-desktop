@@ -13,6 +13,8 @@ use std::time::Duration;
 use gpui_kit::assets::IconName as Lucide;
 use gpui_kit::base::ScrollBounce;
 use gpui_kit::component::button::{Button, ButtonGroup, ButtonRounded, ButtonVariants as _};
+use gpui_kit::component::checkbox::Checkbox;
+use gpui_kit::component::radio::Radio;
 use gpui_kit::component::scroll::{ScrollableElement as _, Scrollbar, ScrollbarMode};
 use gpui_kit::component::switch::Switch;
 use gpui_kit::component::input::{Input, InputEvent, InputState};
@@ -518,6 +520,43 @@ struct DictionaryDownload {
     failed: Option<String>,
 }
 
+/// What is chosen on the first-start card: the dictionaries to get, and the
+/// one of them to read with. The one in use is always one that is ticked.
+#[derive(Clone, Debug, PartialEq)]
+struct DictionaryChoice {
+    ticked: Vec<Dictionary>,
+    in_use: Option<Dictionary>,
+}
+
+impl DictionaryChoice {
+    /// As the card opens: IPADIC, which is what sympHH read with while it
+    /// had a dictionary built in.
+    fn start() -> Self {
+        Self { ticked: vec![Dictionary::Ipadic], in_use: Some(Dictionary::Ipadic) }
+    }
+
+    /// Tick a dictionary, or untick it. The first one ticked is the one in
+    /// use; unticking the one in use hands that to another ticked one.
+    fn toggle(&mut self, dictionary: Dictionary) {
+        if self.ticked.contains(&dictionary) {
+            dictionary::forget(&mut self.in_use, &mut self.ticked, dictionary);
+        } else {
+            dictionary::want(&mut self.in_use, &mut self.ticked, dictionary);
+        }
+    }
+
+    /// Choose the one to read with, which also ticks it.
+    fn mark(&mut self, dictionary: Dictionary) {
+        dictionary::want(&mut self.in_use, &mut self.ticked, dictionary);
+        self.in_use = Some(dictionary);
+    }
+
+    /// What the button that goes on says.
+    fn button(&self) -> &'static str {
+        if self.ticked.is_empty() { "Continue" } else { "Get and continue" }
+    }
+}
+
 /// Where a dictionary stands, as its row in Settings shows it.
 #[derive(Debug, PartialEq)]
 enum DictionaryRow {
@@ -662,6 +701,9 @@ pub struct Shell {
     /// Where the covers being downloaded right now will be kept, so that none
     /// is downloaded twice at once.
     downloading: HashSet<PathBuf>,
+    /// The first-start card's choice so far, while the card is up: until the
+    /// question which dictionary to get has been answered.
+    dictionary_choice: Option<DictionaryChoice>,
     /// The dictionaries being downloaded, and those whose download failed.
     dictionary_downloads: HashMap<Dictionary, DictionaryDownload>,
     /// Whether the window is being redrawn for a download's progress.
@@ -994,6 +1036,7 @@ impl Shell {
             synced: HashMap::new(),
             artist_pictures: HashMap::new(),
             downloading: HashSet::new(),
+            dictionary_choice: (!settings.dictionary_asked).then(DictionaryChoice::start),
             dictionary_downloads: HashMap::new(),
             watching_downloads: false,
             server_playlists: HashMap::new(),
@@ -2235,6 +2278,107 @@ impl Shell {
         // Its files go once reading has moved to the one in use now.
         self.read_with_dictionary(Some(dictionary), cx);
         cx.notify();
+    }
+
+    /// The card that asks, the first time, which Japanese dictionary to get.
+    /// It stays until one of its two buttons is pressed.
+    fn dictionary_card(&self, choice: &DictionaryChoice, p: Palette, cx: &mut Context<Self>) -> impl IntoElement {
+        let rows = Dictionary::ALL.map(|dictionary| {
+            let (tick, mark) = match dictionary {
+                Dictionary::Ipadic => ("choose-ipadic", "use-ipadic"),
+                Dictionary::Sudachi => ("choose-sudachi", "use-sudachi"),
+            };
+            let change = |act: fn(&mut DictionaryChoice, Dictionary)| {
+                cx.listener(move |this, _: &bool, _, cx| {
+                    if let Some(choice) = &mut this.dictionary_choice {
+                        act(choice, dictionary);
+                    }
+                    cx.notify();
+                })
+            };
+            h_flex()
+                .gap_4()
+                .items_center()
+                .child(
+                    Checkbox::new(tick)
+                        .checked(choice.ticked.contains(&dictionary))
+                        .on_click(change(DictionaryChoice::toggle)),
+                )
+                .child(
+                    v_flex()
+                        .flex_1()
+                        .min_w_0()
+                        .child(
+                            h_flex()
+                                .gap_3()
+                                .items_baseline()
+                                .child(div().font_weight(FontWeight::MEDIUM).child(dictionary.name()))
+                                .child(div().text_xs().text_color(p.on_surface_variant).child(dictionary.sizes())),
+                        )
+                        .child(div().text_xs().text_color(p.on_surface_variant).child(dictionary.blurb())),
+                )
+                .child(
+                    Radio::new(mark)
+                        .label("use")
+                        .checked(choice.in_use == Some(dictionary))
+                        .on_click(change(DictionaryChoice::mark)),
+                )
+        });
+        let button = |id: &'static str, label: &'static str| {
+            Button::new(id).rounded(ButtonRounded::Size(px(20.))).label(label)
+        };
+        div()
+            .id("dictionary-scrim")
+            .absolute()
+            .inset_0()
+            .occlude()
+            .flex()
+            .items_center()
+            .justify_center()
+            .bg(gpui_kit::black().opacity(0.5))
+            .child(
+                v_flex()
+                    .id("dictionary-card")
+                    .w(px(560.))
+                    .p_6()
+                    .gap_5()
+                    .rounded(px(28.))
+                    .bg(p.surface_container_high)
+                    .child(div().font_family(DISPLAY_FONT).text_size(px(24.)).child("Japanese lyrics"))
+                    .child(div().text_sm().text_color(p.on_surface_variant).child(
+                        "sympHH can show furigana and a romanised line for Japanese lyrics. For kanji it needs a \
+                         dictionary. Choose which to get. You can change this later in Settings.",
+                    ))
+                    .children(rows)
+                    .child(
+                        h_flex()
+                            .pt_2()
+                            .gap_2()
+                            .justify_end()
+                            .child(button("dictionary-none-at-all", "No dictionary").ghost().on_click(cx.listener(
+                                |this, _, _, cx| this.answer_dictionary_card(DictionaryChoice { ticked: Vec::new(), in_use: None }, cx),
+                            )))
+                            .child(button("dictionary-continue", choice.button()).primary().on_click(cx.listener(
+                                |this, _, _, cx| {
+                                    if let Some(choice) = this.dictionary_choice.clone() {
+                                        this.answer_dictionary_card(choice, cx);
+                                    }
+                                },
+                            ))),
+                    ),
+            )
+    }
+
+    /// The first-start question is answered: get what was ticked and read
+    /// with what was marked. The card does not come again.
+    fn answer_dictionary_card(&mut self, choice: DictionaryChoice, cx: &mut Context<Self>) {
+        self.dictionary_choice = None;
+        self.settings.dictionary_asked = true;
+        self.save_settings();
+        for dictionary in &choice.ticked {
+            self.get_dictionary(*dictionary, cx);
+        }
+        self.use_dictionary(choice.in_use, cx);
     }
 
     /// Settings: the dictionaries Japanese lyrics can be read with, one row
@@ -8101,6 +8245,8 @@ impl Render for Shell {
         let visualizer = self.visualizer_open.then(|| self.visualizer_view(window, p, cx).into_any_element());
         let picker = self.adding.clone().map(|tracks| self.playlist_picker(&tracks, p, cx).into_any_element());
         let shortcuts = self.show_shortcuts.then(|| self.shortcuts_overlay(p, cx).into_any_element());
+        let dictionaries =
+            self.dictionary_choice.clone().map(|choice| self.dictionary_card(&choice, p, cx).into_any_element());
         // Shortcuts need focus somewhere inside the window.
         if window.focused(cx).is_none() {
             self.focus.focus(window, cx);
@@ -8186,6 +8332,7 @@ impl Render for Shell {
             .children(visualizer)
             .children(picker)
             .children(shortcuts)
+            .children(dictionaries)
     }
 }
 
@@ -8974,7 +9121,7 @@ fn colour_pieces(length: f32) -> Vec<(f32, f32)> {
 mod tests {
     // Not `super::*`: GPUI has a `test` attribute of its own.
     use super::{
-        Arc, AtomicU64, Dictionary, DictionaryDownload, DictionaryRow, Duration, HashMap, HashSet, Library, Locator, LyricFit, LyricLine, PathBuf,
+        Arc, AtomicU64, Dictionary, DictionaryChoice, DictionaryDownload, DictionaryRow, Duration, HashMap, HashSet, Library, Locator, LyricFit, LyricLine, PathBuf,
         PlaylistInfo, QUIET_ENERGY, ServerPlaylists, SourceArtist,
         SourceConfig, Status, Thinned, Track, TrackKey, album_tracks, all_read, covers_in_use, dictionary_row, lyric_block,
         readings_of,
@@ -9182,6 +9329,25 @@ mod tests {
         assert!(should_fetch(&downloads, Dictionary::Sudachi, false));
         downloads.insert(Dictionary::Ipadic, download(false, Some("offline")));
         assert!(should_fetch(&downloads, Dictionary::Ipadic, false), "one that failed can be tried again");
+    }
+
+    #[test]
+    fn the_first_start_card_keeps_one_ticked_dictionary_in_use() {
+        use Dictionary::{Ipadic, Sudachi};
+        let mut choice = DictionaryChoice::start();
+        assert_eq!(choice, DictionaryChoice { ticked: vec![Ipadic], in_use: Some(Ipadic) });
+        assert_eq!(choice.button(), "Get and continue");
+        choice.toggle(Sudachi);
+        assert_eq!((choice.ticked.clone(), choice.in_use), (vec![Ipadic, Sudachi], Some(Ipadic)));
+        choice.toggle(Ipadic);
+        assert_eq!((choice.ticked.clone(), choice.in_use), (vec![Sudachi], Some(Sudachi)), "the mark moves to the other");
+        choice.toggle(Sudachi);
+        assert_eq!((choice.ticked.clone(), choice.in_use), (vec![], None));
+        assert_eq!(choice.button(), "Continue");
+        choice.toggle(Sudachi);
+        assert_eq!(choice.in_use, Some(Sudachi), "ticking with none in use marks it");
+        choice.mark(Ipadic);
+        assert_eq!((choice.ticked.len(), choice.in_use), (2, Some(Ipadic)), "marking one ticks it");
     }
 
     #[test]
