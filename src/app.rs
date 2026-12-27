@@ -394,15 +394,21 @@ const STYLES: [(Visualizer, &str); 12] = [
     (Visualizer::AsciiWave, "ASCII line"),
 ];
 
+/// How high the reading and the English under the sung line are, as shares
+/// of the text size.
+const READING_ROW: f32 = 0.8;
+const ENGLISH_ROW: f32 = 0.95;
+
 /// The sizes the visualiser's lyrics are set in, which depend on their room.
 #[derive(Clone, Copy, Debug, PartialEq)]
 struct LyricFit {
-    /// Text size of the lines, and the height of a row of it.
+    /// Text size of the lines, and the height of a row of it with furigana
+    /// over it (the same as without, when these lyrics have none).
     size: f32,
     text: f32,
     /// Room between one line and the next.
     gap: f32,
-    /// What the sung line has under it: its reading and its English.
+    /// The most the sung line has under it: its reading and its English.
     extra: f32,
 }
 
@@ -430,14 +436,16 @@ impl LyricFit {
         if needed <= height { fit } else { at((largest * height / needed).max(13.)) }
     }
 
-    /// Height of a line that takes `rows` rows.
-    fn line(&self, rows: usize) -> f32 {
-        rows as f32 * self.text + self.gap
+    /// Height of a line that takes `rows` rows, `ruby` telling whether it
+    /// has furigana over it. One without them keeps none of their room, or
+    /// it would stand further from its neighbours than they from each other.
+    fn line(&self, rows: usize, ruby: bool) -> f32 {
+        rows as f32 * if ruby { self.text } else { self.size * 1.24 } + self.gap
     }
 
     /// Height of `lines` lines of one row, with the sung one in the exact middle.
     fn height(&self, lines: usize) -> f32 {
-        lines as f32 * self.line(1) + 2. * self.extra
+        lines as f32 * (self.text + self.gap) + 2. * self.extra
     }
 }
 
@@ -449,6 +457,28 @@ fn ruby_size(size: f32) -> f32 {
 /// Height of the row of furigana over text of `size`.
 fn ruby_height(size: f32) -> f32 {
     ruby_size(size) * 1.15
+}
+
+/// How much longer its furigana make a line of text of `size`: by what each
+/// reading sticks out past its kanji. Kana are as wide as they are high, as
+/// kanji are.
+fn ruby_spread(pieces: &[crate::romanize::Ruby], size: f32) -> f32 {
+    let over = |piece: &crate::romanize::Ruby| {
+        let reading = piece.reading.as_ref()?.chars().count() as f32 * ruby_size(size);
+        Some((reading - piece.text.chars().count() as f32 * size).max(0.))
+    };
+    pieces.iter().filter_map(over).sum()
+}
+
+/// How the lyrics beside the drawing stand in a room `room` wide when their
+/// longest line is `longest` wide: `(where they begin, how wide they are)`.
+/// They are as wide as that line, so that it needs no second row while there
+/// is room for it, and stand in the middle, so that a song of short lines
+/// does not hug one side and one of long lines does not run off the other.
+fn lyric_block(longest: f32, room: f32) -> (f32, f32) {
+    // A little to spare: measured a hair short, a line would wrap after all.
+    let width = (longest * 1.03 + 4.).min(room);
+    ((room - width) / 2., width)
 }
 
 /// A line of Japanese with kanji: each kanji run carries its reading, half
@@ -4600,19 +4630,37 @@ impl Shell {
         let layout = self.settings.visual_layout;
         let beside = matches!(layout.lyrics, LyricPlace::Left | LyricPlace::Right);
         let (reading, english) = self.visual_lyric_extras();
-        let under = if reading { 0.8 } else { 0. } + if english { 0.95 } else { 0. };
+        let under = if reading { READING_ROW } else { 0. } + if english { ENGLISH_ROW } else { 0. };
         Some(LyricFit::new(layout.lines(), beside, room, self.has_furigana(), under))
     }
 
     /// The lyrics beside, above or below the visualiser, the sung line in the
-    /// middle of a box `height` high.
-    fn visual_lyrics(&self, fit: LyricFit, (width, height): (f32, f32), window: &Window, p: Palette) -> Option<AnyElement> {
+    /// middle of a box `height` high. Beside the drawing they may also use
+    /// the `spare` room it leaves on their side.
+    fn visual_lyrics(
+        &self,
+        fit: LyricFit,
+        (width, height): (f32, f32),
+        spare: f32,
+        window: &Window,
+        p: Palette,
+    ) -> Option<AnyElement> {
         let Lyrics::Ready(lines) = &self.lyrics else { return None };
         let layout = self.settings.visual_layout;
         let beside = matches!(layout.lyrics, LyricPlace::Left | LyricPlace::Right);
         let furigana = self.has_furigana();
         let (reading, english) = self.visual_lyric_extras();
-        let LyricFit { size, extra, .. } = fit;
+        let size = fit.size;
+        let has = |of: &[Option<String>], line: usize| of.get(line).is_some_and(Option::is_some);
+        let has_ruby = |line: usize| furigana && self.lyric_ruby.get(line).is_some_and(Option::is_some);
+        // The room a line has under it while it is sung: for the reading and
+        // the English that this very line has. A line in another language,
+        // which has neither, opens no room at all.
+        let under = |line: usize| {
+            let reading = if reading && has(&self.lyric_readings, line) { READING_ROW } else { 0. };
+            let english = if english && has(&self.lyric_translations, line) { ENGLISH_ROW } else { 0. };
+            size * (reading + english)
+        };
         // How many rows a line takes, as it will be wrapped.
         const MOST: usize = 3;
         let mut weight = font(DISPLAY_FONT);
@@ -4629,12 +4677,33 @@ impl Shell {
             };
             window.text_system().shape_text(text.clone().into(), px(size), &[run], wrap, None).unwrap_or_default()
         };
+        // Beside the drawing the lines are set as wide as the longest of them
+        // and stand in the middle of the room there is, the room the drawing
+        // spares included. `from` is where they begin, counted from the edge
+        // of their own room.
+        let (from, width) = if beside {
+            let on_one_row = |line: usize| {
+                let text = shape(line, None).iter().map(|row| f32::from(row.width())).fold(0., f32::max);
+                let ruby = self.lyric_ruby.get(line).and_then(Option::as_ref).filter(|_| furigana);
+                text + ruby.map_or(0., |pieces| ruby_spread(pieces, size))
+            };
+            let longest = (0..lines.len()).map(on_one_row).fold(0., f32::max);
+            let (from, block) = lyric_block(longest, width + spare);
+            // On the right the spare room lies before their own.
+            (if layout.lyrics == LyricPlace::Right { from - spare } else { from }, block)
+        } else {
+            (0., width)
+        };
         let tall = |line: usize| {
-            if !beside || lines[line].text.is_empty() {
-                return fit.line(1);
+            // Above or below the drawing every line is one row, and all stand level.
+            if !beside {
+                return fit.line(1, furigana);
+            }
+            if lines[line].text.is_empty() {
+                return fit.line(1, false);
             }
             let rows: usize = shape(line, Some(px(width))).iter().map(|line| line.wrap_boundaries().len() + 1).sum();
-            fit.line(rows.clamp(1, MOST))
+            fit.line(rows.clamp(1, MOST), has_ruby(line))
         };
         // Above or below the drawing a line has one row: a long one is set
         // smaller rather than cut off.
@@ -4645,17 +4714,19 @@ impl Shell {
             let long = shape(line, None).iter().map(|line| f32::from(line.width())).fold(0., f32::max);
             size * (width * 0.98 / long.max(1.)).clamp(0.5, 1.)
         };
-        let rows = crate::visualizer::lyric_rows(self.visual_lyric_at?, layout.lines(), lines.len(), tall, extra);
+        let rows = crate::visualizer::lyric_rows(self.visual_lyric_at?, layout.lines(), lines.len(), tall, under);
         let aligned = move |d: Div| if beside { d.items_start() } else { d.items_center().text_center() };
         Some(
             div()
                 .relative()
-                .w_full()
+                .left(px(from))
+                .w(px(width))
                 .h(px(height))
                 .overflow_hidden()
                 .children(rows.into_iter().map(|at| {
                     let ruby = self.lyric_ruby.get(at.line).cloned().flatten().filter(|_| furigana);
                     let line = div().max_w_full().font_family(DISPLAY_FONT).font_weight(FontWeight::MEDIUM);
+                    let extra = under(at.line);
                     let under = |on: bool, lines: &[Option<String>], share: f32, tall: f32| {
                         lines.get(at.line).cloned().flatten().filter(|_| on).map(|text| {
                             div()
@@ -4686,7 +4757,7 @@ impl Shell {
                                 // Keeps lines without kanji level with those that have them.
                                 .when(furigana && !beside, |d| d.pt(px(ruby_height(size))))
                                 .text_size(px(text))
-                                .line_height(px(size * if furigana { 1.2 } else { 1.24 }))
+                                .line_height(px(size * if furigana && !beside { 1.2 } else { 1.24 }))
                                 .map(|d| if beside { d.line_clamp(MOST) } else { d.truncate() })
                                 .child(lines[at.line].text.clone()),
                         })
@@ -4699,8 +4770,8 @@ impl Shell {
                                 .overflow_hidden()
                                 .opacity((at.sung * 2. - 1.).max(0.))
                                 .text_color(p.on_surface_variant)
-                                .children(under(reading, &self.lyric_readings, 0.5, 0.8))
-                                .children(under(english, &self.lyric_translations, 0.6, 0.95).map(|d| d.italic()))
+                                .children(under(reading, &self.lyric_readings, 0.5, READING_ROW))
+                                .children(under(english, &self.lyric_translations, 0.6, ENGLISH_ROW).map(|d| d.italic()))
                         }))
                 }))
                 .into_any_element(),
@@ -5209,8 +5280,10 @@ impl Shell {
             Some(fit) => fit.height(layout.lines()).max(72.),
             None => 0.,
         };
-        let lyrics = fit.and_then(|fit| self.visual_lyrics(fit, (lyric_room.0, lyric_height), window, p));
-        let (taken_w, taken_h) = match &lyrics {
+        // The lyrics are only made further down, once it is known what room the
+        // drawing spares them.
+        let fit = fit.filter(|_| matches!(self.lyrics, Lyrics::Ready(_)));
+        let (taken_w, taken_h) = match fit {
             Some(_) if beside => (lyric_room.0 + 48., 0.),
             Some(_) => (0., lyric_height + 16.),
             None => (0., 0.),
@@ -5228,12 +5301,22 @@ impl Shell {
         // A ring fills a square, which can stand anywhere along the width.
         let square = w.min(h);
         let radius = square * drawing.cover_radius();
+        // What is left of the width beside the ring, on the side the lyrics
+        // are on, is theirs to use: long lines need not wrap next to a gap.
+        let ring_left = (w - square) / 2. * (1. + self.visual_ring_at);
+        let spare = match layout.lyrics {
+            LyricPlace::Right if ring => w - square - ring_left,
+            LyricPlace::Left if ring => ring_left,
+            _ => 0.,
+        };
+        let lyrics =
+            fit.and_then(|fit| self.visual_lyrics(fit, (lyric_room.0, lyric_height), spare, window, p));
         let frame = if ring {
             div()
                 .absolute()
                 .size(px(square))
                 .top(px((h - square) / 2.))
-                .left(px((w - square) / 2. * (1. + self.visual_ring_at)))
+                .left(px(ring_left))
         } else {
             div().relative().size_full()
         };
@@ -8574,8 +8657,10 @@ fn colour_pieces(length: f32) -> Vec<(f32, f32)> {
 mod tests {
     // Not `super::*`: GPUI has a `test` attribute of its own.
     use super::{
-        Duration, HashMap, HashSet, Library, Locator, PathBuf, PlaylistInfo, QUIET_ENERGY, ServerPlaylists, SourceArtist,
-        SourceConfig, Status, Thinned, Track, TrackKey, album_tracks, all_read, covers_in_use, ring_turn,
+        Duration, HashMap, HashSet, Library, Locator, LyricFit, PathBuf, PlaylistInfo, QUIET_ENERGY, ServerPlaylists,
+        SourceArtist,
+        SourceConfig, Status, Thinned, Track, TrackKey, album_tracks, all_read, covers_in_use, lyric_block, ring_turn,
+        ruby_spread,
         artist_tracks, colour_pieces, drifted, held_tracks, mixed, no_rows_text, seek_redraw, server_playlist_detail, thin_out,
         unknown_tracks, wanted_pictures,
     };
@@ -8722,6 +8807,45 @@ mod tests {
         let titles: Vec<&str> =
             held_tracks(&after, &keys).into_iter().map(|i| after.tracks[i].title.as_str()).collect();
         assert_eq!(titles, ["1", "2", "2", "3"]);
+    }
+
+    #[test]
+    fn a_lyric_line_is_only_as_high_as_what_it_shows() {
+        // Lyrics with furigana on some lines, beside the drawing.
+        let fit = LyricFit::new(7, true, (600., 800.), true, 1.75);
+        assert_eq!(fit.line(1, false), fit.size * 1.24 + fit.gap, "a line without furigana keeps none of their room");
+        assert_eq!(fit.line(1, true) - fit.line(1, false), fit.text - fit.size * 1.24);
+        assert!(fit.line(1, true) > fit.line(1, false));
+        assert_eq!(fit.line(2, false) - fit.line(1, false), fit.size * 1.24, "a second row adds a row, not a gap");
+        // Lyrics without furigana at all: nothing to tell apart.
+        let plain = LyricFit::new(7, true, (600., 800.), false, 0.);
+        assert_eq!(plain.line(1, true), plain.line(1, false));
+    }
+
+    #[test]
+    fn lyrics_beside_the_drawing_stand_in_the_middle_of_their_room() {
+        // A song of short lines: as wide as its longest, with as much room left as right.
+        let (from, width) = lyric_block(500., 1000.);
+        assert!(width >= 500. && width < 540., "{width}");
+        assert!((from - (1000. - width) / 2.).abs() < 1e-3);
+        // A song of long lines gets all of the room, from its start.
+        assert_eq!(lyric_block(1500., 1000.), (0., 1000.));
+        // The longer the lines, the further towards the start they begin.
+        assert!(lyric_block(800., 1000.).0 < lyric_block(300., 1000.).0);
+    }
+
+    #[test]
+    fn furigana_wider_than_their_kanji_make_a_line_longer() {
+        let piece = |text: &str, reading: Option<&str>| crate::romanize::Ruby {
+            text: text.into(),
+            reading: reading.map(str::to_string),
+        };
+        // Furigana are half the size: two fit over one kanji, a third sticks out by half a letter.
+        assert_eq!(ruby_spread(&[piece("惑", Some("まど"))], 40.), 0.);
+        assert_eq!(ruby_spread(&[piece("志", Some("こころざし"))], 40.), 60.);
+        let line = [piece("志", Some("こころざし")), piece("を", None), piece("一", Some("ひと")), piece("つに", None)];
+        assert_eq!(ruby_spread(&line, 40.), 60.);
+        assert_eq!(ruby_spread(&[], 40.), 0.);
     }
 
     #[test]

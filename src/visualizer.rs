@@ -333,8 +333,16 @@ pub struct LyricRow {
 
 /// The lyric lines to draw when `at` is in the middle, `shown` of them once
 /// they rest. `at` counts lines and has a fraction while one gives way to the
-/// next. `tall` tells how high a line is; the sung one has `extra` under it.
-pub fn lyric_rows(at: f32, shown: usize, total: usize, tall: impl Fn(usize) -> f32, extra: f32) -> Vec<LyricRow> {
+/// next. `tall` tells how high a line is, and `under` how much room it has
+/// under it while it is the sung one: nothing for a line with nothing to
+/// show there, so that it leaves no hole.
+pub fn lyric_rows(
+    at: f32,
+    shown: usize,
+    total: usize,
+    tall: impl Fn(usize) -> f32,
+    under: impl Fn(usize) -> f32,
+) -> Vec<LyricRow> {
     if total == 0 {
         return Vec::new();
     }
@@ -350,6 +358,8 @@ pub fn lyric_rows(at: f32, shown: usize, total: usize, tall: impl Fn(usize) -> f
     let to = (at + half + 1.).ceil() as i64;
     top -= (from..first).map(tall).sum::<f32>();
     let mut rows = Vec::new();
+    // How far the room under the lines before has pushed this one down.
+    let mut pushed = 0.;
     for line in from..=to {
         let away = line as f32 - at;
         // Lines coming in or leaving fade over the last step.
@@ -358,8 +368,12 @@ pub fn lyric_rows(at: f32, shown: usize, total: usize, tall: impl Fn(usize) -> f
         // Fainter with every step from the sung line.
         let near = (0.5 - 0.13 * (away.abs() - 1.).max(0.)).max(0.16);
         let strength = (near + (1. - near) * sung) * edge;
-        if (0..total as i64).contains(&line) && strength > 0.004 {
-            rows.push(LyricRow { line: line as usize, top: top + extra * away.clamp(0., 1.), sung, strength });
+        let listed = (0..total as i64).contains(&line);
+        if listed && strength > 0.004 {
+            rows.push(LyricRow { line: line as usize, top: top + pushed, sung, strength });
+        }
+        if listed {
+            pushed += under(line as usize) * sung;
         }
         top += tall(line);
     }
@@ -705,22 +719,37 @@ mod tests {
 
     #[test]
     fn lyric_lines_stand_evenly_around_the_sung_one() {
-        let rows = lyric_rows(10., 5, 40, |_| 40., 24.);
+        let rows = lyric_rows(10., 5, 40, |_| 40., |_| 24.);
         assert_eq!(rows.iter().map(|r| r.line).collect::<Vec<_>>(), [8, 9, 10, 11, 12]);
         // What the sung line carries under it pushes only the later ones down.
         assert_eq!(rows.iter().map(|r| r.top).collect::<Vec<_>>(), [-100., -60., -20., 44., 84.]);
         assert_eq!(rows.iter().map(|r| r.sung).collect::<Vec<_>>(), [0., 0., 1., 0., 0.]);
         assert!((rows[2].strength - 1.).abs() < 1e-6);
         assert!(rows[1].strength > rows[0].strength && rows[3].strength > rows[4].strength);
-        assert_eq!(lyric_rows(10., 1, 40, |_| 40., 24.).len(), 1);
+        assert_eq!(lyric_rows(10., 1, 40, |_| 40., |_| 24.).len(), 1);
         // A line that needs two rows pushes the others apart, and stays in the middle itself.
-        let rows = lyric_rows(10., 3, 40, |line| if line == 10 { 80. } else { 40. }, 0.);
+        let rows = lyric_rows(10., 3, 40, |line| if line == 10 { 80. } else { 40. }, |_| 0.);
         assert_eq!(rows.iter().map(|r| r.top).collect::<Vec<_>>(), [-80., -40., 40.]);
     }
 
     #[test]
+    fn only_a_line_with_something_under_it_makes_room_for_it() {
+        // Line 10 has a reading under it; the others have nothing.
+        let under = |line: usize| if line == 10 { 24. } else { 0. };
+        let tops = |at: f32| lyric_rows(at, 5, 40, |_| 40., under).iter().map(|r| r.top).collect::<Vec<_>>();
+        assert_eq!(tops(10.), [-100., -60., -20., 44., 84.], "the later lines make way for it");
+        assert_eq!(tops(11.), [-100., -60., -20., 20., 60.], "sung without it, a line leaves no hole");
+        // Half-way from 10 to 11 the room under 10 is half closed again.
+        let rows = lyric_rows(10.5, 5, 40, |_| 40., under);
+        let top = |line: usize| rows.iter().find(|r| r.line == line).unwrap().top;
+        assert_eq!(top(11) - top(10), 40. + 12.);
+        assert_eq!(top(12) - top(11), 40.);
+    }
+
+    #[test]
     fn lyrics_begin_and_end_without_missing_lines() {
-        let lines = |at, shown, total| lyric_rows(at, shown, total, |_| 40., 0.).iter().map(|r| r.line).collect::<Vec<_>>();
+        let lines =
+            |at, shown, total| lyric_rows(at, shown, total, |_| 40., |_| 0.).iter().map(|r| r.line).collect::<Vec<_>>();
         // Before the first line is sung, the next ones already wait under an empty middle.
         assert_eq!(lines(-1., 5, 40), [0, 1]);
         assert_eq!(lines(-1., 1, 40), [0usize; 0]);
@@ -734,7 +763,9 @@ mod tests {
         for step in 0..=100 {
             // Every third line is twice as high.
             let tall = |line: usize| if line % 3 == 0 { 80. } else { 40. };
-            let rows = lyric_rows(4.5 + step as f32 / 50., 3, 40, tall, 24.);
+            // And every other one has something under it.
+            let under = |line: usize| if line % 2 == 0 { 24. } else { 0. };
+            let rows = lyric_rows(4.5 + step as f32 / 50., 3, 40, tall, under);
             if let Some(last) = &last {
                 for row in &rows {
                     if let Some(before) = last.iter().find(|r| r.line == row.line) {
