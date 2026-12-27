@@ -26,7 +26,7 @@ use gpui_kit::*;
 use crate::backdrop::{self, Mood};
 use crate::drawing::{self, Motion};
 use crate::config::{self, Across, Collections, LyricPlace, Levelling, LyricsChoice, Playlist, Repeat, ColorStyle, LyricsSize, PlayerPanel, VisualLayout, Visualizer, Settings, SourceConfig, SourceKind, ThemeChoice};
-use crate::library::{Library, LyricLine, Locator, Track, TrackKey, current_lyric, format_time, hue_of, lyric_move, next_lyric_at, parse_lyrics};
+use crate::library::{Library, LyricLine, Locator, SourceArtist, Track, TrackKey, current_lyric, format_time, hue_of, lyric_move, next_lyric_at, parse_lyrics};
 use crate::media::{self, Media};
 use crate::material::{self, DISPLAY_FONT, Material as _, Palette, art};
 use crate::player::{Audio, EQ_BANDS, EQ_PRESETS, EQ_RANGE, Player};
@@ -566,6 +566,11 @@ pub struct Shell {
     /// Tracks per source id, as last synced, and the songs a server playlist
     /// has brought in since.
     synced: HashMap<String, Vec<Track>>,
+    /// Each source's artists and the pictures it has of them, per source id.
+    artist_pictures: HashMap<String, Vec<SourceArtist>>,
+    /// Where the covers being downloaded right now will be kept, so that none
+    /// is downloaded twice at once.
+    downloading: HashSet<PathBuf>,
     /// The playlists kept by servers, per source id.
     server_playlists: HashMap<String, ServerPlaylists>,
     /// What is being asked for: a source id for its list of playlists, or a
@@ -891,6 +896,8 @@ impl Shell {
             sources,
             status: HashMap::new(),
             synced: HashMap::new(),
+            artist_pictures: HashMap::new(),
+            downloading: HashSet::new(),
             server_playlists: HashMap::new(),
             fetching: HashSet::new(),
             library: Library::default(),
@@ -1254,7 +1261,8 @@ impl Shell {
                         {
                             this.fetch_playlist(&from, &id, cx);
                         }
-                        this.fetch_covers(source, cx);
+                        this.fetch_covers(source.clone(), cx);
+                        this.fetch_artists(source, cx);
                     }
                     Err(err) => {
                         this.status.insert(source.id.clone(), Status::Failed(format!("{err:#}")));
@@ -1366,8 +1374,47 @@ impl Shell {
         .detach();
     }
 
-    /// Download covers a remote source has that are not cached yet, in
-    /// batches, refreshing the library after each batch.
+    /// Ask a source for its artists and the pictures it has of them. This is
+    /// apart from reading its tracks, so that the library never waits for it.
+    fn fetch_artists(&mut self, source: SourceConfig, cx: &mut Context<Self>) {
+        let task = cx.background_executor().spawn({
+            let source = source.clone();
+            async move { sources::artists(&source) }
+        });
+        cx.spawn(async move |this, cx| {
+            let result = task.await;
+            this.update(cx, |this, cx| {
+                // The source may have been switched off or removed meanwhile.
+                if !this.is_enabled(&source.id) {
+                    return;
+                }
+                match result {
+                    Ok(artists) => {
+                        this.artist_pictures.insert(source.id.clone(), artists);
+                        this.show_artist_pictures();
+                        cx.notify();
+                        this.fetch_covers(source, cx);
+                        this.tidy_covers(cx);
+                    }
+                    // The pictures known from before, if any, stay.
+                    Err(err) => log::warn!("artists of {}: {err:#}", source.id),
+                }
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    /// Give the library's artists the pictures the enabled sources have of them.
+    fn show_artist_pictures(&mut self) {
+        let listed: Vec<SourceArtist> =
+            self.enabled_sources().filter_map(|s| self.artist_pictures.get(&s.id)).flatten().cloned().collect();
+        self.library.set_artist_pictures(&listed);
+    }
+
+    /// Download the covers and artists' pictures a remote source has that are
+    /// not cached yet, in batches, refreshing the library after each batch.
+    /// What an earlier call is still downloading is left to it.
     fn fetch_covers(&mut self, source: SourceConfig, cx: &mut Context<Self>) {
         if !self.is_enabled(&source.id) {
             return;
@@ -1381,7 +1428,10 @@ impl Shell {
             .collect();
         missing.sort();
         missing.dedup();
-        missing.retain(|(_, path)| sources::wants_cover(path));
+        // Covers first: there are more places they show.
+        let listed = self.artist_pictures.get(&source.id).map(Vec::as_slice).unwrap_or_default();
+        missing.extend(wanted_pictures(&self.library, listed));
+        missing.retain(|(_, path)| sources::wants_cover(path) && self.downloading.insert(path.clone()));
         if missing.is_empty() {
             return;
         }
@@ -1393,7 +1443,7 @@ impl Shell {
                 });
                 if let Err(err) = task.await {
                     log::warn!("covers for {}: {err:#}", source.id);
-                    return;
+                    break;
                 }
                 // Only fill in the new covers: no re-sort, no scroll jump.
                 let alive = this.update(cx, |this, cx| {
@@ -1407,11 +1457,36 @@ impl Shell {
                     alive
                 });
                 if !matches!(alive, Ok(true)) {
-                    return;
+                    break;
                 }
             }
+            // Done or given up: either way these can be asked for again.
+            this.update(cx, |this, _| {
+                for (_, path) in &missing {
+                    this.downloading.remove(path);
+                }
+            })
+            .ok();
         })
         .detach();
+    }
+
+    /// Clear out of the cover cache what nothing shows any more. A server that
+    /// gives a cover a new id when it reads its files again leaves the old
+    /// file behind each time.
+    fn tidy_covers(&self, cx: &mut Context<Self>) {
+        if !all_read(&self.sources, &self.status, &self.artist_pictures) {
+            return;
+        }
+        let keep = covers_in_use(&self.synced, &self.library, &self.queue);
+        cx.background_executor()
+            .spawn(async move {
+                let removed = sources::prune_covers(&keep);
+                if removed > 0 {
+                    log::info!("cleared {removed} unused files out of the cover cache");
+                }
+            })
+            .detach();
     }
 
     /// Give queued tracks the covers that arrived after they were queued.
@@ -1432,6 +1507,7 @@ impl Shell {
             .cloned()
             .collect();
         self.library = Library::build(tracks);
+        self.show_artist_pictures();
         if self.source_filter.as_ref().is_some_and(|id| !self.is_enabled(id)) {
             self.source_filter = None;
         }
@@ -2017,6 +2093,7 @@ impl Shell {
         }
         self.status.remove(id);
         self.synced.remove(id);
+        self.artist_pictures.remove(id);
         self.server_playlists.remove(id);
         self.confirm_remove = None;
         self.drop_hidden_songs(window, cx);
@@ -6819,7 +6896,7 @@ impl Shell {
             .cursor_pointer()
             .hover(|s| s.bg(p.hover()))
             .on_click(cx.listener(move |this, _, window, cx| this.go(view.clone(), window, cx)))
-            .child(art(hue_of(&artist.name), px(40.), px(20.)))
+            .child(cover(artist.picture.as_ref(), &artist.name, px(40.), px(20.)))
             .child(
                 div()
                     .flex_1()
@@ -6847,10 +6924,23 @@ impl Shell {
         scroll_page("artist", &self.page_scroll)
             .child(back_button("Artists", cx.listener(|this, _, window, cx| this.go(View::Artists, window, cx))))
             .child(
-                v_flex()
-                    .gap_1()
-                    .child(headline_text(artist.name.clone()))
-                    .child(div().text_sm().text_color(p.on_surface_variant).child(plural(artist.albums.len(), "album"))),
+                h_flex()
+                    .gap_6()
+                    .items_center()
+                    .child(cover(artist.picture.as_ref(), &artist.name, px(120.), px(60.)))
+                    .child(
+                        v_flex()
+                            .flex_1()
+                            .min_w_0()
+                            .gap_1()
+                            .child(headline_text(artist.name.clone()))
+                            .child(
+                                div()
+                                    .text_sm()
+                                    .text_color(p.on_surface_variant)
+                                    .child(plural(artist.albums.len(), "album")),
+                            ),
+                    ),
             )
             .child(h_flex().flex_wrap().gap_2().children(cards))
             .into_any_element()
@@ -8313,6 +8403,44 @@ fn artist_tracks(library: &Library, name: &str) -> Vec<usize> {
     artist.into_iter().flat_map(|a| &a.albums).flat_map(|&i| library.albums[i].tracks.iter().copied()).collect()
 }
 
+/// Every file in the cover cache that something may still show: the covers of
+/// the songs read from each source and of those in the queue, the covers
+/// albums may get from elsewhere, and artists' pictures.
+fn covers_in_use(synced: &HashMap<String, Vec<Track>>, library: &Library, queue: &[Track]) -> HashSet<PathBuf> {
+    let songs = synced.values().flatten().chain(queue).filter_map(|track| track.cover.as_ref());
+    let albums = library.albums.iter().flat_map(|album| &album.cover_candidates);
+    let artists = library.artists.iter().flat_map(|artist| &artist.picture_candidates);
+    songs.chain(albums).chain(artists).cloned().collect()
+}
+
+/// Whether every source is switched on and has been read, its artists
+/// included. Only then is it known what the cover cache is still needed for:
+/// what a source that is off or out of reach holds can't be told from
+/// leftovers.
+fn all_read(
+    sources: &[SourceConfig],
+    status: &HashMap<String, Status>,
+    artists: &HashMap<String, Vec<SourceArtist>>,
+) -> bool {
+    sources.iter().all(|source| {
+        source.enabled && matches!(status.get(&source.id), Some(Status::Ready)) && artists.contains_key(&source.id)
+    })
+}
+
+/// The pictures a source has of artists the library shows, each once, as
+/// `(server id, where it is kept)`.
+fn wanted_pictures(library: &Library, listed: &[SourceArtist]) -> Vec<(String, PathBuf)> {
+    let shown: HashSet<&PathBuf> = library.artists.iter().flat_map(|a| &a.picture_candidates).collect();
+    let mut wanted: Vec<(String, PathBuf)> = listed
+        .iter()
+        .filter_map(|artist| Some((artist.picture_id.clone()?, artist.picture.clone()?)))
+        .filter(|(_, path)| shown.contains(path))
+        .collect();
+    wanted.sort();
+    wanted.dedup();
+    wanted
+}
+
 /// The entries of a server's playlist that the library does not hold, each
 /// once, in the order they first come up.
 fn unknown_tracks(known: &HashMap<TrackKey, usize>, entries: &[Track]) -> Vec<Track> {
@@ -8388,9 +8516,10 @@ fn colour_pieces(length: f32) -> Vec<(f32, f32)> {
 mod tests {
     // Not `super::*`: GPUI has a `test` attribute of its own.
     use super::{
-        Duration, HashMap, Library, Locator, PlaylistInfo, QUIET_ENERGY, ServerPlaylists, Thinned, Track, TrackKey, album_tracks,
+        Duration, HashMap, HashSet, Library, Locator, PathBuf, PlaylistInfo, QUIET_ENERGY, ServerPlaylists, SourceArtist,
+        SourceConfig, Status, Thinned, Track, TrackKey, album_tracks, all_read, covers_in_use,
         artist_tracks, colour_pieces, drifted, held_tracks, mixed, no_rows_text, seek_redraw, server_playlist_detail, thin_out,
-        unknown_tracks,
+        unknown_tracks, wanted_pictures,
     };
 
     #[test]
@@ -8535,6 +8664,75 @@ mod tests {
         let titles: Vec<&str> =
             held_tracks(&after, &keys).into_iter().map(|i| after.tracks[i].title.as_str()).collect();
         assert_eq!(titles, ["1", "2", "2", "3"]);
+    }
+
+    #[test]
+    fn only_pictures_of_artists_in_the_library_are_asked_for() {
+        let picture = |name: &str| SourceArtist {
+            name: name.into(),
+            picture_id: Some(format!("id-{name}")),
+            picture: Some(PathBuf::from(format!("/nowhere/{name}"))),
+        };
+        // The one song is by "a".
+        let mut library = Library::build(vec![song("1")]);
+        let without = SourceArtist { name: "without".into(), picture_id: None, picture: None };
+        let listed = [picture("a"), picture("someone else"), without, picture("a")];
+        library.set_artist_pictures(&listed);
+        assert_eq!(wanted_pictures(&library, &listed), [("id-a".to_string(), PathBuf::from("/nowhere/a"))]);
+        assert!(wanted_pictures(&Library::default(), &listed).is_empty());
+    }
+
+    #[test]
+    fn covers_in_use_are_those_of_songs_albums_artists_and_the_queue() {
+        let with_cover = |id: &str, cover: &str| {
+            let mut song = song(id);
+            song.cover = Some(PathBuf::from(cover));
+            song
+        };
+        let synced: HashMap<String, Vec<Track>> =
+            [("src".to_string(), vec![with_cover("1", "/c/one"), song("2")])].into();
+        let mut library = Library::build(synced["src"].clone());
+        let picture = PathBuf::from("/c/artist");
+        library.set_artist_pictures(&[SourceArtist {
+            name: "a".into(),
+            picture_id: Some("id".into()),
+            picture: Some(picture.clone()),
+        }]);
+        // A song the server has since dropped can still be in the queue.
+        let queue = [with_cover("9", "/c/queued")];
+        let in_use = covers_in_use(&synced, &library, &queue);
+        let online = crate::sources::online_cover_path("a", "b").unwrap();
+        let expected: HashSet<PathBuf> =
+            [PathBuf::from("/c/one"), online, picture, PathBuf::from("/c/queued")].into();
+        assert_eq!(in_use, expected);
+    }
+
+    #[test]
+    fn covers_are_cleared_out_only_once_every_source_has_been_read() {
+        let source = |id: &str, enabled: bool| -> SourceConfig {
+            serde_json::from_value(serde_json::json!({
+                "id": id, "kind": {"type": "local", "path": "/music"}, "enabled": enabled,
+            }))
+            .unwrap()
+        };
+        let status = |pairs: Vec<(&str, Status)>| -> HashMap<String, Status> {
+            pairs.into_iter().map(|(id, status)| (id.to_string(), status)).collect()
+        };
+        let artists = |ids: &[&str]| -> HashMap<String, Vec<SourceArtist>> {
+            ids.iter().map(|id| (id.to_string(), Vec::new())).collect()
+        };
+        let both = [source("a", true), source("b", true)];
+        let ready = || status(vec![("a", Status::Ready), ("b", Status::Ready)]);
+        assert!(all_read(&both, &ready(), &artists(&["a", "b"])));
+        assert!(!all_read(&both, &status(vec![("a", Status::Ready), ("b", Status::Syncing)]), &artists(&["a", "b"])));
+        let failed = status(vec![("a", Status::Ready), ("b", Status::Failed("offline".into()))]);
+        assert!(!all_read(&both, &failed, &artists(&["a", "b"])));
+        assert!(!all_read(&both, &status(vec![("a", Status::Ready)]), &artists(&["a", "b"])));
+        // Until a source's artists are known, their pictures look like leftovers.
+        assert!(!all_read(&both, &ready(), &artists(&["a"])));
+        // What a source that is switched off holds is not known either.
+        let one_off = [source("a", true), source("b", false)];
+        assert!(!all_read(&one_off, &status(vec![("a", Status::Ready)]), &artists(&["a"])));
     }
 
     fn listed(id: &str, name: &str) -> PlaylistInfo {

@@ -8,7 +8,7 @@ use serde::Deserialize;
 
 use super::parse_iso8601;
 use super::subsonic::encode;
-use crate::library::{Locator, Track};
+use crate::library::{Locator, SourceArtist, Track};
 
 const PAGE: usize = 500;
 const MAX_STREAM_BYTES: u64 = 1024 * 1024 * 1024;
@@ -123,6 +123,29 @@ impl Client {
             if count < PAGE {
                 return Ok(tracks);
             }
+        }
+    }
+
+    /// The artists albums are credited to, each with the picture the server
+    /// has of them, if any.
+    pub fn artists(&self, source_id: &str) -> Result<Vec<SourceArtist>> {
+        let mut artists = Vec::new();
+        let mut asked = 0;
+        loop {
+            let bytes = self.get(
+                &format!(
+                    "/Artists/AlbumArtists?userId={}&SortBy=SortName&StartIndex={asked}&Limit={PAGE}",
+                    encode(&self.user_id),
+                ),
+                64 * 1024 * 1024,
+            )?;
+            let items = parse_items(&bytes)?;
+            let count = items.len();
+            artists.extend(items.into_iter().filter_map(|i| i.into_artist(source_id)));
+            if count < PAGE {
+                return Ok(artists);
+            }
+            asked += count;
         }
     }
 
@@ -266,6 +289,17 @@ impl Item {
     }
 }
 
+impl Item {
+    /// This item as an artist, or `None` if it has no name.
+    fn into_artist(self, source_id: &str) -> Option<SourceArtist> {
+        let name = self.name.trim();
+        let picture_id = self.image_tags.contains_key("Primary").then_some(self.id);
+        let picture =
+            picture_id.as_ref().and_then(|id| super::cover_path(&format!("jellyfin\n{source_id}\n{id}")).ok());
+        (!name.is_empty()).then(|| SourceArtist { name: name.to_string(), picture_id, picture })
+    }
+}
+
 fn parse_items(bytes: &[u8]) -> Result<Vec<Item>> {
     let page: ItemsPage = serde_json::from_slice(bytes)
         .map_err(|_| anyhow!("The server did not answer like a Jellyfin server. Check the address."))?;
@@ -315,5 +349,22 @@ mod tests {
         let bare = items.next().unwrap().into_track("src");
         assert_eq!((bare.title.as_str(), bare.cover_id), ("Untitled", None));
         assert!(parse_items(b"<html>").is_err());
+    }
+
+    #[test]
+    fn lists_artists_and_the_pictures_the_server_has() {
+        let json = br#"{"Items":[
+            {"Id":"ar1","Name":"Ado","Type":"MusicArtist","ImageTags":{"Primary":"t1","Logo":"t2"}},
+            {"Id":"ar2","Name":" Aimer ","ImageTags":{}},
+            {"Id":"ar3","Name":"  ","ImageTags":{"Primary":"t3"}},
+            {"Id":"ar4","Name":"Eve","ImageTags":{"Backdrop":"t4"}}
+        ],"TotalRecordCount":4}"#;
+        let artists: Vec<_> = parse_items(json).unwrap().into_iter().filter_map(|i| i.into_artist("src")).collect();
+        let names: Vec<_> = artists.iter().map(|a| a.name.as_str()).collect();
+        assert_eq!(names, ["Ado", "Aimer", "Eve"], "one without a name is left out");
+        assert_eq!(artists[0].picture_id.as_deref(), Some("ar1"));
+        assert_eq!(artists[0].picture, crate::sources::cover_path("jellyfin\nsrc\nar1").ok());
+        // Only a primary image is a picture of the artist.
+        assert!(artists[1..].iter().all(|a| a.picture_id.is_none() && a.picture.is_none()));
     }
 }

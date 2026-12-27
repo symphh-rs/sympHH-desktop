@@ -97,6 +97,21 @@ pub struct Artist {
     pub name: String,
     /// Indices into `Library::albums`.
     pub albums: Vec<usize>,
+    /// Their picture on disk, once one of `picture_candidates` exists.
+    pub picture: Option<PathBuf>,
+    /// Where the sources that have a picture of them keep it (or will).
+    pub picture_candidates: Vec<PathBuf>,
+}
+
+/// An artist as a source lists them, and the picture it has of them.
+#[derive(Clone, Debug, PartialEq)]
+pub struct SourceArtist {
+    pub name: String,
+    /// Server-side id of the picture to download into `picture`. `None` when
+    /// the source has no picture of this artist.
+    pub picture_id: Option<String>,
+    /// Where that picture is (or will be) cached. The file may not exist.
+    pub picture: Option<PathBuf>,
 }
 
 /// What identifies a track across launches: its source and where in it.
@@ -250,7 +265,12 @@ impl Library {
         let mut artist_index: HashMap<String, usize> = HashMap::new();
         for (ai, album) in albums.iter().enumerate() {
             let idx = *artist_index.entry(key(&album.artist)).or_insert_with(|| {
-                artists.push(Artist { name: album.artist.clone(), albums: Vec::new() });
+                artists.push(Artist {
+                    name: album.artist.clone(),
+                    albums: Vec::new(),
+                    picture: None,
+                    picture_candidates: Vec::new(),
+                });
                 artists.len() - 1
             });
             artists[idx].albums.push(ai);
@@ -282,13 +302,41 @@ impl Library {
         library
     }
 
-    /// Pick up covers that have appeared on disk since the last look. Only
-    /// albums still without a cover are checked. Returns true if any changed.
+    /// Give each artist the picture a source has of them. One a source lists
+    /// under that very name gets that picture, or none when the source has
+    /// none. A joint credit ("A • B") nobody lists gets the picture of the
+    /// first of them that has one.
+    pub fn set_artist_pictures(&mut self, listed: &[SourceArtist]) {
+        let key = |name: &str| name.trim().to_lowercase();
+        let mut pictures: HashMap<String, Vec<PathBuf>> = HashMap::new();
+        for artist in listed {
+            let known = pictures.entry(key(&artist.name)).or_default();
+            if let Some(path) = artist.picture.as_ref().filter(|path| !known.contains(path)) {
+                known.push(path.clone());
+            }
+        }
+        for artist in &mut self.artists {
+            let of = |name: &str| pictures.get(&key(name));
+            let credited = || crate::sources::coverart::artists(&artist.name).into_iter().skip(1);
+            let found = of(&artist.name).or_else(|| credited().filter_map(of).find(|paths| !paths.is_empty()));
+            artist.picture = None;
+            artist.picture_candidates = found.cloned().unwrap_or_default();
+        }
+        self.refresh_covers();
+    }
+
+    /// Pick up covers and artists' pictures that have appeared on disk since
+    /// the last look. Only what is still without one is checked, and a damaged
+    /// file is passed over. Returns true if any changed.
     pub fn refresh_covers(&mut self) -> bool {
         let mut changed = false;
         for album in self.albums.iter_mut().filter(|a| a.cover.is_none()) {
-            album.cover = album.cover_candidates.iter().find(|p| p.exists()).cloned();
+            album.cover = album.cover_candidates.iter().find(|p| crate::sources::is_picture(p)).cloned();
             changed |= album.cover.is_some();
+        }
+        for artist in self.artists.iter_mut().filter(|a| a.picture.is_none()) {
+            artist.picture = artist.picture_candidates.iter().find(|p| crate::sources::is_picture(p)).cloned();
+            changed |= artist.picture.is_some();
         }
         changed
     }
@@ -594,6 +642,69 @@ mod tests {
         assert_eq!(two.added, 9);
         assert_eq!(lib.tracks[lib.recent_tracks[0]].title, "b1");
         assert_eq!(lib.albums[lib.recent_albums[0]].title, "Two");
+    }
+
+    /// A folder of its own for a test's files.
+    fn scratch(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("symphh-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    use crate::sources::tiny_picture as picture;
+
+    fn listed(name: &str, picture: Option<&PathBuf>) -> SourceArtist {
+        SourceArtist { name: name.into(), picture_id: picture.map(|_| name.to_string()), picture: picture.cloned() }
+    }
+
+    #[test]
+    fn artists_get_the_picture_a_source_has_of_them() {
+        let dir = scratch("artist-pictures");
+        let (ado, eve, simon) = (dir.join("ado"), dir.join("eve"), dir.join("simon"));
+        std::fs::write(&ado, picture()).unwrap();
+        std::fs::write(&simon, picture()).unwrap();
+        let mut lib = Library::build(vec![
+            track("Ado", "Kyougen", 1, "a", 0),
+            track("ado • Eve", "Split", 1, "b", 0),
+            track("Eve • Ado", "Other split", 1, "c", 0),
+            track("Simon & Garfunkel", "Bridge", 1, "d", 0),
+            track("Nobody", "None", 1, "e", 0),
+        ]);
+        let shown = |lib: &Library, name: &str| lib.artists.iter().find(|a| a.name == name).unwrap().picture.clone();
+        assert_eq!(shown(&lib, "Ado"), None);
+        lib.set_artist_pictures(&[
+            listed("ADO", Some(&ado)),
+            listed("Eve", Some(&eve)),
+            listed("Simon & Garfunkel", None),
+            listed("Simon", Some(&simon)),
+        ]);
+        assert_eq!(shown(&lib, "Ado"), Some(ado.clone()), "whatever the capitals");
+        assert_eq!(shown(&lib, "ado • Eve"), Some(ado), "a joint credit shows the first of them");
+        assert_eq!(shown(&lib, "Simon & Garfunkel"), None, "listed without a picture, it borrows no namesake's");
+        assert_eq!(shown(&lib, "Nobody"), None);
+        // Eve's has not been downloaded yet. Once it is, it is picked up.
+        assert_eq!(shown(&lib, "Eve • Ado"), None);
+        assert!(!lib.refresh_covers());
+        std::fs::write(&eve, picture()).unwrap();
+        assert!(lib.refresh_covers());
+        assert_eq!(shown(&lib, "Eve • Ado"), Some(eve));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_damaged_cover_is_passed_over() {
+        let dir = scratch("damaged-cover-in-library");
+        let (damaged, good) = (dir.join("damaged"), dir.join("good"));
+        std::fs::write(&damaged, vec![0u8; 4096]).unwrap();
+        std::fs::write(&good, picture()).unwrap();
+        let mut first = track("A", "One", 1, "a1", 0);
+        first.cover = Some(damaged);
+        let mut second = track("A", "One", 2, "a2", 0);
+        second.cover = Some(good.clone());
+        let lib = Library::build(vec![first, second]);
+        assert_eq!(lib.albums[0].cover, Some(good));
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

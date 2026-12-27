@@ -15,7 +15,7 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context as _, Result, bail};
 
 use crate::config::{SourceConfig, SourceKind};
-use crate::library::{Locator, Track};
+use crate::library::{Locator, SourceArtist, Track};
 
 /// The kinds of server the Add server form offers.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -59,6 +59,20 @@ pub fn sync(source: &SourceConfig) -> Result<Vec<Track>> {
         }
         SourceKind::Jellyfin { url, user_id, .. } => {
             jellyfin::Client::for_source(&source.id, url, user_id)?.all_tracks(&source.id)
+        }
+    }
+}
+
+/// A source's artists, each with the picture it has of them, if any. Folders
+/// on this computer have none.
+pub fn artists(source: &SourceConfig) -> Result<Vec<SourceArtist>> {
+    match &source.kind {
+        SourceKind::Local { .. } => Ok(Vec::new()),
+        SourceKind::Subsonic { url, username } => {
+            subsonic::Client::for_source(&source.id, url, username)?.artists(&source.id)
+        }
+        SourceKind::Jellyfin { url, user_id, .. } => {
+            jellyfin::Client::for_source(&source.id, url, user_id)?.artists(&source.id)
         }
     }
 }
@@ -314,13 +328,17 @@ pub fn english(
 /// The pictures Navidrome sends, as if they were covers, for albums that have
 /// none: size in bytes and MD5. It sends the file as it is, never resized, so
 /// an exact match is enough. (Jellyfin says outright when there is no cover.)
-const PLACEHOLDERS: [(usize, &str); 3] = [
+const PLACEHOLDERS: [(usize, &str); 4] = [
     // Blue record, 0.55 and later.
     (69228, "83d193cefca2810f217cffd533241508"),
     // 0.54.
     (17464, "4b0f367782816e4fc2f30c1fb2ecbf06"),
     // PNG, up to 0.53.
     (300162, "7aa122cd523ed1f6a77aa512df21644d"),
+    // Not Navidrome's own: the grey outline of a person that the service it
+    // asks for artists' pictures gives for one it has none of, as 0.66 sends
+    // it on at the size we ask for.
+    (4601, "91b81cd5b727d89bca279116332d89ce"),
 ];
 
 /// Whether a server sent its stand-in picture instead of a real cover.
@@ -356,14 +374,14 @@ fn mark_no_cover(cover: &Path) {
     let _ = std::fs::write(cover.with_extension(NO_COVER_MARK), b"");
 }
 
-/// Whether the cover cached at `path` should be fetched: it isn't there, and
-/// wasn't found to be missing in the last week.
+/// Whether the cover cached at `path` should be fetched: it isn't there, or
+/// is damaged, and wasn't found to be missing in the last week.
 pub fn wants_cover(path: &Path) -> bool {
     let recently_none = std::fs::metadata(path.with_extension(NO_COVER_MARK))
         .ok()
         .and_then(|m| m.modified().ok()?.elapsed().ok())
         .is_some_and(|age| age < NO_COVER_FOR);
-    !recently_none && !path.exists()
+    !recently_none && !is_picture(path)
 }
 
 /// Download covers `(server cover id, destination)` for a remote source.
@@ -398,7 +416,7 @@ pub fn fetch_covers(source: &SourceConfig, covers: &[(String, PathBuf)]) -> Resu
                             mark_no_cover(dest);
                             return Ok(());
                         }
-                        write_atomically(dest, &bytes)
+                        store_cover(dest, &bytes)
                     });
                     if let Err(err) = result {
                         log::warn!("cover {cover_id} not fetched: {err}");
@@ -408,6 +426,41 @@ pub fn fetch_covers(source: &SourceConfig, covers: &[(String, PathBuf)]) -> Resu
         }
     });
     Ok(())
+}
+
+/// How old an unfinished download in the cover cache must be to count as
+/// abandoned. One in progress is minutes old at most.
+const ABANDONED_AFTER: std::time::Duration = std::time::Duration::from_secs(3600);
+
+/// Remove from the cover cache what is no longer used: covers, and marks for
+/// missing ones, that `keep` does not name; marks left by earlier versions;
+/// and downloads abandoned half-way. Returns how many files went.
+pub fn prune_covers(keep: &std::collections::HashSet<PathBuf>) -> usize {
+    crate::config::cache_dir().map(|dir| prune_covers_in(&dir.join("covers"), keep)).unwrap_or(0)
+}
+
+fn prune_covers_in(dir: &Path, keep: &std::collections::HashSet<PathBuf>) -> usize {
+    let Ok(entries) = std::fs::read_dir(dir) else { return 0 };
+    let mut removed = 0;
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let Ok(meta) = entry.metadata() else { continue };
+        if !meta.is_file() {
+            continue;
+        }
+        let unused = match path.extension().and_then(|ext| ext.to_str()) {
+            // A cover.
+            None => !keep.contains(&path),
+            Some("tmp") => meta.modified().ok().and_then(|at| at.elapsed().ok()).is_some_and(|age| age > ABANDONED_AFTER),
+            Some(NO_COVER_MARK) => !keep.contains(&path.with_extension("")),
+            // A mark from before the lookup changed, which nothing reads.
+            Some(other) => other.starts_with("none"),
+        };
+        if unused && std::fs::remove_file(&path).is_ok() {
+            removed += 1;
+        }
+    }
+    removed
 }
 
 /// Where an album's online-fetched cover is cached.
@@ -420,7 +473,7 @@ pub fn online_cover_path(artist: &str, album: &str) -> Result<PathBuf> {
 /// that failed leaves none.
 pub fn fetch_online_cover(artist: &str, album: &str, dest: &Path) -> bool {
     match coverart::fetch(artist, album) {
-        Ok(Some(bytes)) => write_atomically(dest, &bytes).is_ok(),
+        Ok(Some(bytes)) => store_cover(dest, &bytes).is_ok(),
         Ok(None) => {
             mark_no_cover(dest);
             false
@@ -432,11 +485,43 @@ pub fn fetch_online_cover(artist: &str, album: &str, dest: &Path) -> bool {
     }
 }
 
+/// Whether there is a file at `path` that starts the way a picture does. A
+/// cover whose writing a crash cut short can have its full length and nothing
+/// at its start; it will never show, so it counts as missing.
+pub fn is_picture(path: &Path) -> bool {
+    use std::io::Read as _;
+    let mut start = Vec::with_capacity(32);
+    std::fs::File::open(path).is_ok_and(|file| file.take(32).read_to_end(&mut start).is_ok())
+        && image::guess_format(&start).is_ok()
+}
+
+/// Keep `bytes` as the cover at `dest`, unless they are no picture: something
+/// in front of a server can answer with a page of text instead.
+pub(crate) fn store_cover(dest: &Path, bytes: &[u8]) -> Result<()> {
+    if image::guess_format(bytes).is_err() {
+        bail!("what came is not a picture");
+    }
+    write_atomically(dest, bytes)
+}
+
+/// Put `bytes` at `dest` so that the file is either not there or whole, also
+/// after a crash or a power cut: written under another name, made sure to be
+/// on the disk, and only then given its name. The other name is this
+/// writer's own, so that two writing the same file each finish theirs.
 fn write_atomically(dest: &Path, bytes: &[u8]) -> Result<()> {
-    let tmp = dest.with_extension("tmp");
-    std::fs::write(&tmp, bytes)?;
-    std::fs::rename(&tmp, dest)?;
-    Ok(())
+    use std::io::Write as _;
+    static WRITES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    let nth = WRITES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let tmp = dest.with_extension(format!("{}-{nth}.tmp", std::process::id()));
+    let written = std::fs::File::create(&tmp).and_then(|mut file| {
+        file.write_all(bytes)?;
+        file.sync_all()?;
+        std::fs::rename(&tmp, dest)
+    });
+    if written.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    Ok(written?)
 }
 
 /// The smallest and largest size the song cache can be set to, in megabytes.
@@ -579,6 +664,15 @@ pub(crate) fn parse_iso8601(s: &str) -> Option<i64> {
     Some(days * 86400 + h * 3600 + min * 60 + sec)
 }
 
+/// A real, very small picture, for tests that need one on disk.
+#[cfg(test)]
+pub(crate) fn tiny_picture() -> Vec<u8> {
+    let mut bytes = Vec::new();
+    let pixel = image::RgbImage::new(1, 1);
+    pixel.write_to(&mut std::io::Cursor::new(&mut bytes), image::ImageFormat::Png).unwrap();
+    bytes
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -698,8 +792,106 @@ mod tests {
         let marker = std::fs::OpenOptions::new().write(true).open(path.with_extension(NO_COVER_MARK)).unwrap();
         marker.set_modified(std::time::SystemTime::now() - NO_COVER_FOR * 2).unwrap();
         assert!(wants_cover(&path));
-        std::fs::write(&path, b"image").unwrap();
+        std::fs::write(&path, tiny_picture()).unwrap();
         assert!(!wants_cover(&path));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// A folder of its own for a test's files.
+    fn scratch(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("symphh-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn a_damaged_cover_is_asked_for_again() {
+        let dir = scratch("damaged-cover");
+        let path = dir.join("cover");
+        assert!(!is_picture(&path), "not there at all");
+        // As a write cut short by a crash leaves it: the right length, with
+        // nothing where its beginning should be.
+        let mut damaged = vec![0u8; 4096];
+        damaged.extend(tiny_picture());
+        std::fs::write(&path, damaged).unwrap();
+        assert!(!is_picture(&path));
+        assert!(wants_cover(&path));
+        std::fs::write(&path, tiny_picture()).unwrap();
+        assert!(is_picture(&path));
+        assert!(!wants_cover(&path));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn only_a_picture_is_kept_as_a_cover() {
+        let dir = scratch("kept-cover");
+        let path = dir.join("cover");
+        // What a proxy in front of the server may send instead.
+        assert!(store_cover(&path, b"<html>502 Bad Gateway</html>").is_err());
+        assert!(!path.exists());
+        assert!(wants_cover(&path), "it is asked for again the next time");
+        store_cover(&path, &tiny_picture()).unwrap();
+        assert!(is_picture(&path));
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1, "nothing else is left behind");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn covers_nothing_uses_any_more_are_cleared_out() {
+        let dir = scratch("unused-covers");
+        let put = |name: &str, bytes: &[u8]| {
+            let path = dir.join(name);
+            std::fs::write(&path, bytes).unwrap();
+            path
+        };
+        let aged = |path: &Path| {
+            let file = std::fs::OpenOptions::new().write(true).open(path).unwrap();
+            file.set_modified(std::time::SystemTime::now() - std::time::Duration::from_secs(2 * 24 * 3600)).unwrap();
+        };
+        let (used, unused) = (put("aaaa", &tiny_picture()), put("bbbb", &tiny_picture()));
+        // In use, and known to have no cover: it must not be asked for again.
+        let missing = dir.join("cccc");
+        let missing_mark = put(&format!("cccc.{NO_COVER_MARK}"), b"");
+        let unused_mark = put(&format!("dddd.{NO_COVER_MARK}"), b"");
+        // From before the lookup got better: it means nothing now.
+        let old_mark = put("cccc.none2", b"");
+        let being_written = put("aaaa.123-0.tmp", b"half");
+        let abandoned = put("eeee.tmp", b"half");
+        aged(&abandoned);
+        // Even an old cover stays while something uses it.
+        aged(&used);
+        let other = put("notes.txt", b"not ours");
+
+        let keep: std::collections::HashSet<PathBuf> = [used.clone(), missing].into();
+        assert_eq!(prune_covers_in(&dir, &keep), 4);
+        for kept in [&used, &missing_mark, &being_written, &other] {
+            assert!(kept.exists(), "{}", kept.display());
+        }
+        for removed in [&unused, &unused_mark, &old_mark, &abandoned] {
+            assert!(!removed.exists(), "{}", removed.display());
+        }
+        // Nothing more to do the second time.
+        assert_eq!(prune_covers_in(&dir, &keep), 0);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn several_writers_of_one_file_do_not_trip_each_other_up() {
+        let dir = scratch("writers");
+        let path = dir.join("cover");
+        let bytes = vec![7u8; 64 * 1024];
+        std::thread::scope(|scope| {
+            for _ in 0..8 {
+                scope.spawn(|| {
+                    for _ in 0..20 {
+                        write_atomically(&path, &bytes).unwrap();
+                        assert_eq!(std::fs::read(&path).unwrap(), bytes, "never seen half-written");
+                    }
+                });
+            }
+        });
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1, "nothing else is left behind");
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

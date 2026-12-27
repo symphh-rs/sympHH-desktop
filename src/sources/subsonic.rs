@@ -10,7 +10,7 @@ use anyhow::{Context as _, Result, anyhow, bail};
 use super::parse_iso8601;
 use serde::Deserialize;
 
-use crate::library::{Locator, Track};
+use crate::library::{Locator, SourceArtist, Track};
 
 const API_VERSION: &str = "1.16.1";
 const CLIENT_NAME: &str = "symphh";
@@ -185,6 +185,11 @@ impl Client {
         }
     }
 
+    /// The server's artists, each with the picture it has of them, if any.
+    pub fn artists(&self, source_id: &str) -> Result<Vec<SourceArtist>> {
+        self.get_json("getArtists", &[]).map(|response| artists_from(response, source_id))
+    }
+
     fn get_bytes(&self, endpoint: &str, params: &[(&str, &str)], limit: u64) -> Result<Vec<u8>> {
         let mut response = self
             .agent
@@ -256,6 +261,29 @@ struct Response {
     lyrics_list: Option<LyricsList>,
     playlists: Option<Playlists>,
     playlist: Option<PlaylistReply>,
+    artists: Option<Artists>,
+}
+
+/// The artists as sent: in groups by first letter.
+#[derive(Deserialize)]
+struct Artists {
+    #[serde(default)]
+    index: Vec<ArtistIndex>,
+}
+
+#[derive(Deserialize)]
+struct ArtistIndex {
+    #[serde(default)]
+    artist: Vec<ArtistReply>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ArtistReply {
+    #[serde(default)]
+    name: String,
+    /// Only sent when the server has a picture of the artist.
+    cover_art: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -389,6 +417,21 @@ impl Song {
     }
 }
 
+fn artists_from(response: Response, source_id: &str) -> Vec<SourceArtist> {
+    let listed = response.artists.into_iter().flat_map(|a| a.index).flat_map(|i| i.artist);
+    listed
+        .filter_map(|artist| {
+            let name = artist.name.trim();
+            let picture_id = artist.cover_art.filter(|id| !id.is_empty());
+            // The same place a track's cover with this id would be kept.
+            let picture = picture_id
+                .as_ref()
+                .and_then(|id| crate::sources::cover_path(&format!("subsonic\n{source_id}\n{id}")).ok());
+            (!name.is_empty()).then(|| SourceArtist { name: name.to_string(), picture_id, picture })
+        })
+        .collect()
+}
+
 fn playlists_from(response: Response) -> Vec<PlaylistInfo> {
     response.playlists.map(|p| p.playlist.iter().map(PlaylistReply::info).collect()).unwrap_or_default()
 }
@@ -495,6 +538,25 @@ mod tests {
     }
 
     #[test]
+    fn lists_a_servers_artists_and_the_pictures_it_has() {
+        let json = r#"{"subsonic-response":{"status":"ok","artists":{"ignoredArticles":"The","index":[
+            {"name":"A","artist":[
+                {"id":"a1","name":"Ado","coverArt":"ar-a1_0","albumCount":3,"artistImageUrl":"https://m.example/x"},
+                {"id":"a2","name":" Aimer "}]},
+            {"name":"0-9","artist":[{"id":"a3","name":"7!!","coverArt":""}, {"id":"a4"}]}
+        ]}}}"#;
+        let artists = artists_from(parse_response(json).unwrap(), "src");
+        let names: Vec<_> = artists.iter().map(|a| a.name.as_str()).collect();
+        assert_eq!(names, ["Ado", "Aimer", "7!!"], "one without a name is left out");
+        assert_eq!(artists[0].picture_id.as_deref(), Some("ar-a1_0"));
+        // Kept where a track's cover with that id would be.
+        assert_eq!(artists[0].picture, crate::sources::cover_path("subsonic\nsrc\nar-a1_0").ok());
+        assert!(artists[1..].iter().all(|a| a.picture_id.is_none() && a.picture.is_none()));
+        let absent = r#"{"subsonic-response":{"status":"ok"}}"#;
+        assert!(artists_from(parse_response(absent).unwrap(), "src").is_empty());
+    }
+
+    #[test]
     fn a_playlist_keeps_the_servers_order_and_its_repeats() {
         let json = r#"{"subsonic-response":{"status":"ok","playlist":{"id":"p1","name":"Mix","songCount":3,
             "validUntil":"2026-12-26T10:00:05Z","entry":[
@@ -520,7 +582,7 @@ mod tests {
     }
 
     #[test]
-    fn asks_a_server_for_its_playlists() {
+    fn asks_a_server_for_its_playlists_and_artists() {
         // A stand-in server on this machine: it answers each request with the
         // next reply and records what was asked.
         use std::io::{Read, Write};
@@ -530,6 +592,7 @@ mod tests {
             r#"{"subsonic-response":{"status":"ok","playlists":{"playlist":[{"id":"p 1","name":"Mix","songCount":1}]}}}"#,
             r#"{"subsonic-response":{"status":"ok","playlist":{"id":"p 1","name":"Mix","songCount":1,"entry":[{"id":"42"}]}}}"#,
             r#"{"subsonic-response":{"status":"failed","error":{"code":70,"message":"not found"}}}"#,
+            r#"{"subsonic-response":{"status":"ok","artists":{"index":[{"name":"A","artist":[{"id":"a1","name":"Ado"}]}]}}}"#,
         ];
         let server = std::thread::spawn(move || {
             let mut asked = Vec::new();
@@ -554,9 +617,11 @@ mod tests {
         let (_, tracks) = client.playlist("p 1", "src").unwrap().unwrap();
         assert_eq!(tracks.len(), 1);
         assert!(client.playlist("gone", "src").unwrap().is_none());
+        assert_eq!(client.artists("src").unwrap()[0].name, "Ado");
         let asked = server.join().unwrap();
         assert!(asked[0].starts_with("GET /rest/getPlaylists.view?"), "{}", asked[0]);
         assert!(asked[1].starts_with("GET /rest/getPlaylist.view?") && asked[1].contains("&id=p%201"), "{}", asked[1]);
+        assert!(asked[3].starts_with("GET /rest/getArtists.view?"), "{}", asked[3]);
         assert!(asked.iter().all(|line| line.starts_with("GET ")));
     }
 }

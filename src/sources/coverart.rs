@@ -39,7 +39,7 @@ fn agent() -> ureq::Agent {
 /// Everyone credited, the whole credit first: servers join several artists
 /// into one text ("A • B, C"), which as a single name matches nothing. Some
 /// names contain these separators too, so the whole is always kept.
-fn artists(credit: &str) -> Vec<&str> {
+pub(crate) fn artists(credit: &str) -> Vec<&str> {
     let mut names = vec![credit.trim()];
     let mut parts = vec![credit];
     for separator in ["•", ";", ",", "/", " & ", " feat. ", " ft. ", " x "] {
