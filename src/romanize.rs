@@ -97,12 +97,20 @@ fn reader() -> Option<Arc<Reader>> {
     READER.read().ok()?.clone()
 }
 
-/// A Japanese line split into words, each with its dictionary entry's fields.
+/// A Japanese line split into words, each with its entry's fields laid out
+/// as IPADIC has them, and with the readings the dictionary gets wrong put
+/// right.
+fn japanese_words(reader: &Reader, line: &str) -> Option<Vec<(String, Vec<String>)>> {
+    Some(correct_readings(in_ipadics_shape(reader.kind, entries(reader, line)?)))
+}
+
+/// What the dictionary gives for a line, untouched: each word with its
+/// entry's fields.
 ///
 /// ASCII punctuation is kept out of the dictionary's sight. It does not know
 /// it and takes it for a noun, which makes the word after it look like the end
 /// of a compound: the 心 (こころ) in "(hey!)心" would be read しん, as in 好奇心.
-fn japanese_words(reader: &Reader, line: &str) -> Option<Vec<(String, Vec<String>)>> {
+fn entries(reader: &Reader, line: &str) -> Option<Vec<(String, Vec<String>)>> {
     let segmenter = &reader.segmenter;
     let mut words = Vec::new();
     let mut rest = line;
@@ -129,7 +137,92 @@ fn japanese_words(reader: &Reader, line: &str) -> Option<Vec<(String, Vec<String
             words.push((part[done..].to_string(), Vec::new()));
         }
     }
-    Some(correct_readings(words))
+    Some(words)
+}
+
+/// A dictionary's words in the shape the rules here read, which is IPADIC's:
+/// word class first, its kind second, the reading eighth.
+fn in_ipadics_shape(kind: Dictionary, words: Vec<(String, Vec<String>)>) -> Vec<(String, Vec<String>)> {
+    match kind {
+        Dictionary::Ipadic => words,
+        Dictionary::Sudachi => sudachis_in_ipadics_shape(words),
+    }
+}
+
+/// What 何 keeps its なん before: で, だ, と, の, て, なら, and counters. Before
+/// anything else, and at the end, it is なに.
+const AFTER_NAN: [&str; 18] =
+    ["で", "だ", "と", "の", "て", "なら", "度", "回", "人", "年", "日", "時", "分", "枚", "本", "個", "歳", "色"];
+
+/// SudachiDict's words as the rules here read them, with its common
+/// misreadings of lyrics put right.
+///
+/// An entry of its has the form shown first, then the class, three
+/// sub-classes, the conjugation type and form, the reading and the normal
+/// form. Its tags are UniDic's: a suffix is a class of its own (接尾辞), and a
+/// verb or adjective that may lean on the word before it is 非自立可能 whether
+/// it does so here or not. It does after て, で and ば: 歩いて+いる.
+fn sudachis_in_ipadics_shape(words: Vec<(String, Vec<String>)>) -> Vec<(String, Vec<String>)> {
+    let mut out: Vec<(String, Vec<String>)> = Vec::with_capacity(words.len());
+    let mut words = words.into_iter().peekable();
+    while let Some((surface, details)) = words.next() {
+        // Text the splitter skipped, and punctuation, have no entry.
+        if details.is_empty() {
+            out.push((surface, details));
+            continue;
+        }
+        let field = |i: usize| details.get(i).cloned().unwrap_or_else(|| "*".to_string());
+        let (mut class, mut kind, mut reading) = (field(1), field(2), field(7));
+        let next = words.peek().map_or("", |(next, _)| next.as_str());
+        let after = |tag: &str| out.last().is_some_and(|(_, before)| before.get(1).is_some_and(|kind| kind == tag));
+        let after_word = |word: &str| out.last().is_some_and(|(before, _)| before == word);
+        if class == "接尾辞" {
+            (class, kind) = ("名詞".to_string(), "接尾".to_string());
+        } else if kind == "非自立可能" && (class == "動詞" || class == "形容詞") && (after("接続助詞") || after_word("じゃ")) {
+            kind = "非自立".to_string();
+        } else if class == "助動詞" && (surface == "じゃ" || surface == "だ" && next == "って") {
+            // じゃない and だって are words of their own after what they follow,
+            // not endings of it: 夢 じゃない, いつ だって.
+            (class, kind) = ("助詞".to_string(), "副助詞".to_string());
+        } else if surface == "って" && class == "助詞" && after_word("だ") {
+            kind = "接続助詞".to_string();
+        } else if surface == "て" && class == "助詞" && after_word("翔") {
+            // 翔て: the て of a verb, which it took for a particle after a name.
+            kind = "接続助詞".to_string();
+        }
+        // A word that stands by itself, read as the end of a compound or as a
+        // stem: 鏡 as in 望遠鏡, 形 as in 三日月形, 悪 as in 悪い.
+        let alone = |class: &mut String, kind: &mut String, reading: &mut String, as_read: &str| {
+            (*class, *kind, *reading) = ("名詞".to_string(), "一般".to_string(), as_read.to_string());
+        };
+        match (surface.as_str(), reading.as_str()) {
+            ("何", "ナン") if !AFTER_NAN.iter().any(|word| next.starts_with(word)) => reading = "ナニ".to_string(),
+            // The formal words, which no song means.
+            ("私", "ワタクシ") => reading = "ワタシ".to_string(),
+            ("明日", "アス") => reading = "アシタ".to_string(),
+            ("身体", "シンタイ") => reading = "カラダ".to_string(),
+            ("灯火", "トウカ") => reading = "トモシビ".to_string(),
+            ("欠片", "ケッペン") => reading = "カケラ".to_string(),
+            ("鏡", "キョウ") => alone(&mut class, &mut kind, &mut reading, "カガミ"),
+            ("形", "ガタ") => alone(&mut class, &mut kind, &mut reading, "カタチ"),
+            ("悪", "ワル") => alone(&mut class, &mut kind, &mut reading, "アク"),
+            // 翔 before a verb's ending is 翔ける, not the name しょう.
+            ("翔", "ショウ") if next.starts_with(['て', 'け', 'る', 'っ']) => {
+                (class, kind, reading) = ("動詞".to_string(), "自立".to_string(), "カケ".to_string());
+            }
+            // Stars 瞬く as またたく, and people 集う as つどう, in every form.
+            (word, _) if word.starts_with('瞬') && reading.starts_with("シバタタ") => {
+                reading = reading.replacen("シバタタ", "マタタ", 1);
+            }
+            (word, _) if word.starts_with('集') && reading.starts_with("スダ") => {
+                reading = reading.replacen("スダ", "ツド", 1);
+            }
+            _ => {}
+        }
+        let shaped = vec![class, kind, field(3), field(4), field(5), field(6), field(8), reading.clone(), reading];
+        out.push((surface, shaped));
+    }
+    out
 }
 
 /// The reading of a small count of people or days, which has a word of its
@@ -352,10 +445,16 @@ fn correct_readings(words: Vec<(String, Vec<String>)>) -> Vec<(String, Vec<Strin
 
 /// A Japanese line read word by word with the dictionary.
 fn japanese_line(reader: &Reader, line: &str) -> Option<String> {
+    Some(read_words(japanese_words(reader, line)?))
+}
+
+/// A line's words, as `japanese_words` gives them, written out in Latin
+/// letters.
+fn read_words(entries: Vec<(String, Vec<String>)>) -> String {
     // Words as (kana reading or literal text, is it Japanese). Endings that
     // belong to the word before them are appended to it.
     let mut words: Vec<(String, bool)> = Vec::new();
-    for (surface, details) in japanese_words(reader, line)? {
+    for (surface, details) in entries {
         let field = |i: usize| details.get(i).map(String::as_str).filter(|d| *d != "*");
         let japanese = surface.chars().any(|c| is_kana(c) || is_han(c));
         if !japanese {
@@ -405,7 +504,7 @@ fn japanese_line(reader: &Reader, line: &str) -> Option<String> {
             }
         }
     }
-    Some(out)
+    out
 }
 
 /// A piece of a Japanese line: its text, and for kanji the hiragana reading
@@ -898,6 +997,309 @@ mod tests {
         for line in ["君の名は", "東京へ行った", "私は音楽が好きです", "彼方へほら此方へほら", "二人で歩いた道", "胸の高鳴りを聞け"] {
             assert_eq!(romanize_with(Some(&opened), line, true), romanize(line, true), "{line}");
             assert_eq!(furigana_with(Some(&opened), line), furigana(line), "{line}");
+        }
+    }
+
+    /// Phrases written for the SudachiDict tests, never lines of lyrics.
+    const SUDACHI_PHRASES: [&str; 34] = [
+        "東京へ行った", "歩いている", "食べてしまった", "行かない", "好きです", "君を見ていた", "二人で歩いた",
+        "何すればいい", "何を見ているの", "夢は何", "何で泣くの", "何度も言った", "何だろう", "私は歩く",
+        "明日もまた会える", "鏡よ", "形になる", "悪か正義か", "今は眠ろう", "時が過ぎた", "身体が動く", "彷徨う心",
+        "此方へ来て", "鏡よ鏡", "道を　形にする", "空を翔て", "星は瞬く", "夜の灯火", "ここに集いし者", "夢の欠片",
+        "夢じゃない", "嘘じゃなくて", "いつだって", "誰だって笑う",
+    ];
+
+    /// Prints what the installed SudachiDict gives for each phrase, as the
+    /// lines of `recorded`. Needs SudachiDict installed; run with
+    /// `--ignored --nocapture`.
+    #[test]
+    #[ignore]
+    fn prints_sudachidict_entries() {
+        let root = crate::dictionary::root().unwrap();
+        let opened = open(Dictionary::Sudachi, &crate::dictionary::folder(&root, Dictionary::Sudachi)).unwrap();
+        for phrase in SUDACHI_PHRASES {
+            let words: Vec<String> = entries(&opened, phrase)
+                .unwrap()
+                .iter()
+                .map(|(surface, details)| format!("({surface:?}, {:?})", details.join(",")))
+                .collect();
+            println!("            {phrase:?} => &[{}],", words.join(", "));
+        }
+    }
+
+    /// What SudachiDict 7.4.3 gives for the phrases above, recorded with
+    /// `prints_sudachidict_entries` and cut after the fields the rules read:
+    /// display form, class, three sub-classes, conjugation type and form,
+    /// reading, normal form.
+    fn recorded(phrase: &str) -> Vec<(String, Vec<String>)> {
+        #[rustfmt::skip]
+        const ENTRIES: &[(&str, &[(&str, &str)])] = &[
+            ("東京へ行った", &[
+                ("東京", "東京,名詞,固有名詞,地名,一般,*,*,トウキョウ,東京"),
+                ("へ", "へ,助詞,格助詞,*,*,*,*,ヘ,へ"),
+                ("行っ", "行っ,動詞,非自立可能,*,*,五段-カ行,連用形-促音便,イッ,行く"),
+                ("た", "た,助動詞,*,*,*,助動詞-タ,終止形-一般,タ,た"),
+            ]),
+            ("歩いている", &[
+                ("歩い", "歩い,動詞,一般,*,*,五段-カ行,連用形-イ音便,アルイ,歩く"),
+                ("て", "て,助詞,接続助詞,*,*,*,*,テ,て"),
+                ("いる", "いる,動詞,非自立可能,*,*,上一段-ア行,終止形-一般,イル,居る"),
+            ]),
+            ("食べてしまった", &[
+                ("食べ", "食べ,動詞,一般,*,*,下一段-バ行,連用形-一般,タベ,食べる"),
+                ("て", "て,助詞,接続助詞,*,*,*,*,テ,て"),
+                ("しまっ", "しまっ,動詞,非自立可能,*,*,五段-ワア行,連用形-促音便,シマッ,仕舞う"),
+                ("た", "た,助動詞,*,*,*,助動詞-タ,終止形-一般,タ,た"),
+            ]),
+            ("行かない", &[
+                ("行か", "行か,動詞,非自立可能,*,*,五段-カ行,未然形-一般,イカ,行く"),
+                ("ない", "ない,助動詞,*,*,*,助動詞-ナイ,終止形-一般,ナイ,ない"),
+            ]),
+            ("好きです", &[
+                ("好き", "好き,形状詞,一般,*,*,*,*,スキ,好き"),
+                ("です", "です,助動詞,*,*,*,助動詞-デス,終止形-一般,デス,です"),
+            ]),
+            ("君を見ていた", &[
+                ("君", "君,代名詞,*,*,*,*,*,キミ,君"),
+                ("を", "を,助詞,格助詞,*,*,*,*,ヲ,を"),
+                ("見", "見,動詞,非自立可能,*,*,上一段-マ行,連用形-一般,ミ,見る"),
+                ("て", "て,助詞,接続助詞,*,*,*,*,テ,て"),
+                ("い", "い,動詞,非自立可能,*,*,上一段-ア行,連用形-一般,イ,居る"),
+                ("た", "た,助動詞,*,*,*,助動詞-タ,終止形-一般,タ,た"),
+            ]),
+            ("二人で歩いた", &[
+                ("二人", "二人,名詞,普通名詞,副詞可能,*,*,*,フタリ,二人"),
+                ("で", "で,助詞,格助詞,*,*,*,*,デ,で"),
+                ("歩い", "歩い,動詞,一般,*,*,五段-カ行,連用形-イ音便,アルイ,歩く"),
+                ("た", "た,助動詞,*,*,*,助動詞-タ,終止形-一般,タ,た"),
+            ]),
+            ("何すればいい", &[
+                ("何", "何,代名詞,*,*,*,*,*,ナン,何"),
+                ("すれ", "すれ,動詞,非自立可能,*,*,サ行変格,仮定形-一般,スレ,為る"),
+                ("ば", "ば,助詞,接続助詞,*,*,*,*,バ,ば"),
+                ("いい", "いい,形容詞,非自立可能,*,*,形容詞,終止形-一般,イイ,良い"),
+            ]),
+            ("何を見ているの", &[
+                ("何", "何,代名詞,*,*,*,*,*,ナン,何"),
+                ("を", "を,助詞,格助詞,*,*,*,*,ヲ,を"),
+                ("見", "見,動詞,非自立可能,*,*,上一段-マ行,連用形-一般,ミ,見る"),
+                ("て", "て,助詞,接続助詞,*,*,*,*,テ,て"),
+                ("いる", "いる,動詞,非自立可能,*,*,上一段-ア行,連体形-一般,イル,居る"),
+                ("の", "の,助詞,終助詞,*,*,*,*,ノ,の"),
+            ]),
+            ("夢は何", &[
+                ("夢", "夢,名詞,普通名詞,一般,*,*,*,ユメ,夢"),
+                ("は", "は,助詞,係助詞,*,*,*,*,ハ,は"),
+                ("何", "何,代名詞,*,*,*,*,*,ナン,何"),
+            ]),
+            ("何で泣くの", &[
+                ("何", "何,代名詞,*,*,*,*,*,ナン,何"),
+                ("で", "で,助詞,格助詞,*,*,*,*,デ,で"),
+                ("泣く", "泣く,動詞,一般,*,*,五段-カ行,連体形-一般,ナク,泣く"),
+                ("の", "の,助詞,準体助詞,*,*,*,*,ノ,の"),
+            ]),
+            ("何度も言った", &[
+                ("何度", "何度,名詞,普通名詞,一般,*,*,*,ナンド,何度"),
+                ("も", "も,助詞,係助詞,*,*,*,*,モ,も"),
+                ("言っ", "言っ,動詞,一般,*,*,五段-ワア行,連用形-促音便,イッ,言う"),
+                ("た", "た,助動詞,*,*,*,助動詞-タ,終止形-一般,タ,た"),
+            ]),
+            ("何だろう", &[
+                ("何", "何,代名詞,*,*,*,*,*,ナン,何"),
+                ("だろう", "だろう,助動詞,*,*,*,助動詞-ダ,意志推量形,ダロウ,だ"),
+            ]),
+            ("私は歩く", &[
+                ("私", "私,代名詞,*,*,*,*,*,ワタクシ,私"),
+                ("は", "は,助詞,係助詞,*,*,*,*,ハ,は"),
+                ("歩く", "歩く,動詞,一般,*,*,五段-カ行,終止形-一般,アルク,歩く"),
+            ]),
+            ("明日もまた会える", &[
+                ("明日", "明日,名詞,普通名詞,副詞可能,*,*,*,アス,明日"),
+                ("も", "も,助詞,係助詞,*,*,*,*,モ,も"),
+                ("また", "また,副詞,*,*,*,*,*,マタ,又"),
+                ("会える", "会える,動詞,一般,*,*,下一段-ア行,終止形-一般,アエル,会う"),
+            ]),
+            ("鏡よ", &[
+                ("鏡", "鏡,名詞,普通名詞,一般,*,*,*,カガミ,鏡"),
+                ("よ", "よ,助詞,終助詞,*,*,*,*,ヨ,よ"),
+            ]),
+            ("形になる", &[
+                ("形", "形,名詞,普通名詞,一般,*,*,*,カタチ,形"),
+                ("に", "に,助詞,格助詞,*,*,*,*,ニ,に"),
+                ("なる", "なる,動詞,非自立可能,*,*,五段-ラ行,終止形-一般,ナル,成る"),
+            ]),
+            ("悪か正義か", &[
+                ("悪", "悪,形容詞,一般,*,*,形容詞,語幹-一般,ワル,悪い"),
+                ("か", "か,助詞,副助詞,*,*,*,*,カ,か"),
+                ("正義", "正義,名詞,普通名詞,一般,*,*,*,セイギ,正義"),
+                ("か", "か,助詞,終助詞,*,*,*,*,カ,か"),
+            ]),
+            ("今は眠ろう", &[
+                ("今", "今,名詞,普通名詞,副詞可能,*,*,*,イマ,今"),
+                ("は", "は,助詞,係助詞,*,*,*,*,ハ,は"),
+                ("眠ろう", "眠ろう,動詞,一般,*,*,五段-ラ行,意志推量形,ネムロウ,眠る"),
+            ]),
+            ("時が過ぎた", &[
+                ("時", "時,名詞,普通名詞,副詞可能,*,*,*,トキ,時"),
+                ("が", "が,助詞,格助詞,*,*,*,*,ガ,が"),
+                ("過ぎ", "過ぎ,動詞,非自立可能,*,*,上一段-ガ行,連用形-一般,スギ,過ぎる"),
+                ("た", "た,助動詞,*,*,*,助動詞-タ,終止形-一般,タ,た"),
+            ]),
+            ("身体が動く", &[
+                ("身体", "身体,名詞,普通名詞,一般,*,*,*,シンタイ,身体"),
+                ("が", "が,助詞,格助詞,*,*,*,*,ガ,が"),
+                ("動く", "動く,動詞,一般,*,*,五段-カ行,終止形-一般,ウゴク,動く"),
+            ]),
+            ("彷徨う心", &[
+                ("彷徨う", "彷徨う,動詞,一般,*,*,五段-ワア行,連体形-一般,サマヨウ,さ迷う"),
+                ("心", "心,名詞,普通名詞,サ変可能,*,*,*,ココロ,心"),
+            ]),
+            ("此方へ来て", &[
+                ("此方", "此方,代名詞,*,*,*,*,*,コチラ,此方"),
+                ("へ", "へ,助詞,格助詞,*,*,*,*,ヘ,へ"),
+                ("来", "来,動詞,非自立可能,*,*,カ行変格,連用形-一般,キ,来る"),
+                ("て", "て,助詞,接続助詞,*,*,*,*,テ,て"),
+            ]),
+            ("鏡よ鏡", &[
+                ("鏡", "鏡,名詞,普通名詞,一般,*,*,*,カガミ,鏡"),
+                ("よ", "よ,形容詞,非自立可能,*,*,形容詞,語幹-一般,ヨ,良い"),
+                ("鏡", "鏡,接尾辞,名詞的,一般,*,*,*,キョウ,鏡"),
+            ]),
+            ("道を\u{3000}形にする", &[
+                ("道", "道,名詞,普通名詞,一般,*,*,*,ミチ,道"),
+                ("を", "を,助詞,格助詞,*,*,*,*,ヲ,を"),
+                ("\u{3000}", "*,名詞,普通名詞,サ変可能,*,*,*,*,*"),
+                ("形", "形,接尾辞,名詞的,一般,*,*,*,ガタ,形"),
+                ("に", "に,助詞,格助詞,*,*,*,*,ニ,に"),
+                ("する", "する,動詞,非自立可能,*,*,サ行変格,終止形-一般,スル,為る"),
+            ]),
+            ("空を翔て", &[
+                ("空", "空,名詞,普通名詞,一般,*,*,*,ソラ,空"),
+                ("を", "を,助詞,格助詞,*,*,*,*,ヲ,を"),
+                ("翔", "翔,名詞,固有名詞,人名,名,*,*,ショウ,翔"),
+                ("て", "て,助詞,副助詞,*,*,*,*,テ,って"),
+            ]),
+            ("星は瞬く", &[
+                ("星", "星,名詞,普通名詞,一般,*,*,*,ホシ,星"),
+                ("は", "は,助詞,係助詞,*,*,*,*,ハ,は"),
+                ("瞬く", "瞬く,動詞,一般,*,*,五段-カ行,終止形-一般,シバタタク,瞬く"),
+            ]),
+            ("夜の灯火", &[
+                ("夜", "夜,名詞,普通名詞,副詞可能,*,*,*,ヨル,夜"),
+                ("の", "の,助詞,格助詞,*,*,*,*,ノ,の"),
+                ("灯火", "灯火,名詞,普通名詞,一般,*,*,*,トウカ,灯火"),
+            ]),
+            ("ここに集いし者", &[
+                ("ここ", "ここ,代名詞,*,*,*,*,*,ココ,此処"),
+                ("に", "に,助詞,格助詞,*,*,*,*,ニ,に"),
+                ("集い", "集い,動詞,一般,*,*,五段-カ行,連用形-イ音便,スダイ,集く"),
+                ("し", "し,助動詞,*,*,*,文語助動詞-キ,連体形-一般,シ,き"),
+                ("者", "者,名詞,普通名詞,一般,*,*,*,モノ,者"),
+            ]),
+            ("夢の欠片", &[
+                ("夢", "夢,名詞,普通名詞,一般,*,*,*,ユメ,夢"),
+                ("の", "の,助詞,格助詞,*,*,*,*,ノ,の"),
+                ("欠片", "欠片,名詞,普通名詞,一般,*,*,*,カケラ,欠片"),
+            ]),
+            ("夢じゃない", &[
+                ("夢", "夢,名詞,普通名詞,一般,*,*,*,ユメ,夢"),
+                ("じゃ", "じゃ,助動詞,*,*,*,助動詞-ダ,連用形-融合,ジャ,だ"),
+                ("ない", "ない,形容詞,非自立可能,*,*,形容詞,終止形-一般,ナイ,無い"),
+            ]),
+            ("嘘じゃなくて", &[
+                ("嘘", "嘘,名詞,普通名詞,一般,*,*,*,ウソ,嘘"),
+                ("じゃ", "じゃ,助動詞,*,*,*,助動詞-ダ,連用形-融合,ジャ,だ"),
+                ("なく", "なく,形容詞,非自立可能,*,*,形容詞,連用形-一般,ナク,無い"),
+                ("て", "て,助詞,接続助詞,*,*,*,*,テ,て"),
+            ]),
+            ("いつだって", &[
+                ("いつ", "いつ,代名詞,*,*,*,*,*,イツ,いつ"),
+                ("だ", "だ,助動詞,*,*,*,助動詞-ダ,終止形-一般,ダ,だ"),
+                ("って", "って,助詞,副助詞,*,*,*,*,ッテ,って"),
+            ]),
+            ("誰だって笑う", &[
+                ("誰", "誰,代名詞,*,*,*,*,*,ダレ,誰"),
+                ("だ", "だ,助動詞,*,*,*,助動詞-ダ,終止形-一般,ダ,だ"),
+                ("って", "って,助詞,副助詞,*,*,*,*,ッテ,って"),
+                ("笑う", "笑う,動詞,一般,*,*,五段-ワア行,終止形-一般,ワラウ,笑う"),
+            ]),
+        ];
+        let (_, words) = ENTRIES.iter().find(|(known, _)| *known == phrase).expect("a recorded phrase");
+        let fields = |details: &str| details.split(',').map(str::to_string).collect();
+        words.iter().map(|(surface, details)| (surface.to_string(), fields(details))).collect()
+    }
+
+    /// A recorded SudachiDict line, read by the rules.
+    fn sudachi(phrase: &str) -> String {
+        read_words(correct_readings(in_ipadics_shape(Dictionary::Sudachi, recorded(phrase))))
+    }
+
+    #[test]
+    fn sudachidict_reads_plain_lines_as_ipadic_does() {
+        let same = [
+            "東京へ行った", "歩いている", "食べてしまった", "行かない", "好きです", "君を見ていた", "二人で歩いた",
+            "何すればいい", "何を見ているの", "夢は何", "何度も言った", "私は歩く", "明日もまた会える", "鏡よ", "形になる",
+            "今は眠ろう", "時が過ぎた", "彷徨う心", "此方へ来て", "夢の欠片", "夢じゃない", "嘘じゃなくて", "いつだって",
+            "誰だって笑う",
+        ];
+        for phrase in same {
+            assert_eq!(Some(sudachi(phrase)), romanize(phrase, true), "{phrase}");
+        }
+    }
+
+    #[test]
+    fn sudachidicts_misreadings_are_put_right() {
+        // 何 is なに unless what follows makes it なん.
+        assert_eq!(sudachi("夢は何"), "yume wa nani");
+        assert_eq!(sudachi("何だろう"), "nandarou");
+        assert_eq!(sudachi("何で泣くの"), "nan de naku no");
+        assert_eq!(sudachi("私は歩く"), "watashi wa aruku");
+        assert_eq!(sudachi("明日もまた会える"), "ashita mo mata aeru");
+        assert_eq!(sudachi("身体が動く"), "karada ga ugoku");
+        assert_eq!(sudachi("悪か正義か"), "aku ka seigi ka");
+        // Taken for the end of a compound, as in 望遠鏡 and 三日月形.
+        assert_eq!(sudachi("鏡よ鏡"), "kagami yo kagami");
+        assert_eq!(sudachi("道を\u{3000}形にする"), "michi o katachi ni suru");
+        assert_eq!(sudachi("空を翔て"), "sora o kakete");
+        assert_eq!(sudachi("星は瞬く"), "hoshi wa matataku");
+        assert_eq!(sudachi("夜の灯火"), "yoru no tomoshibi");
+        assert_eq!(sudachi("ここに集いし者"), "koko ni tsudoishi mono");
+    }
+
+    /// Reads the lines of the dictionary trial (kept outside the repository,
+    /// see the design) with the installed SudachiDict and with IPADIC, and
+    /// prints where they differ, most frequent first. Run with
+    /// `--ignored --nocapture`; it does nothing where there is no trial.
+    #[test]
+    #[ignore]
+    fn sudachidict_on_the_trials_lines() {
+        let Some(home) = dirs::cache_dir() else { return };
+        let Ok(trial) = std::fs::read_to_string(home.join("symphh-dictionary-trial/out-ipadic.tsv")) else { return };
+        let root = crate::dictionary::root().unwrap();
+        let opened = open(Dictionary::Sudachi, &crate::dictionary::folder(&root, Dictionary::Sudachi)).unwrap();
+        let (mut lines, mut differ) = (0, 0);
+        let mut words: std::collections::HashMap<(String, String), usize> = Default::default();
+        for line in trial.lines().filter_map(|row| row.split('\t').next()) {
+            lines += 1;
+            let (ours, theirs) = (romanize(line, true).unwrap_or_default(), romanize_with(Some(&opened), line, true).unwrap_or_default());
+            if ours == theirs {
+                continue;
+            }
+            differ += 1;
+            let (a, b): (Vec<&str>, Vec<&str>) = (ours.split(' ').collect(), theirs.split(' ').collect());
+            if a.len() == b.len() {
+                for (a, b) in a.iter().zip(&b).filter(|(a, b)| a != b) {
+                    *words.entry((a.to_string(), b.to_string())).or_default() += 1;
+                }
+            } else {
+                *words.entry(("(split differently)".into(), String::new())).or_default() += 1;
+            }
+        }
+        let mut most: Vec<_> = words.into_iter().collect();
+        most.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
+        println!("{differ} of {lines} lines differ");
+        for ((ipadic, sudachi), count) in most.iter().take(70) {
+            println!("{count:4}  {ipadic} -> {sudachi}");
         }
     }
 

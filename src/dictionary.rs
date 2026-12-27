@@ -409,6 +409,17 @@ mod tests {
         assert!(is_installed(&root().unwrap(), Dictionary::Ipadic));
     }
 
+    /// Downloads 131 MB and unpacks 565 MB into the real dictionaries folder;
+    /// run with `--ignored`.
+    #[test]
+    #[ignore]
+    fn fetches_the_real_sudachidict() {
+        let (got, go) = (AtomicU64::new(0), AtomicBool::new(false));
+        fetch(Dictionary::Sudachi, &got, &go).unwrap();
+        assert_eq!(got.load(Ordering::Relaxed), Dictionary::Sudachi.pin().bytes);
+        assert!(is_installed(&root().unwrap(), Dictionary::Sudachi));
+    }
+
     #[test]
     fn getting_and_removing_move_the_one_in_use() {
         use Dictionary::{Ipadic, Sudachi};
