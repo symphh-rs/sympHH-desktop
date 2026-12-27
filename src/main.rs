@@ -6,6 +6,7 @@ mod app;
 mod assets;
 mod backdrop;
 mod config;
+mod dictionary;
 mod drawing;
 mod library;
 mod material;

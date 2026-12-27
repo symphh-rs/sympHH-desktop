@@ -479,6 +479,14 @@ pub fn config_dir() -> Result<PathBuf> {
     Ok(dir)
 }
 
+/// Where sympHH keeps what it fetched for good, such as dictionaries: unlike
+/// the cache, nothing here is expected to be cleared by anything else.
+pub fn data_dir() -> Result<PathBuf> {
+    let dir = dirs::data_dir().context("no data directory on this system")?.join("symphh");
+    std::fs::create_dir_all(&dir).with_context(|| format!("creating {}", dir.display()))?;
+    Ok(dir)
+}
+
 pub fn cache_dir() -> Result<PathBuf> {
     let dir = dirs::cache_dir().context("no cache directory on this system")?.join("symphh");
     std::fs::create_dir_all(&dir).with_context(|| format!("creating {}", dir.display()))?;
