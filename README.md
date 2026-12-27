@@ -64,6 +64,11 @@ is untested and there is no macOS build yet.
   Chinese, Japanese and Korean lines can show a Latin-script reading, and
   Japanese kanji can carry furigana. For lyrics in other languages, a
   Translate button adds English under each line.
+- **Japanese dictionary** of your choice. Furigana and romanised Japanese
+  need a dictionary, which sympHH offers to download the first time it
+  starts (IPADIC, 10 MB, or SudachiDict, 131 MB). You can change or remove
+  it in Settings. Without one, kana are still read and kanji are left as
+  they are.
 - **Visualiser** in twelve styles, fullscreen.
 - **Colour** taken from the playing album's cover, or from a palette, with
   light, dark and true-black themes.
@@ -119,8 +124,9 @@ development packages for Wayland or X11, Vulkan, fontconfig, ALSA and D-Bus.
 cargo run --release
 ```
 
-The first build takes a while and downloads a Japanese dictionary (IPADIC)
-that is compiled into the app for lyric readings.
+The first build takes a while. The tests read Japanese with the real IPADIC
+dictionary, so the first `cargo test` downloads it; the app itself is built
+without one.
 
 ## Adding music
 
@@ -154,6 +160,15 @@ With **Settings → Library → Update automatically** (on by default):
   of releases and the update itself. Nothing about you or your library is
   sent.
 
+Only when you get a Japanese dictionary, on first start or under
+**Settings → Lyrics → Japanese dictionary**, and at a later start if one you
+chose is not there:
+
+- [GitHub](https://github.com/lindera/lindera/releases), for that
+  dictionary's file as the Lindera project publishes it. It is checked
+  against a checksum built into sympHH. Nothing about you or your library is
+  sent.
+
 Only when you press **Translate to English** on the lyrics panel:
 
 - [lrclib.net](https://lrclib.net) is searched by title and artist for an
@@ -166,7 +181,8 @@ Only when you press **Translate to English** on the lyrics panel:
 ## Where things are kept
 
 On Linux, settings, sources and the saved queue are in `~/.config/symphh`,
-and cached covers are in `~/.cache/symphh`.
+cached covers are in `~/.cache/symphh`, and Japanese dictionaries are in
+`~/.local/share/symphh/dictionaries`.
 
 ## Licence
 
