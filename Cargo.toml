@@ -31,6 +31,8 @@ sha2 = "0.11.3"
 souvlaki = { version = "0.9.3", default-features = false, features = ["use_zbus"] }
 unicode-normalization = "0.1"
 ureq = "3.6.0"
+# Unpacks a downloaded dictionary. Deflate only, in Rust, which is all those use.
+zip = { version = "9", default-features = false, features = ["deflate-flate2-zlib-rs"] }
 
 [target.'cfg(windows)'.dependencies]
 windows-registry = "0.6.1"

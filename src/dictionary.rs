@@ -2,10 +2,13 @@
 //! the files each is made of, and where they are kept on this computer. None
 //! is inside the program; each is fetched when someone asks for it.
 
+use std::io::{Read, Write as _};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
-use anyhow::{Context as _, Result};
+use anyhow::{Context as _, Result, bail};
 use serde::{Deserialize, Serialize};
+use sha2::{Digest as _, Sha256};
 
 /// A dictionary for reading the kanji in Japanese lyrics.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -146,6 +149,128 @@ pub fn remove(root: &Path, dictionary: Dictionary) -> Result<()> {
     Ok(())
 }
 
+/// A download was stopped by whoever asked for it, which is not a failure.
+#[derive(Debug)]
+pub struct Cancelled;
+
+impl std::fmt::Display for Cancelled {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("cancelled")
+    }
+}
+
+impl std::error::Error for Cancelled {}
+
+/// Fetch a dictionary and install it in the folder all of them are kept in.
+/// `got` counts the bytes downloaded so far; setting `cancelled` stops it.
+/// Blocking. Earlier versions of the dictionary go once this one is in place.
+pub fn fetch(dictionary: Dictionary, got: &AtomicU64, cancelled: &AtomicBool) -> Result<()> {
+    let root = root()?;
+    let pin = dictionary.pin();
+    let agent: ureq::Agent = ureq::Agent::config_builder()
+        .timeout_global(Some(std::time::Duration::from_secs(30 * 60)))
+        .user_agent(concat!("symphh/", env!("CARGO_PKG_VERSION")))
+        .build()
+        .into();
+    let mut response = agent.get(pin.url).call().with_context(|| format!("asking for {}", dictionary.name()))?;
+    install(&root, pin, &mut response.body_mut().as_reader(), got, cancelled)?;
+    for old in other_versions(&root, dictionary) {
+        let _ = std::fs::remove_dir_all(old);
+    }
+    Ok(())
+}
+
+/// Install the dictionary `pin` names from `source`, its zip, into `root`.
+/// The zip is written out while its checksum is worked out, as the updater
+/// does; only one that is whole and is the pinned file is unpacked, beside
+/// its final place, and then given its name. Whatever goes wrong, and a
+/// cancel, leaves nothing behind.
+pub fn install(root: &Path, pin: &Pin, source: &mut dyn Read, got: &AtomicU64, cancelled: &AtomicBool) -> Result<()> {
+    let part = root.join(format!("{}.zip.part", pin.folder));
+    let unpacked = root.join(format!("{}.tmp", pin.folder));
+    let installed = (|| {
+        download(&part, pin, source, got, cancelled)?;
+        let _ = std::fs::remove_dir_all(&unpacked);
+        unpack(&part, &unpacked)?;
+        let dest = root.join(pin.folder);
+        if dest.exists() {
+            std::fs::remove_dir_all(&dest).with_context(|| format!("replacing {}", dest.display()))?;
+        }
+        std::fs::rename(&unpacked, &dest).with_context(|| format!("putting {} in place", dest.display()))
+    })();
+    let _ = std::fs::remove_file(&part);
+    if installed.is_err() {
+        let _ = std::fs::remove_dir_all(&unpacked);
+    }
+    installed
+}
+
+/// Write `source` to `part`, and fail unless it is the file `pin` names:
+/// that long, with that checksum.
+fn download(part: &Path, pin: &Pin, source: &mut dyn Read, got: &AtomicU64, cancelled: &AtomicBool) -> Result<()> {
+    let mut file = std::fs::File::create(part).with_context(|| format!("creating {}", part.display()))?;
+    let mut hasher = Sha256::new();
+    let mut buffer = vec![0; 1 << 16];
+    got.store(0, Ordering::Relaxed);
+    loop {
+        if cancelled.load(Ordering::Relaxed) {
+            return Err(Cancelled.into());
+        }
+        let read = source.read(&mut buffer).context("downloading the dictionary")?;
+        if read == 0 {
+            break;
+        }
+        hasher.update(&buffer[..read]);
+        file.write_all(&buffer[..read]).with_context(|| format!("writing {}", part.display()))?;
+        got.fetch_add(read as u64, Ordering::Relaxed);
+    }
+    file.sync_all()?;
+    if got.load(Ordering::Relaxed) != pin.bytes {
+        bail!("the download was cut short");
+    }
+    let actual: String = hasher.finalize().iter().map(|byte| format!("{byte:02x}")).collect();
+    if actual != pin.sha256 {
+        bail!("the download does not match its checksum, so it was thrown away");
+    }
+    Ok(())
+}
+
+/// Unpack a dictionary's zip into `dest`. The zip holds one folder with the
+/// dictionary's files in it, and that is all it may hold: a name that would
+/// land anywhere else is refused.
+fn unpack(zip: &Path, dest: &Path) -> Result<()> {
+    let file = std::fs::File::open(zip).with_context(|| format!("opening {}", zip.display()))?;
+    let mut archive = zip::ZipArchive::new(file).context("the download is not a zip file")?;
+    std::fs::create_dir_all(dest).with_context(|| format!("creating {}", dest.display()))?;
+    let mut folder: Option<String> = None;
+    for index in 0..archive.len() {
+        let mut entry = archive.by_index(index).context("reading the zip file")?;
+        let name = entry.name().context("reading the zip file")?.into_owned();
+        let Some((top, inside)) = entry_place(&name).filter(|(top, _)| folder.get_or_insert_with(|| top.to_string()) == top)
+        else {
+            bail!("unexpected file in the zip: {name}");
+        };
+        // The folder's own entry.
+        if inside.is_empty() {
+            continue;
+        }
+        let path = dest.join(inside);
+        let mut out = std::fs::File::create(&path).with_context(|| format!("creating {}", path.display()))?;
+        std::io::copy(&mut entry, &mut out).with_context(|| format!("unpacking {name}"))?;
+        out.sync_all()?;
+    }
+    Ok(())
+}
+
+/// Where an entry of a dictionary's zip belongs: the folder it is in and its
+/// file name there, which is empty for the folder's own entry. `None` for a
+/// name of any other shape: loose, deeper, absolute, or with `..` in it.
+fn entry_place(name: &str) -> Option<(&str, &str)> {
+    let plain = |part: &str| part != "." && part != ".." && !part.contains(['/', '\\', ':']);
+    let (top, inside) = name.split_once('/')?;
+    (!top.is_empty() && plain(top) && plain(inside)).then_some((top, inside))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -156,6 +281,98 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         dir
+    }
+
+    /// A zip with these entries; a name ending in a slash is a folder.
+    fn zipped(entries: &[(&str, &[u8])]) -> Vec<u8> {
+        use std::io::Write as _;
+        let mut zip = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
+        let options = zip::write::SimpleFileOptions::default();
+        for (name, bytes) in entries {
+            if name.ends_with('/') {
+                zip.add_directory(*name, options).unwrap();
+            } else {
+                zip.start_file(*name, options).unwrap();
+                zip.write_all(bytes).unwrap();
+            }
+        }
+        zip.finish().unwrap().into_inner()
+    }
+
+    /// The pin a file of these bytes would have.
+    fn pin_of(bytes: &[u8]) -> Pin {
+        use sha2::Digest as _;
+        let sum: String = sha2::Sha256::digest(bytes).iter().map(|byte| format!("{byte:02x}")).collect();
+        Pin { folder: "test-1.0", url: "", bytes: bytes.len() as u64, sha256: sum.leak(), on_disk_mb: 1 }
+    }
+
+    #[test]
+    fn a_good_zip_becomes_the_dictionary_folder() {
+        let root = scratch("install");
+        let zip = zipped(&[("lindera-test/", b""), ("lindera-test/metadata.json", b"{}"), ("lindera-test/dict.words", b"words")]);
+        let (got, cancelled) = (AtomicU64::new(0), AtomicBool::new(false));
+        install(&root, &pin_of(&zip), &mut zip.as_slice(), &got, &cancelled).unwrap();
+        assert_eq!(std::fs::read(root.join("test-1.0/dict.words")).unwrap(), b"words");
+        assert_eq!(got.load(Ordering::Relaxed), zip.len() as u64);
+        assert_eq!(std::fs::read_dir(&root).unwrap().count(), 1, "nothing else is left");
+        // Installing again replaces what is there.
+        install(&root, &pin_of(&zip), &mut zip.as_slice(), &got, &cancelled).unwrap();
+        assert_eq!(std::fs::read_dir(root.join("test-1.0")).unwrap().count(), 2);
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn a_download_that_is_wrong_leaves_nothing() {
+        let zip = zipped(&[("d/metadata.json", b"{}")]);
+        let empty = |root: &Path| std::fs::read_dir(root).unwrap().count() == 0;
+        let (got, go, stop) = (AtomicU64::new(0), AtomicBool::new(false), AtomicBool::new(true));
+        // Not the pinned file.
+        let root = scratch("wrong-sum");
+        let other = Pin { sha256: "0000000000000000000000000000000000000000000000000000000000000000", ..pin_of(&zip) };
+        assert!(install(&root, &other, &mut zip.as_slice(), &got, &go).is_err() && empty(&root));
+        // Cut off: the connection dropped.
+        let root = scratch("cut-off");
+        assert!(install(&root, &pin_of(&zip), &mut &zip[..zip.len() / 2], &got, &go).is_err() && empty(&root));
+        // Cancelled.
+        let root = scratch("cancelled");
+        let err = install(&root, &pin_of(&zip), &mut zip.as_slice(), &got, &stop).unwrap_err();
+        assert!(err.is::<Cancelled>() && empty(&root));
+        // Nowhere to write: the folder is a file.
+        let root = scratch("unwritable").join("file");
+        std::fs::write(&root, b"").unwrap();
+        assert!(install(&root, &pin_of(&zip), &mut zip.as_slice(), &got, &go).is_err());
+    }
+
+    #[test]
+    fn only_plain_names_in_one_folder_are_unpacked() {
+        assert_eq!(entry_place("lindera-ipadic/dict.words"), Some(("lindera-ipadic", "dict.words")));
+        assert_eq!(entry_place("lindera-ipadic/"), Some(("lindera-ipadic", "")), "the folder's own entry");
+        for bad in ["../evil", "/abs", "a/b/c", "loose", "a/..", "a/.", "./x", "a\\b/x", "a/b\\c", "C:/x", "a/c:x", ""] {
+            assert_eq!(entry_place(bad), None, "{bad}");
+        }
+    }
+
+    #[test]
+    fn a_zip_that_reaches_outside_its_folder_is_refused() {
+        for names in [&["../evil"][..], &["/abs"], &["a/b/c"], &["a/x", "b/y"], &["loose"]] {
+            let entries: Vec<(&str, &[u8])> = names.iter().map(|n| (*n, &b"x"[..])).collect();
+            let zip = zipped(&entries);
+            let root = scratch("unsafe");
+            let (got, go) = (AtomicU64::new(0), AtomicBool::new(false));
+            assert!(install(&root, &pin_of(&zip), &mut zip.as_slice(), &got, &go).is_err(), "{names:?}");
+            assert_eq!(std::fs::read_dir(&root).unwrap().count(), 0, "{names:?}");
+        }
+    }
+
+    /// Downloads 10 MB into the real dictionaries folder; run with `--ignored`.
+    /// `XDG_DATA_HOME` names another place for it on Linux.
+    #[test]
+    #[ignore]
+    fn fetches_the_real_ipadic() {
+        let (got, go) = (AtomicU64::new(0), AtomicBool::new(false));
+        fetch(Dictionary::Ipadic, &got, &go).unwrap();
+        assert_eq!(got.load(Ordering::Relaxed), Dictionary::Ipadic.pin().bytes);
+        assert!(is_installed(&root().unwrap(), Dictionary::Ipadic));
     }
 
     #[test]
