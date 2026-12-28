@@ -6825,67 +6825,154 @@ impl Shell {
     }
 
     /// Settings > About: what this is, and thanks to everything it stands on.
+    /// The About tab: sympHH and everyone it has to thank, drawn like the
+    /// credits at the end of a film. What each is for stands on the left and
+    /// who on the right; a name opens their site, and resting the pointer on
+    /// it says the rest.
     fn about_tab(&self, p: Palette, _cx: &mut Context<Self>) -> AnyElement {
-        let card = |title: &'static str| {
-            v_flex()
-                .p_5()
-                .gap_4()
-                .rounded(px(16.))
-                .bg(p.surface_container_low)
-                .child(div().font_family(DISPLAY_FONT).text_lg().font_weight(FontWeight::MEDIUM).child(title))
-        };
-        // One thank-you: a name that opens its site, and what sympHH owes it.
-        let thanks = |n: usize, group: &'static str, &Credit { name, what, url, .. }: &'static Credit| {
+        /// How wide the column of credits is at most.
+        const WIDE: Pixels = px(760.);
+        // An act's name between two thin rules.
+        let act = |name: &'static str| {
+            let rule = || div().flex_1().h(px(1.)).bg(p.outline_variant);
             h_flex()
-                .gap_6()
-                .items_start()
+                .w_full()
+                .max_w(WIDE)
+                .pt(px(44.))
+                .pb(px(18.))
+                .gap_4()
+                .items_center()
+                .child(rule())
+                .child(div().flex_none().text_xs().font_weight(FontWeight::MEDIUM).text_color(p.primary).child(name))
+                .child(rule())
+        };
+        let line = |n: usize, group: &'static str, credit: &'static Credit| {
+            let &Credit { role, name, what, url, icon } = credit;
+            h_flex()
+                .w_full()
+                .max_w(WIDE)
+                .gap(px(28.))
+                .items_center()
                 .child(
-                    div()
-                        .id((group, n))
-                        .w(px(200.))
-                        .flex_none()
-                        .text_color(p.primary)
-                        .cursor_pointer()
-                        .hover(|s| s.underline())
-                        .on_click(move |_, _, cx| cx.open_url(url))
-                        .child(name),
+                    div().flex_1().min_w_0().text_sm().text_right().text_color(p.on_surface_variant).truncate().child(role),
                 )
-                .child(div().flex_1().min_w_0().text_sm().text_color(p.on_surface_variant).child(what))
+                .child(
+                    h_flex().flex_1().min_w_0().child(
+                        h_flex()
+                            .id((group, n))
+                            .min_w_0()
+                            .gap(px(10.))
+                            .items_center()
+                            .cursor_pointer()
+                            .hover(|s| s.text_color(p.primary))
+                            .on_click(move |_, _, cx| cx.open_url(url))
+                            .tooltip(move |window, cx| {
+                                gpui_kit::component::tooltip::Tooltip::new(what).build(window, cx)
+                            })
+                            .child(Icon::new(icon).small().text_color(p.primary))
+                            .child(
+                                div()
+                                    .min_w_0()
+                                    .font_family(DISPLAY_FONT)
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_size(px(17.))
+                                    .line_height(px(24.))
+                                    .truncate()
+                                    .child(name),
+                            ),
+                    ),
+                )
         };
-        let group = |title: &'static str, id: &'static str, rows: &'static [Credit]| {
-            card(title).children(rows.iter().enumerate().map(|(n, row)| thanks(n, id, row)))
+        let cast = |group: &'static str, credits: &'static [Credit]| {
+            v_flex()
+                .w_full()
+                .items_center()
+                .gap_3()
+                .children(credits.iter().enumerate().map(|(n, credit)| line(n, group, credit)))
         };
+        let pill = |id: &'static str| Button::new(id).rounded(ButtonRounded::Size(px(20.)));
         v_flex()
-            .gap_4()
+            .w_full()
+            .items_center()
+            .pb_6()
+            // The app itself, under a glow in the theme's colour.
             .child(
-                card("sympHH")
+                v_flex()
+                    .w_full()
+                    .items_center()
+                    .pt(px(48.))
+                    .pb_2()
+                    .rounded(px(24.))
+                    .bg(linear_gradient(
+                        180.,
+                        linear_color_stop(p.primary.opacity(0.16), 0.),
+                        linear_color_stop(p.primary.opacity(0.), 1.),
+                    ))
+                    .child(logo(px(112.), p))
+                    .child(
+                        div()
+                            .pt(px(22.))
+                            .font_family(DISPLAY_FONT)
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_size(px(64.))
+                            .line_height(px(64.))
+                            .child("sympHH"),
+                    )
+                    .child(
+                        div()
+                            .pt_2()
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(p.primary)
+                            .child(format!("Version {}", crate::update::CURRENT)),
+                    )
+                    .child(div().pt(px(10.)).pb_5().max_w(px(520.)).text_center().text_color(p.on_surface_variant).child(
+                        "A music player for local folders, Navidrome and other Subsonic servers, and Jellyfin.",
+                    ))
                     .child(
                         h_flex()
-                            .gap_4()
-                            .items_center()
-                            .child(logo(px(56.), p))
+                            .gap_2()
                             .child(
-                                v_flex()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .child(div().child(format!("Version {}", crate::update::CURRENT)))
-                                    .child(div().text_sm().text_color(p.on_surface_variant).child(
-                                        "A music player for local folders, Navidrome and other Subsonic servers, \
-                                         and Jellyfin. Free software under the GNU General Public License, version 3.",
-                                    )),
+                                pill("about-source")
+                                    .primary()
+                                    .icon(Icon::new(Lucide::Github))
+                                    .label("Source code")
+                                    .on_click(|_, _, cx| cx.open_url("https://github.com/symphh-rs/symphh-player")),
+                            )
+                            .child(
+                                pill("about-releases")
+                                    .outline()
+                                    .icon(Icon::new(Lucide::Download))
+                                    .label("Releases")
+                                    .on_click(|_, _, cx| cx.open_url(crate::update::RELEASES_PAGE)),
                             ),
-                    )
-                    .child(h_flex().child(
-                        Button::new("about-source")
-                            .outline()
-                            .rounded(ButtonRounded::Size(px(20.)))
-                            .label("Source code and releases")
-                            .on_click(|_, _, cx| cx.open_url("https://github.com/symphh-rs/symphh-player")),
-                    )),
+                    ),
             )
-            .child(group("Thanks to the free services", "thanks-service", &ABOUT_SERVICES))
-            .child(group("Built with", "thanks-built", &ABOUT_BUILT_WITH))
-            .child(group("Inspired by", "thanks-inspired", &ABOUT_INSPIRED_BY))
+            .child(act("MADE POSSIBLE BY"))
+            .child(cast("thanks-service", &ABOUT_SERVICES))
+            .child(act("BUILT WITH"))
+            .child(cast("thanks-built", &ABOUT_BUILT_WITH))
+            .child(act("INSPIRED BY"))
+            .child(cast("thanks-inspired", &ABOUT_INSPIRED_BY))
+            .child(
+                v_flex()
+                    .pt(px(46.))
+                    .items_center()
+                    .gap_1()
+                    .child(
+                        div()
+                            .font_family(DISPLAY_FONT)
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_size(px(22.))
+                            .line_height(px(30.))
+                            .child("Thank you for listening."),
+                    )
+                    .child(
+                        div()
+                            .text_sm()
+                            .text_color(p.on_surface_variant)
+                            .child("Free software under the GNU General Public License, version 3."),
+                    ),
+            )
             .into_any_element()
     }
 
