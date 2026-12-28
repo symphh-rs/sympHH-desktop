@@ -649,6 +649,14 @@ pub fn next_lyric_at(lines: &[LyricLine], position: f32) -> Option<f32> {
     lines.iter().filter_map(|l| l.at).find(|at| *at > position)
 }
 
+/// Seconds until the first line after `position` in the song starts, for
+/// timed lyrics moved by `timing`, with the song played at `playback` times
+/// its own speed.
+pub fn until_next_lyric(lines: &[LyricLine], position: f32, timing: LyricsTiming, playback: f32) -> Option<f32> {
+    let at = next_lyric_at(lines, timing.in_lyrics(position))?;
+    Some((timing.in_song(at) - position).max(0.) / playback.max(0.25))
+}
+
 /// How the timed lyrics on screen are moved to fit the song: every line
 /// `delay` seconds later, and the lyrics run at `speed` times their own
 /// pace, for ones timed to a faster or slower version. A line stamped `at`
@@ -721,6 +729,24 @@ pub fn hue_of(name: &str) -> f32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_wait_for_the_next_line_goes_by_the_delay_and_the_speeds() {
+        let line = |at: f32| LyricLine { at: Some(at), text: "la".into() };
+        let lines = [line(10.), line(20.)];
+        let wait = |position: f32, delay: f32, speed: f32, playback: f32| {
+            until_next_lyric(&lines, position, LyricsTiming { delay, speed }, playback).unwrap()
+        };
+        assert!((wait(9., 0., 1., 1.) - 1.).abs() < 1e-4);
+        // Half a second later, the line stamped 10 is a second and a half away.
+        assert!((wait(9., 0.5, 1., 1.) - 1.5).abs() < 1e-4);
+        // Lyrics that run double: at 9 the song sings what is stamped 18, and 20 comes a second on.
+        assert!((wait(9., 0., 2., 1.) - 1.).abs() < 1e-4);
+        // The song itself played at double speed gets there in half the time.
+        assert!((wait(9., 0., 1., 2.) - 0.5).abs() < 1e-4);
+        // Past the last line there is nothing to wait for.
+        assert_eq!(until_next_lyric(&lines, 25., LyricsTiming::default(), 1.), None);
+    }
 
     #[test]
     fn lyrics_at_rest_are_where_they_are_stamped() {

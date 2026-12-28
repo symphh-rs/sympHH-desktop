@@ -32,7 +32,10 @@ use crate::dictionary::{self, Dictionary};
 use crate::drawing::{self, Motion};
 use crate::covers::Covers;
 use crate::config::{self, Across, Collections, LyricPlace, Levelling, LyricsChoice, Playlist, Repeat, ColorStyle, LyricsSize, PlayerLayout, PlayerPanel, VisualLayout, Visualizer, Settings, SourceConfig, SourceKind, ThemeChoice};
-use crate::library::{Library, LyricLine, Locator, SourceArtist, Track, TrackKey, current_lyric, format_time, hue_of, lyric_move, next_lyric_at, parse_lyrics};
+use crate::library::{
+    Library, LyricLine, LyricsTiming, Locator, SourceArtist, Track, TrackKey, current_lyric, format_time, hue_of, lyric_move,
+    parse_lyrics, until_next_lyric,
+};
 use crate::media::{self, Media};
 use crate::material::{self, DISPLAY_FONT, Material as _, Palette, art};
 use crate::player::{Audio, EQ_BANDS, EQ_PRESETS, EQ_RANGE, Player};
@@ -1068,6 +1071,9 @@ pub struct Shell {
     lyric_target: Option<f32>,
     /// Auto-scroll is paused until then, after the user scrolled by hand.
     lyric_hold: Option<std::time::Instant>,
+    /// How the lyrics on screen are moved to fit the song: the delay and
+    /// speed the user set for them, at rest otherwise.
+    lyric_timing: LyricsTiming,
     /// The Ctrl+/ shortcuts overlay is open.
     show_shortcuts: bool,
     /// Whether the now-playing page was showing at the last render, and a
@@ -1367,6 +1373,7 @@ impl Shell {
             lyrics_scroll: ScrollHandle::new(),
             momentum: Default::default(),
             lyric_line: None,
+            lyric_timing: LyricsTiming::default(),
             lyric_target: None,
             lyric_hold: None,
             show_shortcuts: false,
@@ -2258,6 +2265,12 @@ impl Shell {
         }
     }
 
+    /// Where the song is in the lyrics' own time: its position, by the delay
+    /// and speed set for the lyrics on screen. What finds the sung line asks this.
+    fn lyric_position(&self) -> f32 {
+        self.lyric_timing.in_lyrics(self.exact_position())
+    }
+
     /// How long until the Lyrics panel has something new to show by itself:
     /// the next line, or following again after a scroll by hand.
     fn lyrics_wait(&self) -> Option<Duration> {
@@ -2265,9 +2278,8 @@ impl Shell {
         if self.settings.player_panel != PlayerPanel::Lyrics || !self.playing || self.loading {
             return None;
         }
-        let position = self.exact_position();
-        let line = next_lyric_at(lines, position)
-            .map(|at| Duration::from_secs_f32((at - position) / self.settings.playback.speed.max(0.25)));
+        let line = until_next_lyric(lines, self.exact_position(), self.lyric_timing, self.settings.playback.speed)
+            .map(Duration::from_secs_f32);
         let hold = self.lyric_hold.map(|until| until.saturating_duration_since(std::time::Instant::now()));
         // The player's position moves in small steps, so don't ask again too soon.
         line.into_iter().chain(hold).min().map(|wait| wait.max(Duration::from_millis(5)))
@@ -2285,7 +2297,7 @@ impl Shell {
             self.lyric_hold = None;
             self.lyric_line = None;
         }
-        match lyric_move(lines, self.exact_position(), self.lyric_line) {
+        match lyric_move(lines, self.lyric_position(), self.lyric_line) {
             None => {}
             Some(None) => {
                 self.lyric_target = Some(0.);
@@ -2422,6 +2434,13 @@ impl Shell {
                     (Vec::new(), Vec::new(), Vec::new(), None, None, crate::romanize::generation())
                 });
                 this.lyric_origin = origin;
+                // These lyrics as the user moved them, if they did.
+                this.lyric_timing = match (origin, this.current().map(Track::key)) {
+                    (Some((origin, _)), Some(key)) => {
+                        this.collections.lyric_timing(&key, origin == sources::LyricsOrigin::Online)
+                    }
+                    _ => LyricsTiming::default(),
+                };
                 this.lyric_readings = readings;
                 this.lyric_ruby = ruby;
                 this.lyric_language = language;
@@ -5493,7 +5512,7 @@ impl Shell {
                     Lyrics::Ready(lines) => {
                         // The exact position, the same one auto-scroll uses, so the
                         // highlight and the scroll move together.
-                        let now = current_lyric(lines, self.exact_position());
+                        let now = current_lyric(lines, self.lyric_position());
                         let timed = lines.iter().any(|l| l.at.is_some());
                         let size = self.settings.lyrics_size.px();
                         let readings = self.settings.romanize_lyrics;
@@ -5518,10 +5537,10 @@ impl Shell {
                                     .when_some(at, |d, at| {
                                         d.cursor_pointer().hover(|s| s.bg(p.hover())).on_click(cx.listener(
                                             move |this, _, _, cx| {
-                                                // A hair past the stamp, so this line is the current one.
+                                                // A hair past where the line is sung, so it is the current one.
                                                 let now = this.exact_position();
                                                 this.lyric_hold = None;
-                                                this.seek_by(at + 0.05 - now, cx);
+                                                this.seek_by(this.lyric_timing.in_song(at) + 0.05 - now, cx);
                                             },
                                         ))
                                     })
@@ -9886,7 +9905,7 @@ impl Render for Shell {
             self.visual_ring_at = crate::visualizer::glide(self.visual_ring_at, place, seconds, 9., 9.);
             let sung = match &self.lyrics {
                 Lyrics::Ready(lines) if lines.iter().any(|line| line.at.is_some()) => {
-                    Some(current_lyric(lines, self.exact_position()).map_or(-1., |line| line as f32))
+                    Some(current_lyric(lines, self.lyric_position()).map_or(-1., |line| line as f32))
                 }
                 _ => None,
             };
