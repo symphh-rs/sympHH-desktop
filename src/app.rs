@@ -5737,7 +5737,7 @@ impl Shell {
                         None,
                         p,
                     )
-                    .child(scrolling_list(queue, &self.queue_scroll)),
+                    .child(scrolling_list(queue, &self.queue_scroll, p)),
                 )
             }
             PlayerPanel::Lyrics => {
@@ -8710,7 +8710,7 @@ impl Shell {
                     )),
             )
             .child(actions)
-            .child(scrolling_list(list, &self.tracks_scroll))
+            .child(scrolling_list(list, &self.tracks_scroll, p))
             .into_any_element()
     }
 
@@ -9004,7 +9004,7 @@ impl Shell {
                         "This playlist is empty. Right-click a track or album and choose Add to it."
                     })
             } else {
-                scrolling_list(list, &self.playlist_scroll)
+                scrolling_list(list, &self.playlist_scroll, p)
             })
             .into_any_element()
     }
@@ -9095,7 +9095,7 @@ impl Shell {
                     self.synced.contains_key(source),
                 ))
             } else {
-                scrolling_list(list, &self.playlist_scroll)
+                scrolling_list(list, &self.playlist_scroll, p)
             })
             .into_any_element()
     }
@@ -9130,6 +9130,7 @@ impl Shell {
                     }),
                 ),
                 &self.results_scroll,
+                p,
             ),
             )
             .into_any_element()
@@ -9246,7 +9247,7 @@ impl Shell {
                     .text_color(p.on_surface_variant)
                     .child("No albums from this source yet.")
             } else {
-                scrolling_list(list, &self.albums_scroll)
+                scrolling_list(list, &self.albums_scroll, p)
             })
             .into_any_element()
     }
@@ -9302,6 +9303,7 @@ impl Shell {
                     }),
                 ),
                 &self.artists_scroll,
+                p,
             ),
             )
             .into_any_element()
@@ -10928,14 +10930,32 @@ fn panel_frame(title: &'static str, detail: String, action: Option<AnyElement>, 
     )
 }
 
-/// A virtual list with a scrollbar beside it.
-fn scrolling_list(list: UniformList, handle: &UniformListScrollHandle) -> Div {
+/// How much of the fade at the top of a list shows when the list is
+/// `scrolled` so many pixels: none at rest, where the first row is whole,
+/// and all of it once a row is well under what stands above the list.
+fn list_fade(scrolled: f32) -> f32 {
+    (scrolled / 32.).clamp(0., 1.)
+}
+
+/// A virtual list with a scrollbar beside it. Scrolled, its rows dissolve
+/// into the page at the top: cut off in a line, they looked sliced under
+/// whatever stands above the list.
+fn scrolling_list(list: UniformList, handle: &UniformListScrollHandle, p: Palette) -> Div {
+    let fade = list_fade(-f32::from(handle.0.borrow().base_handle.offset().y));
     div()
         .relative()
         .flex_1()
         .min_h_0()
         .w_full()
         .child(list.track_scroll(handle).size_full().pl_5().pr_6())
+        // Painted over the rows and clear of the scrollbar; it takes no clicks.
+        .children((fade > 0.).then(|| {
+            div().absolute().top_0().left_0().right_4().h(px(28.)).bg(linear_gradient(
+                180.,
+                linear_color_stop(p.surface.opacity(fade), 0.),
+                linear_color_stop(p.surface.opacity(0.), 1.),
+            ))
+        }))
         .child(Scrollbar::vertical(handle))
 }
 
@@ -11336,7 +11356,7 @@ mod tests {
     // Not `super::*`: GPUI has a `test` attribute of its own.
     use super::{
         Arc, Asked, AtomicU64, Dictionary, DictionaryChoice, DictionaryDownload, DictionaryRow, Duration, HashMap, HashSet, Library, Locator, LyricFit, LyricLine, PathBuf,
-        ABOUT_BUILT_WITH, ABOUT_INSPIRED_BY, ABOUT_SERVICES, Biographies, Credit, Place, PlaylistInfo, album_grid, QUIET_ENERGY, ServerPlaylists, SourceArtist, Trail, View, point, px,
+        ABOUT_BUILT_WITH, ABOUT_INSPIRED_BY, ABOUT_SERVICES, Biographies, Credit, Place, PlaylistInfo, album_grid, list_fade, QUIET_ENERGY, ServerPlaylists, SourceArtist, Trail, View, point, px,
         SourceConfig, Status, Thinned, Track, TrackKey, album_tracks, all_read, covers_in_use, dictionary_actions, dictionary_row,
         lyric_block,
         readings_of,
@@ -11385,6 +11405,18 @@ mod tests {
         // Each is told apart by its icon within its act, as far as that goes.
         let icons = |act: &[Credit]| act.iter().map(|credit| format!("{:?}", credit.icon)).collect::<HashSet<_>>().len();
         assert_eq!((icons(&ABOUT_SERVICES), icons(&ABOUT_BUILT_WITH), icons(&ABOUT_INSPIRED_BY)), (6, 15, 7));
+    }
+
+    #[test]
+    fn a_list_fades_at_the_top_only_once_it_is_scrolled() {
+        // At rest the first row is whole: nothing lies over it.
+        assert_eq!(list_fade(0.), 0.);
+        // It comes in over the first pixels of scrolling, not all at once.
+        assert!((list_fade(8.) - 0.25).abs() < 1e-5);
+        assert_eq!(list_fade(32.), 1.);
+        assert_eq!(list_fade(4000.), 1.);
+        // A list pulled past its top, as a bounce does, is at rest.
+        assert_eq!(list_fade(-12.), 0.);
     }
 
     #[test]
