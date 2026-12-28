@@ -199,7 +199,6 @@ impl<S: rodio::Source> Dsp<S> {
     fn fill(&mut self) -> bool {
         let channels = self.source.channels().get();
         let rate = self.source.sample_rate().get();
-        self.frame.clear();
         for _ in 0..channels {
             match self.source.next() {
                 Some(sample) => self.frame.push(sample),
@@ -207,7 +206,8 @@ impl<S: rodio::Source> Dsp<S> {
                 None => self.frame.push(0.),
             }
         }
-        self.given = 0;
+        // Zero, but for a seek that came in the middle of a frame.
+        self.given %= channels as usize;
 
         // Pick up changed settings; never wait for the UI thread to finish writing them.
         let mut rebuild = (channels, rate) != self.layout;
@@ -254,11 +254,16 @@ impl<S: rodio::Source> Iterator for Dsp<S> {
     type Item = rodio::Sample;
 
     fn next(&mut self) -> Option<Self::Item> {
-        if self.given >= self.frame.len() && !self.fill() {
+        if self.frame.is_empty() && !self.fill() {
             return None;
         }
+        let sample = self.frame[self.given];
         self.given += 1;
-        Some(self.frame[self.given - 1])
+        if self.given == self.frame.len() {
+            self.frame.clear();
+            self.given = 0;
+        }
+        Some(sample)
     }
 }
 
@@ -280,12 +285,14 @@ impl<S: rodio::Source> rodio::Source for Dsp<S> {
     }
 
     fn try_seek(&mut self, pos: Duration) -> Result<(), rodio::source::SeekError> {
+        self.source.try_seek(pos)?;
+        // rodio may seek in the middle of a frame. What is left of it goes, but
+        // `given` stays, so that the next sample is for the channel whose turn it is.
         self.frame.clear();
-        self.given = 0;
         for bands in &mut self.filters {
             bands.iter_mut().for_each(|band| band.z = [0.; 2]);
         }
-        self.source.try_seek(pos)
+        Ok(())
     }
 }
 
@@ -362,7 +369,7 @@ impl<S: rodio::Source> rodio::Source for Tap<S> {
     }
 
     fn try_seek(&mut self, pos: Duration) -> Result<(), rodio::source::SeekError> {
-        self.frame = (0., 0);
+        // `frame` stays: what comes next is for the channel whose turn it is.
         self.source.try_seek(pos)
     }
 }
@@ -748,5 +755,52 @@ mod tests {
         let quarter = loudest(RATE as usize / 4 - 200..RATE as usize / 4 + 200);
         assert!((0.08..0.12).contains(&quarter), "{quarter}");
         assert!(loudest(RATE as usize * 3 / 4..RATE as usize) > 0.19);
+    }
+
+    /// Two seconds with the left always at +0.5 and the right always at -0.5.
+    fn sides() -> rodio::buffer::SamplesBuffer {
+        let samples: Vec<f32> = (0..2 * RATE).flat_map(|_| [0.5, -0.5]).collect();
+        rodio::buffer::SamplesBuffer::new(NonZero::new(2).unwrap(), NonZero::new(RATE).unwrap(), samples)
+    }
+
+    /// Seek with one sample of a frame given and one not, as rodio may, and
+    /// check that every sample still is for the channel whose turn it is.
+    fn assert_a_seek_keeps_the_sides(mut source: impl rodio::Source) {
+        let mut out: Vec<f32> = source.by_ref().take(3).collect();
+        source.try_seek(Duration::from_millis(500)).unwrap();
+        out.extend(source.take(2_000));
+        assert_eq!(out.len(), 2_003);
+        for (i, sample) in out.iter().enumerate() {
+            assert_eq!(*sample > 0., i % 2 == 0, "sample {i} is {sample}");
+        }
+    }
+
+    #[test]
+    fn a_seek_in_mid_frame_keeps_left_and_right() {
+        assert_a_seek_keeps_the_sides(Dsp::new(sides(), Arc::default(), Arc::new(Fade::new()), 0., 1.));
+    }
+
+    #[test]
+    fn a_seek_in_mid_frame_keeps_left_and_right_through_the_chain() {
+        let (first, _sound) = rodio::Player::new();
+        let (second, _silent) = rodio::Player::new();
+        let player = Player::with_decks(first, second);
+        assert_a_seek_keeps_the_sides(player.chain(Audio(Box::new(sides())), 0, 0., 1.));
+    }
+
+    /// The visualiser's copy adds up the two sides of one frame, not of two.
+    #[test]
+    fn a_seek_in_mid_frame_keeps_the_copys_frames_whole() {
+        let recent: Arc<Mutex<Recent>> = Arc::default();
+        let steps: Vec<f32> = (0..1_000).flat_map(|i| [i as f32 / 1_024.; 2]).collect();
+        let source = rodio::buffer::SamplesBuffer::new(NonZero::new(2).unwrap(), NonZero::new(RATE).unwrap(), steps);
+        let mut tap = Tap { source, recent: recent.clone(), id: 1, frame: (0., 0) };
+        tap.by_ref().take(3).for_each(drop);
+        tap.try_seek(Duration::from_millis(10)).unwrap();
+        tap.take(9).for_each(drop);
+        let copied = recent.lock().unwrap().samples.clone();
+        assert_eq!(copied.len(), 6);
+        // The frame the seek fell in is half from before it.
+        assert_eq!(copied.into_iter().skip(2).collect::<Vec<_>>(), [441., 442., 443., 444.].map(|i| i / 1_024.));
     }
 }

@@ -57,8 +57,6 @@ impl<S: rodio::Source> Limit<S> {
     /// Read and limit the next frame (one sample per channel). False at the end.
     fn fill(&mut self) -> bool {
         let channels = self.source.channels().get();
-        self.frame.clear();
-        self.given = 0;
         for _ in 0..channels {
             match self.source.next() {
                 Some(sample) => self.frame.push(sample),
@@ -69,6 +67,8 @@ impl<S: rodio::Source> Limit<S> {
                 None => self.frame.push(0.),
             }
         }
+        // Zero, but for a seek that came in the middle of a frame.
+        self.given %= channels as usize;
 
         if self.left > 0 {
             self.left -= 1;
@@ -98,11 +98,16 @@ impl<S: rodio::Source> Iterator for Limit<S> {
     type Item = rodio::Sample;
 
     fn next(&mut self) -> Option<Self::Item> {
-        if self.given >= self.frame.len() && !self.fill() {
+        if self.frame.is_empty() && !self.fill() {
             return None;
         }
+        let sample = self.frame[self.given];
         self.given += 1;
-        Some(self.frame[self.given - 1])
+        if self.given == self.frame.len() {
+            self.frame.clear();
+            self.given = 0;
+        }
+        Some(sample)
     }
 }
 
@@ -124,10 +129,12 @@ impl<S: rodio::Source> rodio::Source for Limit<S> {
     }
 
     fn try_seek(&mut self, pos: Duration) -> Result<(), rodio::source::SeekError> {
+        self.source.try_seek(pos)?;
+        // rodio may seek in the middle of a frame. What is left of it goes, but
+        // `given` stays, so that the next sample is for the channel whose turn it is.
         self.frame.clear();
-        self.given = 0;
         self.reset();
-        self.source.try_seek(pos)
+        Ok(())
     }
 }
 
@@ -221,6 +228,20 @@ mod tests {
         let (out, held) = limit(buffer(1, vec![0.5, f32::NAN, f32::INFINITY, 0.5]));
         assert_eq!(out, [0.5, 0., 0., 0.5]);
         assert_eq!(held.db(), 0.);
+    }
+
+    /// rodio seeks between any two samples, so the next one must be for the channel whose turn it is.
+    #[test]
+    fn a_seek_in_mid_frame_keeps_left_and_right() {
+        let sides = buffer(2, (0..RATE).flat_map(|_| [0.5, -0.5]).collect());
+        let mut limited = Limit::new(sides, Arc::new(Held::default()));
+        let mut out: Vec<f32> = limited.by_ref().take(3).collect();
+        limited.try_seek(Duration::from_millis(500)).unwrap();
+        out.extend(limited.take(2_000));
+        assert_eq!(out.len(), 2_003);
+        for (i, sample) in out.iter().enumerate() {
+            assert_eq!(*sample > 0., i % 2 == 0, "sample {i} is {sample}");
+        }
     }
 
     #[test]
