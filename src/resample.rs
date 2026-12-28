@@ -134,34 +134,24 @@ impl Converter {
 
     /// Convert `input`, whole frames and at most a chunk of them; silence
     /// fills a short one up. What is wanted of the result goes onto `block`.
-    /// False when nothing at all was made.
-    fn run(&mut self, input: &[f32], block: &mut Vec<f32>) -> bool {
+    /// False when nothing at all was made. After an error `block` is as it was.
+    fn run(&mut self, input: &[f32], block: &mut Vec<f32>) -> anyhow::Result<bool> {
         let channels = self.resampler.nbr_channels();
         let frames = input.len() / channels;
         let room = self.made.len() / channels;
-        let (Ok(from), Ok(mut to)) = (
-            InterleavedSlice::new(input, channels, frames),
-            InterleavedSlice::new_mut(&mut self.made, channels, room),
-        ) else {
-            return false;
-        };
+        let from = InterleavedSlice::new(input, channels, frames)?;
+        let mut to = InterleavedSlice::new_mut(&mut self.made, channels, room)?;
         let part = Indexing::new().partial_len(frames);
-        let made = match self.resampler.process_into_buffer(&from, &mut to, Some(&part)) {
-            Ok((_, made)) => made,
-            Err(error) => {
-                log::warn!("Could not resample: {error}");
-                return false;
-            }
-        };
+        let (_, made) = self.resampler.process_into_buffer(&from, &mut to, Some(&part))?;
         let dropped = self.skip.min(made);
         self.skip -= dropped;
         block.extend_from_slice(&self.made[dropped * channels..made * channels]);
-        made > 0
+        Ok(made > 0)
     }
 
     /// Get ready to take over from `old`. The next input is the song's frame
     /// `heard`, and the first frame wanted from here is number `wanted`.
-    fn follow(&mut self, old: &Converter, heard: u64, wanted: u64) {
+    fn follow(&mut self, old: &Converter, heard: u64, wanted: u64) -> anyhow::Result<()> {
         let ratio = self.resampler.resample_ratio();
         // The two filters' delays differ by part of a frame, which would be
         // heard as a tick. A little silence fed in first moves where the
@@ -175,10 +165,11 @@ impl Converter {
         self.early = old.early + skip - place(silence);
         self.skip = skip.max(0.) as usize;
         if silence > 0 && self.resampler.set_chunk_size(silence).is_ok() {
-            self.run(&[], &mut Vec::new());
+            self.run(&[], &mut Vec::new())?;
             // A chunk of the length it was made with is never refused.
             let _ = self.resampler.set_chunk_size(CHUNK);
         }
+        Ok(())
     }
 }
 
@@ -187,8 +178,8 @@ impl Converter {
 type Building = Arc<Mutex<Option<Result<Converter, ResamplerConstructionError>>>>;
 
 /// A source converted to the output's rate. One already at that rate passes
-/// through as it is, and so does one that cannot be converted, which leaves
-/// the work to rodio.
+/// through as it is, and so does one that cannot be converted, or no longer
+/// can, which leaves the work to rodio.
 pub struct Resample<S> {
     source: S,
     to: u32,
@@ -354,24 +345,43 @@ impl<S: rodio::Source> Resample<S> {
                 std::mem::swap(&mut self.block, &mut self.input);
                 continue;
             };
-            let mut going = converter.run(&self.input, &mut self.block);
+            let mut going = match converter.run(&self.input, &mut self.block) {
+                Ok(going) => going,
+                Err(error) => {
+                    // From here on the song passes through, beginning with this chunk.
+                    log::warn!("Could not resample: {error}");
+                    self.converter = None;
+                    self.building = None;
+                    std::mem::swap(&mut self.block, &mut self.input);
+                    continue;
+                }
+            };
             if more {
                 self.made += (self.block.len() / channels) as u64;
                 if let Some(mut new) = changed {
                     // The new filter hears this chunk too, so that it is in
                     // full swing when its own sound is first used.
-                    new.follow(converter, heard, self.made);
                     let before = self.block.len();
-                    new.run(&self.input, &mut self.block);
-                    self.made += ((self.block.len() - before) / channels) as u64;
-                    *converter = new;
+                    let ran = new
+                        .follow(converter, heard, self.made)
+                        .and_then(|()| new.run(&self.input, &mut self.block));
+                    match ran {
+                        Ok(_) => {
+                            self.made += ((self.block.len() - before) / channels) as u64;
+                            *converter = new;
+                        }
+                        Err(error) => log::warn!("Cannot change the resampler: {error}"),
+                    }
                 }
             } else {
                 // Silence pushes out what the filter still holds.
                 let whole = (self.heard * self.to as u64).div_ceil(self.from.0 as u64);
                 let rest = whole.saturating_sub(self.made) as usize * channels;
                 while going && self.block.len() < rest {
-                    going = converter.run(&[], &mut self.block);
+                    going = converter.run(&[], &mut self.block).unwrap_or_else(|error| {
+                        log::warn!("Could not resample: {error}");
+                        false
+                    });
                 }
                 self.block.resize(rest, 0.);
             }
@@ -898,6 +908,49 @@ mod tests {
         let resampled = stage(source.clone(), 0, Resampling::default());
         assert_eq!(resampled.sample_rate().get(), FROM);
         assert_eq!(resampled.collect::<Vec<_>>(), source.collect::<Vec<_>>());
+    }
+
+    /// With no room for what it makes, rubato refuses every conversion.
+    fn break_down(converter: &mut Converter) {
+        converter.made.clear();
+    }
+
+    #[test]
+    fn a_conversion_that_fails_lets_the_song_through() {
+        let source = tone(1000., 0.5, FROM, 2, 1.);
+        let mut resampled = stage(source.clone(), TO, Resampling::default());
+        assert_eq!(resampled.by_ref().take(12_000).count(), 12_000);
+        break_down(resampled.converter.as_mut().unwrap());
+        let unread = resampled.source.len();
+        let mut out = Vec::new();
+        loop {
+            let before = resampled.source.len();
+            let sample = resampled.next();
+            let read = before - resampled.source.len();
+            assert!(read <= CHUNK * 2, "{read} samples read in one call");
+            let Some(sample) = sample else { break };
+            out.push(sample);
+        }
+        assert_eq!(resampled.sample_rate().get(), FROM);
+        assert!(out.len() > 60_000, "{}", out.len());
+        // From the chunk that failed on, every sample is the song's own.
+        let own: Vec<f32> = source.collect();
+        assert!(out[out.len() - unread..] == own[own.len() - unread..]);
+    }
+
+    #[test]
+    fn a_new_filter_that_fails_leaves_the_old_one_at_work() {
+        let source = tone(1000., 0.5, FROM, 1, 1.);
+        let shared = told(of(Quality::High));
+        let mut resampled = Resample::new(source.clone(), TO, shared.clone(), Arc::new(Layout::default()));
+        let mut out: Vec<f32> = resampled.by_ref().take(12_000).collect();
+        let mut broken = Converter::new((FROM, 1), TO, of(Quality::Best)).unwrap();
+        break_down(&mut broken);
+        resampled.building = Some(Arc::new(Mutex::new(Some(Ok(broken)))));
+        resampled.asked = of(Quality::Best);
+        shared.set(&Effects { resampling: of(Quality::Best), ..Effects::default() });
+        out.extend(resampled);
+        assert!(out == through(source, TO, of(Quality::High)));
     }
 
     #[test]
