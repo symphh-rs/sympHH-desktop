@@ -29,7 +29,7 @@ impl Quality {
     /// How many of the song's samples go into each one that comes out. A multiple of 8.
     fn length(self) -> usize {
         match self {
-            Self::Fast => 64,
+            Self::Fast => 128,
             Self::High => 256,
             Self::Best => 512,
         }
@@ -569,6 +569,32 @@ mod tests {
                 println!("{quality:?}: {image} Hz at {under:.1} dB");
                 assert!(under <= -60., "{quality:?}: {image} Hz at {under} dB");
             }
+        }
+    }
+
+    #[test]
+    fn fast_keeps_the_treble() {
+        for (hz, most) in [(16_000., 0.5), (18_000., 3.)] {
+            let out = through(tone(hz, 0.25, FROM, 1, 1.), TO, of(Quality::Fast));
+            let kept = decibels(level_at(&out, TO, hz), 0.25);
+            println!("Fast: {hz} Hz {kept:.3} dB");
+            assert!(kept.abs() <= most, "{hz} Hz changed by {kept} dB");
+        }
+    }
+
+    /// Going down in rate, 30 kHz would fold to 18 kHz.
+    #[test]
+    fn sound_above_the_outputs_range_is_kept_out() {
+        let from = 96_000;
+        for quality in QUALITIES {
+            let sum = tone(1000., 0.25, from, 1, 1.).zip(tone(30_000., 0.25, from, 1, 1.)).map(|(a, b)| a + b);
+            let out = through(buffer(from, 1, sum.collect()), TO, of(quality));
+            let sound = level_at(&out, TO, 1000.);
+            let kept = decibels(sound, 0.25);
+            let under = decibels(level_at(&out, TO, 18_000.), sound);
+            println!("{quality:?}: 1 kHz {kept:.4} dB, 18 kHz at {under:.1} dB");
+            assert!(kept.abs() <= 0.1, "{quality:?}: 1 kHz changed by {kept} dB");
+            assert!(under <= -70., "{quality:?}: 18 kHz at {under} dB");
         }
     }
 
