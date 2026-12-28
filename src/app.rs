@@ -11443,10 +11443,11 @@ fn colour_pieces(length: f32) -> Vec<(f32, f32)> {
 /// The levelling gains for the song that is sounding and for the one lined up
 /// behind it, 0 where there is none. `loaded` is how many songs the deck holds:
 /// after a gapless join, and until the app notices it, only the lined-up one is
-/// left, so that is the one sounding.
+/// left. Both gains are then its own: until its first sound the player still
+/// counts the song before it as sounding, and takes it for the one behind.
 fn gains_to_set(current: f32, next: Option<f32>, queued: bool, loaded: usize) -> (f32, f32) {
     match next.filter(|_| queued) {
-        Some(next) if loaded <= 1 => (next, 0.),
+        Some(next) if loaded <= 1 => (next, next),
         next => (current, next.unwrap_or(0.)),
     }
 }
@@ -11474,7 +11475,7 @@ mod tests {
         // Lined up, not yet joined.
         assert_eq!(gains_to_set(-6., Some(-12.), true, 2), (-6., -12.));
         // Joined, before the app has noticed.
-        assert_eq!(gains_to_set(-6., Some(-12.), true, 1), (-12., 0.));
+        assert_eq!(gains_to_set(-6., Some(-12.), true, 1), (-12., -12.));
     }
 
     #[test]
