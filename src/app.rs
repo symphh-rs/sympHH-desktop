@@ -3994,9 +3994,10 @@ impl Shell {
         if let Some(player) = &self.player {
             player.set_effects(&self.settings.playback.effects);
             player.set_speed(self.settings.playback.speed);
-            let lined_up = self.next_up.filter(|_| self.gapless_queued).and_then(|n| self.queue.get(n));
-            let gain = |track: Option<&Track>| track.map_or(0., |track| self.gain_of(track));
-            player.set_gains(gain(self.current()), gain(lined_up));
+            let current = self.current().map_or(0., |track| self.gain_of(track));
+            let next = self.next_up.and_then(|n| self.queue.get(n)).map(|track| self.gain_of(track));
+            let (playing, lined_up) = gains_to_set(current, next, self.gapless_queued, player.loaded());
+            player.set_gains(playing, lined_up);
         }
         if save {
             self.save_settings();
@@ -11439,6 +11440,17 @@ fn colour_pieces(length: f32) -> Vec<(f32, f32)> {
     (0..pieces as usize).map(|n| (at(n as f32), at(n as f32 + 1.))).collect()
 }
 
+/// The levelling gains for the song that is sounding and for the one lined up
+/// behind it, 0 where there is none. `loaded` is how many songs the deck holds:
+/// after a gapless join, and until the app notices it, only the lined-up one is
+/// left, so that is the one sounding.
+fn gains_to_set(current: f32, next: Option<f32>, queued: bool, loaded: usize) -> (f32, f32) {
+    match next.filter(|_| queued) {
+        Some(next) if loaded <= 1 => (next, 0.),
+        next => (current, next.unwrap_or(0.)),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     // Not `super::*`: GPUI has a `test` attribute of its own.
@@ -11450,8 +11462,20 @@ mod tests {
         readings_of,
         ring_turn, ruby_spread, should_fetch,
         artist_tracks, colour_pieces, drifted, held_tracks, mixed, no_rows_text, seek_redraw, server_playlist_detail, thin_out,
-        unknown_tracks, wanted_pictures,
+        unknown_tracks, wanted_pictures, gains_to_set,
     };
+
+    #[test]
+    fn the_new_gains_go_to_the_song_that_is_sounding() {
+        // Arguments: current track's gain, the next one's, whether it is queued, songs on the deck.
+        // Nothing lined up, though the next one may be planned.
+        assert_eq!(gains_to_set(-6., None, false, 1), (-6., 0.));
+        assert_eq!(gains_to_set(-6., Some(-12.), false, 1), (-6., 0.));
+        // Lined up, not yet joined.
+        assert_eq!(gains_to_set(-6., Some(-12.), true, 2), (-6., -12.));
+        // Joined, before the app has noticed.
+        assert_eq!(gains_to_set(-6., Some(-12.), true, 1), (-12., 0.));
+    }
 
     #[test]
     fn every_credit_says_what_for_and_where() {
