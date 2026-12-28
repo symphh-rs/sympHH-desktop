@@ -32,7 +32,10 @@ use crate::dictionary::{self, Dictionary};
 use crate::drawing::{self, Motion};
 use crate::covers::Covers;
 use crate::config::{self, Across, Collections, LyricPlace, Levelling, LyricsChoice, Playlist, Repeat, ColorStyle, LyricsSize, PlayerLayout, PlayerPanel, VisualLayout, Visualizer, Settings, SourceConfig, SourceKind, ThemeChoice};
-use crate::library::{Library, LyricLine, Locator, SourceArtist, Track, TrackKey, current_lyric, format_time, hue_of, lyric_move, next_lyric_at, parse_lyrics};
+use crate::library::{
+    Library, LyricLine, LyricsTiming, Locator, SourceArtist, Track, TrackKey, current_lyric, format_time, hue_of, lyric_move,
+    parse_lyrics, until_next_lyric,
+};
 use crate::media::{self, Media};
 use crate::material::{self, DISPLAY_FONT, Material as _, Palette, art};
 use crate::player::{Audio, EQ_BANDS, EQ_PRESETS, EQ_RANGE, Player};
@@ -1085,6 +1088,13 @@ pub struct Shell {
     lyric_target: Option<f32>,
     /// Auto-scroll is paused until then, after the user scrolled by hand.
     lyric_hold: Option<std::time::Instant>,
+    /// How the lyrics on screen are moved to fit the song: the delay and
+    /// speed the user set for them, at rest otherwise.
+    lyric_timing: LyricsTiming,
+    /// Whether the dialog that sets them is open, over the Lyrics panel.
+    timing_open: bool,
+    lyric_delay_slider: Entity<SliderState>,
+    lyric_speed_slider: Entity<SliderState>,
     /// The Ctrl+/ shortcuts overlay is open.
     show_shortcuts: bool,
     /// Whether the now-playing page was showing at the last render, and a
@@ -1228,6 +1238,11 @@ impl Shell {
         });
         let crossfade_slider = cx.new(|_| SliderState::new().min(0.).max(12.).step(0.5).default_value(playback.crossfade));
         let speed_slider = cx.new(|_| SliderState::new().min(0.5).max(2.).step(0.05).default_value(playback.speed));
+        let most = LyricsTiming::DELAY_MOST;
+        let lyric_delay_slider = cx.new(|_| SliderState::new().min(-most).max(most).step(0.1).default_value(0.));
+        let lyric_speed_slider = cx.new(|_| {
+            SliderState::new().min(LyricsTiming::SPEED_LEAST).max(LyricsTiming::SPEED_MOST).step(0.01).default_value(1.)
+        });
         let form = ServerForm {
             open: false,
             kind: ServerKind::Subsonic,
@@ -1385,6 +1400,10 @@ impl Shell {
             lyrics_scroll: ScrollHandle::new(),
             momentum: Default::default(),
             lyric_line: None,
+            lyric_timing: LyricsTiming::default(),
+            timing_open: false,
+            lyric_delay_slider,
+            lyric_speed_slider,
             lyric_target: None,
             lyric_hold: None,
             show_shortcuts: false,
@@ -2276,6 +2295,200 @@ impl Shell {
         }
     }
 
+    /// Move the lyrics on screen to `timing`, and keep it for them: for this
+    /// track, and for its own lyrics or the online ones, whichever these are.
+    /// `save` also writes it to disk; a slider being dragged saves once let go.
+    fn time_lyrics(&mut self, timing: LyricsTiming, save: bool, cx: &mut Context<Self>) {
+        let (Some(key), Some((origin, _))) = (self.current().map(Track::key), self.lyric_origin) else { return };
+        let timing = timing.tidied();
+        let moved = timing != self.lyric_timing;
+        self.lyric_timing = timing;
+        self.collections.set_lyric_timing(key, origin == sources::LyricsOrigin::Online, timing);
+        if save {
+            self.save_collections();
+        }
+        if moved {
+            // Another line may be the sung one now: find it again.
+            self.lyric_line = None;
+            cx.notify();
+        }
+    }
+
+    /// A press on one of the dialog's buttons: so much later, so much faster.
+    fn nudge_lyrics(&mut self, delay: f32, speed: f32, window: &mut Window, cx: &mut Context<Self>) {
+        let now = self.lyric_timing;
+        self.time_lyrics(LyricsTiming { delay: now.delay + delay, speed: now.speed + speed }, true, cx);
+        self.show_lyric_timing(window, cx);
+    }
+
+    /// Put the dialog's sliders where the timing is.
+    fn show_lyric_timing(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let timing = self.lyric_timing;
+        self.lyric_delay_slider.update(cx, |slider, cx| slider.set_value(timing.delay, window, cx));
+        self.lyric_speed_slider.update(cx, |slider, cx| slider.set_value(timing.speed, window, cx));
+    }
+
+    /// The button in the Lyrics panel's header: open the dialog, or close it.
+    fn toggle_lyric_timing(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.timing_open = !self.timing_open;
+        if self.timing_open {
+            self.show_lyric_timing(window, cx);
+        }
+        cx.notify();
+    }
+
+    /// The dialog for the lyrics' delay and speed. It lies over the top right
+    /// corner of the lines, under the button that opens it, and dims
+    /// nothing: the lines go on moving behind it, so each change shows on the
+    /// song as it plays. It stays until closed: by Done, its cross, the
+    /// button, Escape, another song or another panel.
+    fn lyric_timing_dialog(&self, p: Palette, cx: &mut Context<Self>) -> Div {
+        let timing = self.lyric_timing;
+        let step = |id: &'static str, label: &'static str, delay: f32, speed: f32| {
+            div()
+                .id(id)
+                .flex()
+                .flex_none()
+                .items_center()
+                .justify_center()
+                .h(px(30.))
+                .min_w(px(30.))
+                .px(px(9.))
+                .rounded(px(15.))
+                .bg(p.surface_container_low)
+                .text_xs()
+                .font_weight(FontWeight::MEDIUM)
+                .cursor_pointer()
+                .hover(|s| s.bg(p.surface))
+                .child(label)
+                .on_click(cx.listener(move |this, _, window, cx| this.nudge_lyrics(delay, speed, window, cx)))
+        };
+        // A name and its value, what the value does, then the controls.
+        let part = |name: &'static str, value: String, hint: String, controls: Div| {
+            v_flex()
+                .pt_3()
+                .child(
+                    h_flex()
+                        .justify_between()
+                        .items_end()
+                        .child(div().font_weight(FontWeight::MEDIUM).child(name))
+                        .child(
+                            div()
+                                .font_family(DISPLAY_FONT)
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_size(px(20.))
+                                .line_height(px(24.))
+                                .text_color(p.primary)
+                                .child(value),
+                        ),
+                )
+                .child(div().text_xs().text_color(p.on_surface_variant).child(hint))
+                .child(controls.pt(px(10.)).gap(px(10.)).items_center())
+        };
+        let slider = |state: &Entity<SliderState>, label: &'static str| {
+            div().flex_1().min_w_0().child(Slider::new(state).accessibility_label(label))
+        };
+        let pill = |id: &'static str| Button::new(id).rounded(ButtonRounded::Size(px(20.)));
+        div().absolute().top(px(2.)).right(px(28.)).left(px(28.)).flex().justify_end().child(
+            v_flex()
+                .id("lyric-timing-dialog")
+                .w(px(372.))
+                .max_w_full()
+                .px_5()
+                .pt_4()
+                .pb_4()
+                .rounded(px(24.))
+                .bg(p.surface_container_high)
+                .border_1()
+                .border_color(p.outline_variant)
+                .shadow_lg()
+                // The lines under it are not hovered or clicked through it.
+                // A click elsewhere leaves it open: fitting lyrics to a song
+                // means pausing, seeking and clicking lines meanwhile.
+                .occlude()
+                .child(
+                    h_flex()
+                        .justify_between()
+                        .items_center()
+                        .child(
+                            div().font_family(DISPLAY_FONT).text_lg().font_weight(FontWeight::MEDIUM).child("Lyrics timing"),
+                        )
+                        .child(icon_button("lyric-timing-close", IconName::Close, "Close (Esc)").on_click(cx.listener(
+                            |this, _, _, cx| {
+                                this.timing_open = false;
+                                cx.notify();
+                            },
+                        ))),
+                )
+                .child(part(
+                    "Delay",
+                    timing.delay_label(),
+                    timing.delay_hint(),
+                    h_flex()
+                        .child(step("lyric-earlier-more", "−0.5", -0.5, 0.))
+                        .child(step("lyric-earlier", "−0.1", -0.1, 0.))
+                        .child(slider(&self.lyric_delay_slider, "Lyrics delay"))
+                        .child(step("lyric-later", "+0.1", 0.1, 0.))
+                        .child(step("lyric-later-more", "+0.5", 0.5, 0.)),
+                ))
+                .child(part(
+                    "Speed",
+                    timing.speed_label(),
+                    timing.speed_hint().into(),
+                    h_flex()
+                        .child(step("lyric-slower", "−1%", 0., -0.01))
+                        .child(slider(&self.lyric_speed_slider, "Lyrics speed"))
+                        .child(step("lyric-faster", "+1%", 0., 0.01)),
+                ))
+                .child(
+                    h_flex()
+                        .mt_4()
+                        .pt_3()
+                        .gap_3()
+                        .justify_between()
+                        .items_center()
+                        .border_t_1()
+                        .border_color(p.outline_variant)
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .text_xs()
+                                .text_color(p.on_surface_variant)
+                                .child("Remembered for these lyrics of this song."),
+                        )
+                        .child(
+                            h_flex()
+                                .flex_none()
+                                .gap_1()
+                                .child(
+                                    pill("lyric-timing-reset")
+                                        .ghost()
+                                        .icon(Icon::new(Lucide::RotateCcw))
+                                        .label("Reset")
+                                        .disabled(!timing.is_set())
+                                        .on_click(cx.listener(|this, _, window, cx| {
+                                            this.time_lyrics(LyricsTiming::default(), true, cx);
+                                            this.show_lyric_timing(window, cx);
+                                        })),
+                                )
+                                .child(pill("lyric-timing-done").primary().label("Done").on_click(cx.listener(
+                                    |this, _, _, cx| {
+                                        this.timing_open = false;
+                                        cx.notify();
+                                    },
+                                ))),
+                        ),
+                ),
+        )
+    }
+
+    /// Where the song is in the lyrics' own time: its position, by the delay
+    /// and speed set for the lyrics on screen. What finds the sung line asks this.
+    fn lyric_position(&self) -> f32 {
+        self.lyric_timing.in_lyrics(self.exact_position())
+    }
+
     /// How long until the Lyrics panel has something new to show by itself:
     /// the next line, or following again after a scroll by hand.
     fn lyrics_wait(&self) -> Option<Duration> {
@@ -2283,9 +2496,8 @@ impl Shell {
         if self.settings.player_panel != PlayerPanel::Lyrics || !self.playing || self.loading {
             return None;
         }
-        let position = self.exact_position();
-        let line = next_lyric_at(lines, position)
-            .map(|at| Duration::from_secs_f32((at - position) / self.settings.playback.speed.max(0.25)));
+        let line = until_next_lyric(lines, self.exact_position(), self.lyric_timing, self.settings.playback.speed)
+            .map(Duration::from_secs_f32);
         let hold = self.lyric_hold.map(|until| until.saturating_duration_since(std::time::Instant::now()));
         // The player's position moves in small steps, so don't ask again too soon.
         line.into_iter().chain(hold).min().map(|wait| wait.max(Duration::from_millis(5)))
@@ -2303,7 +2515,7 @@ impl Shell {
             self.lyric_hold = None;
             self.lyric_line = None;
         }
-        match lyric_move(lines, self.exact_position(), self.lyric_line) {
+        match lyric_move(lines, self.lyric_position(), self.lyric_line) {
             None => {}
             Some(None) => {
                 self.lyric_target = Some(0.);
@@ -2411,6 +2623,8 @@ impl Shell {
             return;
         };
         self.lyrics = Lyrics::Loading;
+        // The dialog was for the lyrics that were on screen.
+        self.timing_open = false;
         let (generation, online) = (self.generation, self.settings.auto_fetch);
         let choice = self.lyrics_choice(&track.key());
         // Lines and their readings are worked out off the UI thread: the first
@@ -2440,6 +2654,13 @@ impl Shell {
                     (Vec::new(), Vec::new(), Vec::new(), None, None, crate::romanize::generation())
                 });
                 this.lyric_origin = origin;
+                // These lyrics as the user moved them, if they did.
+                this.lyric_timing = match (origin, this.current().map(Track::key)) {
+                    (Some((origin, _)), Some(key)) => {
+                        this.collections.lyric_timing(&key, origin == sources::LyricsOrigin::Online)
+                    }
+                    _ => LyricsTiming::default(),
+                };
                 this.lyric_readings = readings;
                 this.lyric_ruby = ruby;
                 this.lyric_language = language;
@@ -3111,6 +3332,9 @@ impl Shell {
         self.gapless_queued = false;
         self.scrub = None;
         self.lyrics = Lyrics::Unloaded;
+        // The next song's lyrics have a timing of their own.
+        self.lyric_timing = LyricsTiming::default();
+        self.timing_open = false;
         self.lyric_readings.clear();
         self.lyric_ruby.clear();
         self.lyric_translations.clear();
@@ -3726,6 +3950,14 @@ impl Shell {
             this.settings.playback.speed = speed;
             this.playback_changed(released, cx);
         }));
+        watching.push(cx.subscribe(&self.lyric_delay_slider, |this, _, event: &SliderEvent, cx| {
+            let (delay, released) = value(event);
+            this.time_lyrics(LyricsTiming { delay, ..this.lyric_timing }, released, cx);
+        }));
+        watching.push(cx.subscribe(&self.lyric_speed_slider, |this, _, event: &SliderEvent, cx| {
+            let (speed, released) = value(event);
+            this.time_lyrics(LyricsTiming { speed, ..this.lyric_timing }, released, cx);
+        }));
         self._subscriptions.extend(watching);
     }
 
@@ -4160,6 +4392,7 @@ impl Shell {
         if matches!(panel, PlayerPanel::Queue | PlayerPanel::Lyrics) {
             self.last_panel = panel;
         }
+        self.timing_open = false;
         self.settings.player_panel = panel;
         self.save_settings();
         cx.notify();
@@ -4219,6 +4452,10 @@ impl Shell {
     fn go_back(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.show_shortcuts {
             self.show_shortcuts = false;
+            cx.notify();
+            return;
+        }
+        if std::mem::take(&mut self.timing_open) {
             cx.notify();
             return;
         }
@@ -5508,7 +5745,7 @@ impl Shell {
                     Lyrics::Ready(lines) => {
                         // The exact position, the same one auto-scroll uses, so the
                         // highlight and the scroll move together.
-                        let now = current_lyric(lines, self.exact_position());
+                        let now = current_lyric(lines, self.lyric_position());
                         let timed = lines.iter().any(|l| l.at.is_some());
                         let size = self.settings.lyrics_size.px();
                         let readings = self.settings.romanize_lyrics;
@@ -5533,10 +5770,10 @@ impl Shell {
                                     .when_some(at, |d, at| {
                                         d.cursor_pointer().hover(|s| s.bg(p.hover())).on_click(cx.listener(
                                             move |this, _, _, cx| {
-                                                // A hair past the stamp, so this line is the current one.
+                                                // A hair past where the line is sung, so it is the current one.
                                                 let now = this.exact_position();
                                                 this.lyric_hold = None;
-                                                this.seek_by(at + 0.05 - now, cx);
+                                                this.seek_by(this.lyric_timing.in_song(at) + 0.05 - now, cx);
                                             },
                                         ))
                                     })
@@ -5732,10 +5969,48 @@ impl Shell {
                         .label("Look again")
                         .on_click(cx.listener(|this, _, _, cx| this.look_again(cx)))
                 });
-                let actions = (swap.is_some() || translate.is_some() || again.is_some()).then(|| {
-                    h_flex().flex_wrap().gap_2().children(swap).children(translate).children(again).into_any_element()
+                // A delay and a speed for timed lyrics that do not quite fit
+                // the song. A dot on the button says these ones are moved.
+                let timed = matches!(&self.lyrics, Lyrics::Ready(lines) if lines.iter().any(|line| line.at.is_some()));
+                let moved = timed && self.lyric_timing.is_set();
+                let timing = timed.then(|| {
+                    div()
+                        .relative()
+                        .flex_none()
+                        .child(
+                            icon_button("lyric-timing", Lucide::SlidersHorizontal, "Lyrics timing")
+                                .selected(self.timing_open)
+                                .on_click(cx.listener(|this, _, window, cx| this.toggle_lyric_timing(window, cx))),
+                        )
+                        .children(
+                            moved.then(|| div().absolute().top(px(4.)).right(px(4.)).size(px(7.)).rounded_full().bg(p.primary)),
+                        )
                 });
-                Some(panel_frame("Lyrics", detail.to_string(), actions, p).child(body))
+                let actions = (swap.is_some() || translate.is_some() || again.is_some() || timing.is_some()).then(|| {
+                    h_flex()
+                        .flex_wrap()
+                        .gap_2()
+                        .items_center()
+                        .children(swap)
+                        .children(translate)
+                        .children(again)
+                        .children(timing)
+                        .into_any_element()
+                });
+                let detail = if moved { format!("{detail} · adjusted") } else { detail.to_string() };
+                // The dialog hangs from the top of the lines, under the header
+                // however tall that is: in a narrow panel its buttons wrap.
+                Some(
+                    panel_frame("Lyrics", detail, actions, p).child(
+                        v_flex()
+                            .relative()
+                            .flex_1()
+                            .min_h_0()
+                            .w_full()
+                            .child(body)
+                            .children((timed && self.timing_open).then(|| self.lyric_timing_dialog(p, cx))),
+                    ),
+                )
             }
         }
     }
@@ -10011,7 +10286,7 @@ impl Render for Shell {
             self.visual_ring_at = crate::visualizer::glide(self.visual_ring_at, place, seconds, 9., 9.);
             let sung = match &self.lyrics {
                 Lyrics::Ready(lines) if lines.iter().any(|line| line.at.is_some()) => {
-                    Some(current_lyric(lines, self.exact_position()).map_or(-1., |line| line as f32))
+                    Some(current_lyric(lines, self.lyric_position()).map_or(-1., |line| line as f32))
                 }
                 _ => None,
             };
