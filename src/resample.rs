@@ -2,8 +2,8 @@
 //! drawing straight lines between samples, which dulls the treble and adds
 //! tones that were never in the song; this uses a proper (sinc) filter.
 
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use rubato::audioadapter_buffers::direct::InterleavedSlice;
@@ -182,6 +182,10 @@ impl Converter {
     }
 }
 
+/// Where a helper thread leaves a new converter for the audio thread, which
+/// only ever tries the lock.
+type Building = Arc<Mutex<Option<Result<Converter, ResamplerConstructionError>>>>;
+
 /// A source converted to the output's rate. One already at that rate passes
 /// through as it is, and so does one that cannot be converted, which leaves
 /// the work to rodio.
@@ -196,6 +200,11 @@ pub struct Resample<S> {
     from: (u32, u16),
     /// `None` while the sound passes through as it is.
     converter: Option<Converter>,
+    /// The converter being built for changed settings; never more than one.
+    building: Option<Building>,
+    /// The settings last asked of a helper thread, so that a build that
+    /// failed is not tried again with every chunk.
+    asked: Resampling,
     /// Samples left in the source's span, where it tells.
     left: Option<usize>,
     /// The first frame after a change of rate or channels, and what they are
@@ -227,6 +236,8 @@ impl<S: rodio::Source> Resample<S> {
             settings,
             from,
             converter: None,
+            building: None,
+            asked: settings,
             left: None,
             next: None,
             ended: false,
@@ -246,12 +257,47 @@ impl<S: rodio::Source> Resample<S> {
         self.heard = 0;
         self.made = 0;
         self.converter = None;
+        self.building = None;
+        self.asked = self.settings;
         if from.0 != self.to {
             match Converter::new(from, self.to, self.settings) {
                 Ok(converter) => self.converter = Some(converter),
                 Err(error) => log::warn!("Cannot resample from {} to {} Hz: {error}", from.0, self.to),
             }
         }
+    }
+
+    /// The converter for changed settings, once it is ready. Working out a
+    /// filter takes milliseconds, which the audio thread may not have, so a
+    /// helper thread does it; the sound goes on as it was until then.
+    fn changed(&mut self) -> Option<Converter> {
+        let current = self.converter.as_ref()?.settings;
+        if let Some(building) = &self.building {
+            let built = building.try_lock().ok()?.take()?;
+            self.building = None;
+            match built {
+                Ok(converter) if converter.settings == self.settings => return Some(converter),
+                // The settings have changed again since.
+                Ok(_) => self.asked = current,
+                Err(error) => log::warn!("Cannot change the resampler: {error}"),
+            }
+        }
+        if self.settings != current && self.settings != self.asked {
+            self.asked = self.settings;
+            let building = Building::default();
+            let (slot, from, to, settings) = (building.clone(), self.from, self.to, self.settings);
+            let helper = std::thread::Builder::new().name("resampler".into()).spawn(move || {
+                let converter = Converter::new(from, to, settings);
+                if let Ok(mut slot) = slot.lock() {
+                    *slot = Some(converter);
+                }
+            });
+            match helper {
+                Ok(_) => self.building = Some(building),
+                Err(error) => log::warn!("Cannot change the resampler: {error}"),
+            }
+        }
+        None
     }
 
     /// Read one frame onto `input`. False at the end, and where the rate or
@@ -302,6 +348,8 @@ impl<S: rodio::Source> Resample<S> {
             let heard = self.heard;
             self.heard += (self.input.len() / channels) as u64;
 
+            // A song's last chunk is not worth a change.
+            let changed = if more { self.changed() } else { None };
             let Some(converter) = &mut self.converter else {
                 std::mem::swap(&mut self.block, &mut self.input);
                 continue;
@@ -309,19 +357,14 @@ impl<S: rodio::Source> Resample<S> {
             let mut going = converter.run(&self.input, &mut self.block);
             if more {
                 self.made += (self.block.len() / channels) as u64;
-                if converter.settings != self.settings {
+                if let Some(mut new) = changed {
                     // The new filter hears this chunk too, so that it is in
                     // full swing when its own sound is first used.
-                    match Converter::new(self.from, self.to, self.settings) {
-                        Ok(mut new) => {
-                            new.follow(converter, heard, self.made);
-                            let before = self.block.len();
-                            new.run(&self.input, &mut self.block);
-                            self.made += ((self.block.len() - before) / channels) as u64;
-                            *converter = new;
-                        }
-                        Err(error) => log::warn!("Cannot change the resampler: {error}"),
-                    }
+                    new.follow(converter, heard, self.made);
+                    let before = self.block.len();
+                    new.run(&self.input, &mut self.block);
+                    self.made += ((self.block.len() - before) / channels) as u64;
+                    *converter = new;
                 }
             } else {
                 // Silence pushes out what the filter still holds.
@@ -634,31 +677,131 @@ mod tests {
         }
     }
 
+    /// Pull one block.
+    fn pull<S: rodio::Source>(resampled: &mut Resample<S>, out: &mut Vec<f32>) {
+        let span = resampled.current_span_len().unwrap();
+        out.extend(resampled.by_ref().take(span));
+    }
+
+    /// Pull until the stage runs with `wanted`, giving each build the time it
+    /// takes, so that the test does not hang on how fast the machine is.
+    fn settle<S: rodio::Source>(resampled: &mut Resample<S>, wanted: Resampling, out: &mut Vec<f32>) {
+        for _ in 0..10 {
+            pull(resampled, out);
+            if resampled.converter.as_ref().unwrap().settings == wanted {
+                return;
+            }
+            let Some(building) = resampled.building.clone() else { continue };
+            let start = std::time::Instant::now();
+            while building.lock().unwrap().is_none() {
+                assert!(start.elapsed() < Duration::from_secs(30), "the filter was never built");
+                std::thread::sleep(Duration::from_millis(1));
+            }
+        }
+        panic!("{wanted:?} was never taken up");
+    }
+
+    /// The song went on as if nothing had happened. Any slip in time would
+    /// show up most in a high tone.
+    fn assert_no_click(out: &[f32], unchanged: &[f32], hz: f32, what: &str) {
+        assert!(out.len().abs_diff(48_000) <= 4, "{what}: {}", out.len());
+        if hz == 1000. {
+            let step = out.windows(2).map(|pair| (pair[1] - pair[0]).abs()).fold(0f32, f32::max);
+            assert!(step <= 0.1, "{what}: {step}");
+        }
+        let middle = 1_000..47_000;
+        let off = out[middle.clone()].iter().zip(&unchanged[middle]).map(|(a, b)| (a - b).abs()).fold(0f32, f32::max);
+        println!("{what} at {hz} Hz: off by {off}");
+        assert!(off <= if hz == 1000. { 0.002 } else { 0.02 }, "{what} at {hz} Hz: off by {off}");
+    }
+
     #[test]
     fn a_change_of_quality_makes_no_click() {
-        for (before, after) in [(Quality::High, Quality::Best), (Quality::Best, Quality::Fast)] {
-            // Any slip in time would show up most in a high tone.
-            for (hz, slip) in [(1000., 0.002), (10_000., 0.02)] {
+        let cut = Resampling { cutoff: Some(0.85), ..of(Quality::High) };
+        for (before, after) in
+            [(of(Quality::High), of(Quality::Best)), (of(Quality::Best), of(Quality::Fast)), (of(Quality::High), cut)]
+        {
+            for hz in [1000., 10_000.] {
                 let source = tone(hz, 0.5, FROM, 1, 1.);
-                let shared = told(of(before));
+                let shared = told(before);
                 let mut resampled = Resample::new(source.clone(), TO, shared.clone(), Arc::new(Layout::default()));
                 let mut out: Vec<f32> = resampled.by_ref().take(12_000).collect();
-                shared.set(&Effects { resampling: of(after), ..Effects::default() });
+                shared.set(&Effects { resampling: after, ..Effects::default() });
+                settle(&mut resampled, after, &mut out);
+                assert!(out.len() < 40_000, "taken up while the song still plays");
                 out.extend(resampled);
-                assert!(out.len().abs_diff(48_000) <= 4, "{}", out.len());
-                if hz == 1000. {
-                    let step = out.windows(2).map(|pair| (pair[1] - pair[0]).abs()).fold(0f32, f32::max);
-                    assert!(step <= 0.1, "{before:?} to {after:?}: {step}");
-                }
-                // It goes on as if nothing had happened.
-                let unchanged = through(source, TO, of(before));
-                let middle = 1_000..47_000;
-                let off = out[middle.clone()].iter().zip(&unchanged[middle]).map(|(a, b)| (a - b).abs());
-                let off = off.fold(0f32, f32::max);
-                println!("{before:?} to {after:?} at {hz} Hz: off by {off}");
-                assert!(off <= slip, "{before:?} to {after:?} at {hz} Hz: off by {off}");
-                assert_ne!(out, unchanged, "the change was never taken up");
+                assert_no_click(&out, &through(source, TO, before), hz, &format!("{before:?} to {after:?}"));
             }
+        }
+    }
+
+    #[test]
+    fn several_changes_in_a_row_end_on_the_last() {
+        // Without sound between them, and with one being built when the others come.
+        for pulled in [false, true] {
+            for hz in [1000., 10_000.] {
+                let source = tone(hz, 0.5, FROM, 1, 1.);
+                let shared = told(of(Quality::Best));
+                let mut resampled = Resample::new(source.clone(), TO, shared.clone(), Arc::new(Layout::default()));
+                let mut out: Vec<f32> = resampled.by_ref().take(12_000).collect();
+                for quality in [Quality::Fast, Quality::Best, Quality::High] {
+                    shared.set(&Effects { resampling: of(quality), ..Effects::default() });
+                    if pulled {
+                        pull(&mut resampled, &mut out);
+                    }
+                }
+                settle(&mut resampled, of(Quality::High), &mut out);
+                out.extend(resampled.by_ref());
+                assert_eq!(resampled.converter.as_ref().unwrap().settings, of(Quality::High));
+                assert!(resampled.building.is_none(), "nothing more was asked for");
+                assert_no_click(&out, &through(source, TO, of(Quality::Best)), hz, "several changes");
+            }
+        }
+    }
+
+    /// A build that takes for ever, with its lock held all the while: the
+    /// sound goes on as it was, and the new filter is used once it is there.
+    #[test]
+    fn sound_goes_on_while_a_filter_is_built() {
+        let source = tone(1000., 0.5, FROM, 1, 1.);
+        let unchanged = through(source.clone(), TO, of(Quality::High));
+        let shared = told(of(Quality::High));
+        let mut resampled = Resample::new(source, TO, shared.clone(), Arc::new(Layout::default()));
+        let mut out: Vec<f32> = resampled.by_ref().take(12_000).collect();
+
+        let building: Building = Arc::default();
+        resampled.building = Some(building.clone());
+        resampled.asked = of(Quality::Best);
+        shared.set(&Effects { resampling: of(Quality::Best), ..Effects::default() });
+        let mut slot = building.lock().unwrap();
+        pull(&mut resampled, &mut out);
+        for _ in 0..20 {
+            let before = out.len();
+            pull(&mut resampled, &mut out);
+            assert!(out.len() - before >= 1_100, "a short block: {}", out.len() - before);
+        }
+        assert_eq!(out, unchanged[..out.len()]);
+        assert_eq!(resampled.converter.as_ref().unwrap().settings, of(Quality::High));
+
+        *slot = Some(Converter::new((FROM, 1), TO, of(Quality::Best)));
+        drop(slot);
+        settle(&mut resampled, of(Quality::Best), &mut out);
+        out.extend(resampled);
+        assert_no_click(&out, &unchanged, 1000., "after a long build");
+    }
+
+    #[test]
+    fn a_low_cutoff_lowers_the_top() {
+        let level = |hz, cutoff| {
+            let settings = Resampling { quality: Quality::High, cutoff };
+            decibels(level_at(&through(tone(hz, 0.25, FROM, 1, 1.), TO, settings), TO, hz), 0.25)
+        };
+        let (automatic, low) = (level(19_000., None), level(19_000., Some(0.80)));
+        println!("19 kHz: automatic {automatic:.3} dB, 0.80 {low:.1} dB");
+        assert!(low <= automatic - 6., "{low} dB against {automatic} dB");
+        for cutoff in [None, Some(0.80)] {
+            let kept = level(1000., cutoff);
+            assert!(kept.abs() <= 0.1, "{cutoff:?}: 1 kHz changed by {kept} dB");
         }
     }
 
