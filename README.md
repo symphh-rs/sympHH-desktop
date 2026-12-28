@@ -63,7 +63,8 @@ is untested and there is no macOS build yet.
   counts, smart playlists and its own scrobbling to Last.fm or ListenBrainz
   follow what you play in sympHH. For a Subsonic server a song counts once
   half of it, or four minutes, has been heard; a Jellyfin server judges that
-  itself from where the song stopped.
+  itself from where the song stopped. A switch in Settings, under Library,
+  turns it off.
 - **Now-playing page** with the queue, lyrics, or the player alone.
 - **Lyrics** from files beside local tracks (`.lrc`, `.txt`), embedded tags,
   or your server. Timed lyrics follow the song, and clicking a line seeks to it.

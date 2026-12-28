@@ -93,16 +93,13 @@ impl Client {
     }
 
     fn get(&self, path_and_query: &str, limit: u64) -> Result<Vec<u8>> {
-        self.agent
+        let mut response = self
+            .agent
             .get(&format!("{}{path_and_query}", self.base))
             .header("Authorization", &self.auth)
             .call()
-            .map_err(|e| describe(&self.base, e))?
-            .body_mut()
-            .with_config()
-            .limit(limit)
-            .read_to_vec()
-            .map_err(|e| anyhow!("Download from {} failed: {e}", self.base))
+            .map_err(|e| describe(&self.base, e))?;
+        super::read_whole(response.body_mut(), limit).map_err(|e| anyhow!("Download from {} failed: {e}", self.base))
     }
 
     pub fn all_tracks(&self, source_id: &str) -> Result<Vec<Track>> {

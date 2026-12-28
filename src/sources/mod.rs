@@ -166,6 +166,23 @@ pub fn playlist(source: &SourceConfig, id: &str) -> Result<Option<(subsonic::Pla
     }
 }
 
+/// Read what a server sent, whole, `limit` bytes at most. When the server
+/// says first how long it is, room for all of it is taken once. Left to grow
+/// as the bytes come in, the buffer is moved to one twice the size again and
+/// again: a song of 26 MB ends up in 32, and the ones it outgrew, as much
+/// again, are not given back to the system by every allocator.
+pub(crate) fn read_whole(body: &mut ureq::Body, limit: u64) -> std::io::Result<Vec<u8>> {
+    use std::io::Read as _;
+    let mut bytes = Vec::new();
+    // A length that is wrong does no harm: reading goes on past it or stops
+    // short of it, and the limit holds either way. If there is no room for
+    // what is promised, reading finds that out too.
+    let _ = bytes.try_reserve_exact(body.content_length().unwrap_or(0).min(limit) as usize);
+    body.with_config().limit(limit).reader().read_to_end(&mut bytes)?;
+    bytes.shrink_to_fit();
+    Ok(bytes)
+}
+
 /// Download a remote track's audio.
 pub fn download(source: &SourceConfig, locator: &Locator) -> Result<Vec<u8>> {
     match (&source.kind, locator) {

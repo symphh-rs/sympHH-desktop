@@ -267,11 +267,7 @@ impl Client {
             .get("content-type")
             .and_then(|v| v.to_str().ok())
             .is_some_and(|v| v.contains("json"));
-        let bytes = response
-            .body_mut()
-            .with_config()
-            .limit(limit)
-            .read_to_vec()
+        let bytes = super::read_whole(response.body_mut(), limit)
             .map_err(|e| anyhow!("Download from {} failed: {e}", self.base))?;
         if is_json {
             parse_response(&String::from_utf8_lossy(&bytes))?;
@@ -739,6 +735,41 @@ mod tests {
             asked
         });
         (base, server)
+    }
+
+    /// A stand-in server that answers one request with exactly these bytes.
+    fn stand_in_sending(reply: Vec<u8>) -> String {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let _ = stream.read(&mut [0u8; 4096]);
+            let _ = stream.write_all(&reply);
+        });
+        base
+    }
+
+    #[test]
+    fn a_download_takes_the_room_it_fills_and_no_more() {
+        let song: Vec<u8> = (0..300_000u32).map(|i| (i % 251) as u8).collect();
+        let head = "HTTP/1.1 200 OK\r\ncontent-type: audio/flac\r\nconnection: close\r\n";
+        // The length is said first, as it is for a file sent as it is.
+        let mut whole = format!("{head}content-length: {}\r\n\r\n", song.len()).into_bytes();
+        whole.extend(&song);
+        // Or it is not, and the song comes in pieces.
+        let mut pieces = format!("{head}transfer-encoding: chunked\r\n\r\n").into_bytes();
+        for piece in song.chunks(70_000) {
+            pieces.extend(format!("{:x}\r\n", piece.len()).into_bytes());
+            pieces.extend(piece);
+            pieces.extend(b"\r\n");
+        }
+        pieces.extend(b"0\r\n\r\n");
+        for (reply, how) in [(whole, "its length said first"), (pieces, "in pieces")] {
+            let bytes = client_of(&stand_in_sending(reply)).download("s1").unwrap();
+            assert!(bytes == song, "{how}");
+            assert_eq!(bytes.capacity(), bytes.len(), "{how}");
+        }
     }
 
     fn client_of(base: &str) -> Client {

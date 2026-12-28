@@ -296,6 +296,9 @@ pub struct Settings {
     pub player_names: bool,
     /// Fetch lyrics and album covers online when a track's own source has none.
     pub auto_fetch: bool,
+    /// Tell a song's server that the song is on and when it counts as played
+    /// (scrobbling). Off: servers are only asked for things, never told.
+    pub scrobble: bool,
     /// Look for a newer release when symphh starts, and download it.
     pub auto_update: bool,
     /// Keep songs from servers on disk after playing them. Off: they are held
@@ -383,6 +386,7 @@ impl Default for Settings {
             player_layout: PlayerLayout::Stacked,
             player_names: false,
             auto_fetch: true,
+            scrobble: true,
             auto_update: true,
             song_cache: false,
             song_cache_mb: 1024,
@@ -618,6 +622,15 @@ mod tests {
         assert_eq!(s, Settings { theme: ThemeChoice::Dark, ..Settings::default() });
         let round: Settings = serde_json::from_str(&serde_json::to_string(&s).unwrap()).unwrap();
         assert_eq!(round, s);
+    }
+
+    #[test]
+    fn servers_are_told_what_plays_until_that_is_turned_off() {
+        let before: Settings = serde_json::from_str(r#"{"theme":"dark","auto_fetch":false}"#).unwrap();
+        assert!(before.scrobble, "settings from before there was a switch");
+        let off = Settings { scrobble: false, ..before };
+        let read: Settings = serde_json::from_str(&serde_json::to_string(&off).unwrap()).unwrap();
+        assert!(!read.scrobble);
     }
 
     #[test]
