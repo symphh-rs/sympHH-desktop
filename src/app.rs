@@ -1011,6 +1011,8 @@ pub struct Shell {
     home_rows: HashMap<crate::home::Section, ScrollHandle>,
     /// Which Settings tab is showing.
     settings_tab: usize,
+    /// How wide a card of the Albums grid is, so that `columns` of them fill a row.
+    card: f32,
     /// Smoothed loudness per frequency band, and the latest waveform, for the visualiser.
     levels: Vec<f32>,
     /// The Wave style's layers, one after another, eased from frame to frame.
@@ -1338,6 +1340,7 @@ impl Shell {
             home_editing: false,
             home_rows: crate::home::Section::ALL.iter().map(|section| (*section, ScrollHandle::new())).collect(),
             settings_tab: 0,
+            card: 184.,
             levels: vec![0.; 48],
             wave: vec![0.; WAVE_POINTS * WAVE_LAYERS.len()],
             wave_peaks: [0.; WAVE_LAYERS.len()],
@@ -8079,19 +8082,31 @@ impl Shell {
 
     /// An album's card with `detail` under its title.
     fn album_card_saying(&self, index: usize, detail: String, p: Palette, cx: &mut Context<Self>) -> Stateful<Div> {
+        self.album_card_sized(index, detail, 184., p, cx)
+    }
+
+    /// An album's card of this width; its cover fills it but for the padding.
+    fn album_card_sized(
+        &self,
+        index: usize,
+        detail: String,
+        width: f32,
+        p: Palette,
+        cx: &mut Context<Self>,
+    ) -> Stateful<Div> {
         let album = &self.library.albums[index];
         let view = View::Album { artist: album.artist.clone(), title: album.title.clone() };
         v_flex()
             .id(("album-card", index))
             .flex_none()
-            .w(px(184.))
+            .w(px(width))
             .p_2()
             .gap_2()
             .rounded(px(20.))
             .cursor_pointer()
             .hover(|s| s.bg(p.hover()))
             .on_click(cx.listener(move |this, _, window, cx| this.go(view.clone(), window, cx)))
-            .child(cover(album.cover.as_ref(), &album.title, px(168.), px(16.)))
+            .child(cover(album.cover.as_ref(), &album.title, px(width - 16.), px(16.)))
             .child(
                 v_flex()
                     .px_1()
@@ -8723,13 +8738,18 @@ impl Shell {
                 count.div_ceil(columns),
                 cx.processor(move |this, range: Range<usize>, _, cx| {
                     let p = cx.m3();
-                    let columns = this.columns.max(1);
+                    let (columns, card) = (this.columns.max(1), this.card);
                     range
                         .map(|row| {
                             let cards: Vec<_> = (row * columns..((row + 1) * columns).min(this.album_view.len()))
-                                .map(|n| this.album_card(this.album_view[n], p, cx))
+                                .map(|n| {
+                                    let album = this.album_view[n];
+                                    let said = this.library.albums[album].artist.clone();
+                                    this.album_menu(this.album_card_sized(album, said, card, p, cx), album, cx)
+                                })
                                 .collect();
-                            h_flex().h(px(244.)).w_full().gap_2().items_start().children(cards)
+                            // A card is its cover, 16 narrower than itself, and 76 of words and padding.
+                            h_flex().h(px(card + 60.)).w_full().gap_2().items_start().children(cards)
                         })
                         .collect::<Vec<_>>()
                 }),
@@ -9732,9 +9752,9 @@ impl Render for Shell {
             window.request_animation_frame();
         }
         let p = cx.m3();
-        // Rail 88 + pane margin 12 + list padding 44; each card is 184 wide with an 8 gap.
+        // Rail 88 + pane margin 12 + list padding 44 leave this for the grid of albums.
         let room = f32::from(window.viewport_size().width) - 88. - 12. - 44.;
-        self.columns = (((room + 8.) / 192.).floor() as usize).max(1);
+        (self.columns, self.card) = album_grid(room);
         // The now-playing page has its own controls, so the bottom bar steps aside for it.
         let immersive = self.view == View::Player
             && self.current().is_some()
@@ -10076,6 +10096,17 @@ impl RenderOnce for ScrollPage {
 /// look at the row.
 fn interface_size_offered() -> bool {
     cfg!(windows) || (cfg!(debug_assertions) && std::env::var_os("SYMPHH_SHOW_INTERFACE_SIZE").is_some())
+}
+
+/// How the grid of albums fills a list `room` wide: how many cards go in a
+/// row, and how wide each is. As many as fit at their usual width of 184
+/// with 8 between them; what would be left over at the right is shared
+/// among them, so that a row ends where the list does.
+fn album_grid(room: f32) -> (usize, f32) {
+    const CARD: f32 = 184.;
+    const GAP: f32 = 8.;
+    let columns = (((room + GAP) / (CARD + GAP)).floor() as usize).max(1);
+    (columns, (room + GAP) / columns as f32 - GAP)
 }
 
 /// How round the corners of the page's panel are.
@@ -10870,7 +10901,7 @@ mod tests {
     // Not `super::*`: GPUI has a `test` attribute of its own.
     use super::{
         Arc, Asked, AtomicU64, Dictionary, DictionaryChoice, DictionaryDownload, DictionaryRow, Duration, HashMap, HashSet, Library, Locator, LyricFit, LyricLine, PathBuf,
-        Biographies, Place, PlaylistInfo, QUIET_ENERGY, ServerPlaylists, SourceArtist, Trail, View, point, px,
+        Biographies, Place, PlaylistInfo, album_grid, QUIET_ENERGY, ServerPlaylists, SourceArtist, Trail, View, point, px,
         SourceConfig, Status, Thinned, Track, TrackKey, album_tracks, all_read, covers_in_use, dictionary_actions, dictionary_row,
         lyric_block,
         readings_of,
@@ -10878,6 +10909,21 @@ mod tests {
         artist_tracks, colour_pieces, drifted, held_tracks, mixed, no_rows_text, seek_redraw, server_playlist_detail, thin_out,
         unknown_tracks, wanted_pictures,
     };
+
+    #[test]
+    fn a_row_of_albums_ends_where_the_list_does() {
+        for room in [816., 951., 1136., 1856., 1857., 2416.] {
+            let (columns, card) = album_grid(room);
+            let row = columns as f32 * card + (columns - 1) as f32 * 8.;
+            assert!((row - room).abs() < 0.01, "a list {room} wide: {columns} cards of {card} make {row}");
+            assert!((184. ..232.).contains(&card), "a list {room} wide: cards of {card}");
+        }
+        // The window of the report, 2000 wide: nine to a row as before, and
+        // no 136 left over at the right.
+        assert_eq!(album_grid(1856.).0, 9);
+        // Where they fit exactly, they are as they were.
+        assert_eq!(album_grid(1144.), (6, 184.));
+    }
 
     #[test]
     fn a_biography_is_kept_under_its_own_artist() {
