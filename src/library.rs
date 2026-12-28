@@ -840,8 +840,9 @@ mod tests {
         // To the steps the dialog moves in, so that a value shows as it is kept.
         let stepped = tidy(0.26, 1.014);
         assert!((stepped.delay - 0.3).abs() < 1e-5 && (stepped.speed - 1.01).abs() < 1e-5, "{stepped:?}");
-        // A hair off rest, as sums of tenths are, is rest.
-        assert!(!tidy(0.1 + 0.2 - 0.3, 1.).is_set());
+        // A hair off rest, as sums of steps come out, is rest.
+        assert!(tidy(0.04, 1.004).delay == 0. && !tidy(0.04, 1.004).is_set());
+        assert!(!tidy(-0.000_01, 0.999_99).is_set());
     }
 
 

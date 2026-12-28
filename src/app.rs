@@ -2330,19 +2330,42 @@ impl Shell {
 
     /// The button in the Lyrics panel's header: open the dialog, or close it.
     fn toggle_lyric_timing(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.timing_open = !self.timing_open;
         if self.timing_open {
+            self.close_lyric_timing(cx);
+        } else {
+            self.timing_open = true;
             self.show_lyric_timing(window, cx);
         }
         cx.notify();
     }
 
-    /// The dialog for the lyrics' delay and speed. It lies over the top right
-    /// corner of the lines, under the button that opens it, and dims
-    /// nothing: the lines go on moving behind it, so each change shows on the
-    /// song as it plays. It stays until closed: by Done, its cross, the
-    /// button, Escape, another song or another panel.
-    fn lyric_timing_dialog(&self, p: Palette, cx: &mut Context<Self>) -> Div {
+    /// Close the dialog, whatever closes it. A slider still held is let go,
+    /// or its next press would be taken for the end of this drag; and what
+    /// was set is written, since a slider only saves when it is let go.
+    fn close_lyric_timing(&mut self, cx: &mut Context<Self>) {
+        if !std::mem::take(&mut self.timing_open) {
+            return;
+        }
+        for slider in [&self.lyric_delay_slider, &self.lyric_speed_slider] {
+            slider.update(cx, |slider, cx| slider.handle_release(cx));
+        }
+        self.save_collections();
+    }
+
+    /// Whether the lyrics on screen are timed, and so can be moved.
+    fn lyrics_timed(&self) -> bool {
+        matches!(&self.lyrics, Lyrics::Ready(lines) if lines.iter().any(|line| line.at.is_some()))
+    }
+
+    /// The dialog for the lyrics' delay and speed. It dims nothing: the lines
+    /// go on moving beside or behind it, so each change shows on the song as
+    /// it plays. With the cover on top it lies over the top right corner of
+    /// the lines, under the button that opens it; with the cover on the left,
+    /// where the Lyrics panel is a short strip under the controls, it lies
+    /// over the cover. It stays until closed: by Done, its cross, the button,
+    /// Escape, another song or another panel. Never taller than the room it
+    /// is given: in less, it scrolls.
+    fn lyric_timing_dialog(&self, p: Palette, cx: &mut Context<Self>) -> Stateful<Div> {
         let timing = self.lyric_timing;
         let step = |id: &'static str, label: &'static str, delay: f32, speed: f32| {
             div()
@@ -2389,11 +2412,12 @@ impl Shell {
             div().flex_1().min_w_0().child(Slider::new(state).accessibility_label(label))
         };
         let pill = |id: &'static str| Button::new(id).rounded(ButtonRounded::Size(px(20.)));
-        div().absolute().top(px(2.)).right(px(28.)).left(px(28.)).flex().justify_end().child(
-            v_flex()
+        v_flex()
                 .id("lyric-timing-dialog")
                 .w(px(372.))
                 .max_w_full()
+                .max_h_full()
+                .overflow_y_scroll()
                 .px_5()
                 .pt_4()
                 .pb_4()
@@ -2415,7 +2439,7 @@ impl Shell {
                         )
                         .child(icon_button("lyric-timing-close", IconName::Close, "Close (Esc)").on_click(cx.listener(
                             |this, _, _, cx| {
-                                this.timing_open = false;
+                                this.close_lyric_timing(cx);
                                 cx.notify();
                             },
                         ))),
@@ -2474,13 +2498,12 @@ impl Shell {
                                 )
                                 .child(pill("lyric-timing-done").primary().label("Done").on_click(cx.listener(
                                     |this, _, _, cx| {
-                                        this.timing_open = false;
+                                        this.close_lyric_timing(cx);
                                         cx.notify();
                                     },
                                 ))),
                         ),
-                ),
-        )
+                )
     }
 
     /// Where the song is in the lyrics' own time: its position, by the delay
@@ -2624,7 +2647,7 @@ impl Shell {
         };
         self.lyrics = Lyrics::Loading;
         // The dialog was for the lyrics that were on screen.
-        self.timing_open = false;
+        self.close_lyric_timing(cx);
         let (generation, online) = (self.generation, self.settings.auto_fetch);
         let choice = self.lyrics_choice(&track.key());
         // Lines and their readings are worked out off the UI thread: the first
@@ -3332,9 +3355,12 @@ impl Shell {
         self.gapless_queued = false;
         self.scrub = None;
         self.lyrics = Lyrics::Unloaded;
-        // The next song's lyrics have a timing of their own.
+        // The next song's lyrics have a timing of their own. Until they are
+        // here there are none to move: a slider still held as the song
+        // changed must not file its value under this one.
+        self.close_lyric_timing(cx);
         self.lyric_timing = LyricsTiming::default();
-        self.timing_open = false;
+        self.lyric_origin = None;
         self.lyric_readings.clear();
         self.lyric_ruby.clear();
         self.lyric_translations.clear();
@@ -4392,7 +4418,7 @@ impl Shell {
         if matches!(panel, PlayerPanel::Queue | PlayerPanel::Lyrics) {
             self.last_panel = panel;
         }
-        self.timing_open = false;
+        self.close_lyric_timing(cx);
         self.settings.player_panel = panel;
         self.save_settings();
         cx.notify();
@@ -4405,6 +4431,7 @@ impl Shell {
             cx.notify();
             return;
         }
+        self.close_lyric_timing(cx);
         self.visualizer_open = true;
         self.visual_lyric_at = None;
         self.visual_ring_at = across(self.settings.visual_layout.ring);
@@ -4455,12 +4482,14 @@ impl Shell {
             cx.notify();
             return;
         }
-        if std::mem::take(&mut self.timing_open) {
+        if self.adding.take().is_some() {
+            self.focus.focus(window, cx);
             cx.notify();
             return;
         }
-        if self.adding.take().is_some() {
-            self.focus.focus(window, cx);
+        let on_player = self.view == View::Player && self.search.read(cx).value().trim().is_empty();
+        if timing_on_screen(self.timing_open, on_player, self.visualizer_open, self.settings.player_panel) {
+            self.close_lyric_timing(cx);
             cx.notify();
             return;
         }
@@ -4896,6 +4925,8 @@ impl Shell {
     }
 
     fn show(&mut self, place: Place, window: &mut Window, cx: &mut Context<Self>) {
+        // The dialog for the lyrics' timing belongs to the page being left.
+        self.close_lyric_timing(cx);
         // One position serves every list of this kind, so one that is opened
         // anew starts at its top. Back from the now-playing page it stays.
         if self.view == View::Playlists
@@ -5700,13 +5731,32 @@ impl Shell {
                         )
                     })
                     .children(panel_pane);
+                // The Lyrics panel is a short strip under the controls here, so
+                // the dialog for the lyrics' timing lies over the cover: the
+                // one part of the page that is not used while fitting lyrics.
+                let timing = (self.timing_open && panel == PlayerPanel::Lyrics && self.lyrics_timed()).then(|| {
+                    div()
+                        .absolute()
+                        .inset(px(12.))
+                        .flex()
+                        .justify_center()
+                        .items_end()
+                        .child(self.lyric_timing_dialog(p, cx))
+                });
                 let player = h_flex()
                     .size_full()
                     .px_6()
                     .pb_6()
                     .gap(px(28.))
                     .items_center()
-                    .child(cover(track.cover.as_ref(), &track.album, px(art), px(28.)))
+                    .child(
+                        div()
+                            .relative()
+                            .flex_none()
+                            .size(px(art))
+                            .child(cover(track.cover.as_ref(), &track.album, px(art), px(28.)))
+                            .children(timing),
+                    )
                     .child(rest);
                 h_flex().flex_1().min_h_0().w_full().min_w_0().child(rising(player))
             }
@@ -5971,7 +6021,7 @@ impl Shell {
                 });
                 // A delay and a speed for timed lyrics that do not quite fit
                 // the song. A dot on the button says these ones are moved.
-                let timed = matches!(&self.lyrics, Lyrics::Ready(lines) if lines.iter().any(|line| line.at.is_some()));
+                let timed = self.lyrics_timed();
                 let moved = timed && self.lyric_timing.is_set();
                 let timing = timed.then(|| {
                     div()
@@ -6008,7 +6058,20 @@ impl Shell {
                             .min_h_0()
                             .w_full()
                             .child(body)
-                            .children((timed && self.timing_open).then(|| self.lyric_timing_dialog(p, cx))),
+                            .children((timed && self.timing_open && self.settings.player_layout == PlayerLayout::Stacked).then(
+                                || {
+                                    div()
+                                        .absolute()
+                                        .top(px(2.))
+                                        .bottom(px(6.))
+                                        .right(px(28.))
+                                        .left(px(28.))
+                                        .flex()
+                                        .justify_end()
+                                        .items_start()
+                                        .child(self.lyric_timing_dialog(p, cx))
+                                },
+                            )),
                     ),
                 )
             }
@@ -10930,6 +10993,13 @@ fn panel_frame(title: &'static str, detail: String, action: Option<AnyElement>, 
     )
 }
 
+/// Whether the dialog for the lyrics' timing is there to be seen: open, on
+/// the now-playing page, with its Lyrics panel showing and the visualiser
+/// not over it.
+fn timing_on_screen(open: bool, on_player: bool, visualizer: bool, panel: PlayerPanel) -> bool {
+    open && on_player && !visualizer && panel == PlayerPanel::Lyrics
+}
+
 /// How much of the fade at the top of a list shows when the list is
 /// `scrolled` so many pixels: none at rest, where the first row is whole,
 /// and all of it once a row is well under what stands above the list.
@@ -11356,7 +11426,7 @@ mod tests {
     // Not `super::*`: GPUI has a `test` attribute of its own.
     use super::{
         Arc, Asked, AtomicU64, Dictionary, DictionaryChoice, DictionaryDownload, DictionaryRow, Duration, HashMap, HashSet, Library, Locator, LyricFit, LyricLine, PathBuf,
-        ABOUT_BUILT_WITH, ABOUT_INSPIRED_BY, ABOUT_SERVICES, Biographies, Credit, Place, PlaylistInfo, album_grid, list_fade, QUIET_ENERGY, ServerPlaylists, SourceArtist, Trail, View, point, px,
+        ABOUT_BUILT_WITH, ABOUT_INSPIRED_BY, ABOUT_SERVICES, Biographies, Credit, Place, PlaylistInfo, album_grid, list_fade, timing_on_screen, PlayerPanel, QUIET_ENERGY, ServerPlaylists, SourceArtist, Trail, View, point, px,
         SourceConfig, Status, Thinned, Track, TrackKey, album_tracks, all_read, covers_in_use, dictionary_actions, dictionary_row,
         lyric_block,
         readings_of,
@@ -11405,6 +11475,19 @@ mod tests {
         // Each is told apart by its icon within its act, as far as that goes.
         let icons = |act: &[Credit]| act.iter().map(|credit| format!("{:?}", credit.icon)).collect::<HashSet<_>>().len();
         assert_eq!((icons(&ABOUT_SERVICES), icons(&ABOUT_BUILT_WITH), icons(&ABOUT_INSPIRED_BY)), (6, 15, 7));
+    }
+
+    #[test]
+    fn escape_closes_the_timing_dialog_only_where_it_shows() {
+        use PlayerPanel::{Lyrics, Queue};
+        // On the now-playing page, on the Lyrics panel, with nothing over it.
+        assert!(timing_on_screen(true, true, false, Lyrics));
+        assert!(!timing_on_screen(false, true, false, Lyrics));
+        // Left open and then covered or left behind, it is not there to close:
+        // Escape belongs to what is on screen.
+        assert!(!timing_on_screen(true, false, false, Lyrics));
+        assert!(!timing_on_screen(true, true, true, Lyrics));
+        assert!(!timing_on_screen(true, true, false, Queue));
     }
 
     #[test]
