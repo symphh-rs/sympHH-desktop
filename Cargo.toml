@@ -40,6 +40,11 @@ zip = { version = "9", default-features = false, features = ["deflate-flate2-zli
 # The tests read with the real IPADIC, built into the test program only.
 lindera = { version = "7.4.2", default-features = false, features = ["mmap", "embed-ipadic"] }
 
+[target.'cfg(target_os = "linux")'.dependencies]
+# Asks the session bus whether a copy of the app is already running under the
+# MPRIS name (see src/media.rs). The version souvlaki uses, so it is built once.
+zbus = "5.15"
+
 [target.'cfg(windows)'.dependencies]
 windows-registry = "0.6.1"
 
