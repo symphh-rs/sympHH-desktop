@@ -31,7 +31,7 @@ use crate::backdrop::{self, Mood};
 use crate::dictionary::{self, Dictionary};
 use crate::drawing::{self, Motion};
 use crate::covers::Covers;
-use crate::config::{self, Across, Collections, LyricPlace, Levelling, LyricsChoice, Playlist, Repeat, ColorStyle, LyricsSize, PlayerLayout, PlayerPanel, VisualLayout, Visualizer, Settings, SourceConfig, SourceKind, ThemeChoice};
+use crate::config::{self, Across, Collections, LyricPlace, Levelling, LyricsChoice, Playback, Playlist, Repeat, ColorStyle, LyricsSize, PlayerLayout, PlayerPanel, VisualLayout, Visualizer, Settings, SourceConfig, SourceKind, ThemeChoice};
 use crate::library::{
     Library, LyricLine, LyricsTiming, Locator, SourceArtist, Track, TrackKey, current_lyric, format_time, hue_of, lyric_move,
     parse_lyrics, until_next_lyric,
@@ -39,6 +39,7 @@ use crate::library::{
 use crate::media::{self, Media};
 use crate::material::{self, DISPLAY_FONT, Material as _, Palette, art};
 use crate::player::{Audio, EQ_BANDS, EQ_PRESETS, EQ_RANGE, Player};
+use crate::resample::{Quality, Resampling};
 use crate::scrobble::{Listening, Reporter};
 use crate::sources::subsonic::{PlaylistInfo, ServerLibrary};
 use crate::sources::{self, ServerKind};
@@ -49,6 +50,8 @@ const ROW: Pixels = px(56.);
 const STILL_PLAYING_EVERY: Duration = Duration::from_secs(30);
 /// Width of the navigation rail.
 const RAIL: Pixels = px(88.);
+/// Where the Cutoff slider rests, in percent, while the cutoff is automatic.
+const CUTOFF_RESTING: f32 = 95.;
 
 actions!(
     symphh,
@@ -1201,6 +1204,11 @@ pub struct Shell {
     /// Sliders of the Playback settings.
     eq_sliders: Vec<Entity<SliderState>>,
     preamp_slider: Entity<SliderState>,
+    levelling_preamp_slider: Entity<SliderState>,
+    unlevelled_slider: Entity<SliderState>,
+    cutoff_slider: Entity<SliderState>,
+    /// The cutoff in percent while its slider is held: it is set on release.
+    cutoff_dragged: Option<f32>,
     balance_slider: Entity<SliderState>,
     crossfade_slider: Entity<SliderState>,
     speed_slider: Entity<SliderState>,
@@ -1233,6 +1241,19 @@ impl Shell {
             .collect();
         let preamp_slider = cx.new(|_| {
             SliderState::new().min(-EQ_RANGE).max(EQ_RANGE).step(0.5).default_value(playback.effects.preamp)
+        });
+        let level_slider = |db: f32, cx: &mut Context<Self>| {
+            let most = Playback::LEVEL_MOST;
+            cx.new(|_| SliderState::new().min(-most).max(most).step(0.5).default_value(db))
+        };
+        let levelling_preamp_slider = level_slider(playback.levelling_preamp, cx);
+        let unlevelled_slider = level_slider(playback.unlevelled_gain, cx);
+        let cutoff_slider = cx.new(|_| {
+            SliderState::new()
+                .min(Resampling::CUTOFF_LEAST * 100.)
+                .max(Resampling::CUTOFF_MOST * 100.)
+                .step(1.)
+                .default_value(playback.effects.resampling.cutoff.map_or(CUTOFF_RESTING, |cutoff| cutoff * 100.))
         });
         let balance_slider =
             cx.new(|_| SliderState::new().min(-1.).max(1.).step(0.05).default_value(playback.effects.balance));
@@ -1469,6 +1490,10 @@ impl Shell {
             sleep_choice: 0,
             eq_sliders,
             preamp_slider,
+            levelling_preamp_slider,
+            unlevelled_slider,
+            cutoff_slider,
+            cutoff_dragged: None,
             balance_slider,
             crossfade_slider,
             speed_slider,
@@ -3951,6 +3976,29 @@ impl Shell {
             this.settings.playback.effects.preamp = gain;
             this.playback_changed(released, cx);
         }));
+        watching.push(cx.subscribe(&self.levelling_preamp_slider, |this, _, event: &SliderEvent, cx| {
+            let (db, released) = value(event);
+            this.settings.playback.levelling_preamp = db;
+            this.playback_changed(released, cx);
+        }));
+        watching.push(cx.subscribe(&self.unlevelled_slider, |this, _, event: &SliderEvent, cx| {
+            let (db, released) = value(event);
+            this.settings.playback.unlevelled_gain = db;
+            this.playback_changed(released, cx);
+        }));
+        watching.push(cx.subscribe(&self.cutoff_slider, |this, _, event: &SliderEvent, cx| {
+            let (percent, released) = value(event);
+            // Every new cutoff makes the player build a new filter, so only the
+            // one it is let go at is set.
+            if released {
+                this.cutoff_dragged = None;
+                this.settings.playback.effects.resampling.cutoff = Some(percent / 100.);
+                this.playback_changed(true, cx);
+            } else {
+                this.cutoff_dragged = Some(percent);
+                cx.notify();
+            }
+        }));
         watching.push(cx.subscribe(&self.balance_slider, |this, _, event: &SliderEvent, cx| {
             let (balance, released) = value(event);
             // Snap to the middle when close, so centre is easy to find.
@@ -4092,12 +4140,27 @@ impl Shell {
                 p,
             ));
 
-        // ---- Sound
-        let sound = card("Sound")
+        // ---- Volume levelling
+        let level_row = |label: &'static str, detail: &'static str, db: f32, slider: &Entity<SliderState>| {
+            let off = playback.levelling == Levelling::Off;
+            setting_row(
+                label,
+                detail,
+                h_flex()
+                    .gap_3()
+                    .items_center()
+                    // A disabled slider keeps its look, so the control is dimmed here.
+                    .when(off, |row| row.opacity(0.5))
+                    .child(div().w(px(72.)).text_sm().text_right().child(signed(db)))
+                    .child(div().w(px(220.)).child(Slider::new(slider).accessibility_label(label).disabled(off))),
+                p,
+            )
+        };
+        let levelling = card("Volume levelling")
             .child(setting_row(
-                "Volume levelling",
+                "Levelling",
                 "Evens out loudness using ReplayGain data. Track makes every song equally loud; \
-                 Album keeps an album's own quiet and loud songs. Songs without the data are left alone.",
+                 Album keeps an album's own quiet and loud songs.",
                 segmented(
                     "levelling",
                     &["Off", "Track", "Album"],
@@ -4117,6 +4180,74 @@ impl Shell {
                 ),
                 p,
             ))
+            .child(level_row(
+                "Pre-amp",
+                "Added to every song that has ReplayGain data. Raise it if levelled music is too quiet.",
+                playback.levelling_preamp,
+                &self.levelling_preamp_slider,
+            ))
+            .child(level_row(
+                "Songs without ReplayGain",
+                "The level for songs that carry no data, so they do not jump out as louder than the rest.",
+                playback.unlevelled_gain,
+                &self.unlevelled_slider,
+            ));
+
+        // ---- Resampling
+        let cutoff = effects.resampling.cutoff;
+        let cutoff_shown = self.cutoff_dragged.or(cutoff.map(|cutoff| cutoff * 100.));
+        let resampling = card("Resampling")
+            .child(setting_row(
+                "Quality",
+                "Used when a song's sample rate is not the output's. Best takes a little more of the processor.",
+                segmented(
+                    "resampler-quality",
+                    &["Fast", "High", "Best"],
+                    match effects.resampling.quality {
+                        Quality::Fast => 0,
+                        Quality::High => 1,
+                        Quality::Best => 2,
+                    },
+                    cx.listener(|this, picked: &Vec<usize>, _, cx| {
+                        this.settings.playback.effects.resampling.quality = match picked.first() {
+                            Some(0) => Quality::Fast,
+                            Some(2) => Quality::Best,
+                            _ => Quality::High,
+                        };
+                        this.playback_changed(true, cx);
+                    }),
+                ),
+                p,
+            ))
+            .child(setting_row(
+                "Cutoff",
+                "How much of the top of the range is kept before the filter closes. Automatic suits nearly everything.",
+                h_flex()
+                    .gap_3()
+                    .items_center()
+                    .child(div().w(px(72.)).text_sm().text_right().child(match cutoff_shown {
+                        Some(percent) => format!("{percent:.0}%"),
+                        None => "Automatic".to_string(),
+                    }))
+                    .child(div().w(px(220.)).child(Slider::new(&self.cutoff_slider).accessibility_label("Cutoff")))
+                    .child(
+                        Button::new("cutoff-reset")
+                            .ghost()
+                            .rounded(ButtonRounded::Size(px(20.)))
+                            .label("Reset")
+                            .disabled(cutoff.is_none())
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.settings.playback.effects.resampling.cutoff = None;
+                                this.cutoff_slider
+                                    .update(cx, |slider, cx| slider.set_value(CUTOFF_RESTING, window, cx));
+                                this.playback_changed(true, cx);
+                            })),
+                    ),
+                p,
+            ));
+
+        // ---- Sound
+        let sound = card("Sound")
             .child(setting_row(
                 "Speed",
                 "Slower or faster playback. Pitch moves with it.",
@@ -4276,7 +4407,15 @@ impl Shell {
                 p,
             ));
 
-        v_flex().gap_8().child(equaliser).child(sound).child(transitions).child(queue).into_any_element()
+        v_flex()
+            .gap_8()
+            .child(equaliser)
+            .child(levelling)
+            .child(resampling)
+            .child(sound)
+            .child(transitions)
+            .child(queue)
+            .into_any_element()
     }
 
     /// Off, then all, then one.
