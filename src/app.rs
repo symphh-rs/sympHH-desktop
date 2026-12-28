@@ -12,7 +12,7 @@ use std::time::Duration;
 
 use gpui_kit::assets::IconName as Lucide;
 use gpui_kit::base::ScrollBounce;
-use gpui_kit::component::button::{Button, ButtonRounded, ButtonVariants as _};
+use gpui_kit::component::button::{Button, ButtonCustomVariant, ButtonRounded, ButtonVariants as _};
 use gpui_kit::component::checkbox::Checkbox;
 use gpui_kit::component::radio::Radio;
 use gpui_kit::component::scroll::{ScrollableElement as _, Scrollbar, ScrollbarMode};
@@ -5709,23 +5709,22 @@ impl Shell {
         let quality = self.player.as_ref().map(|player| {
             let label = audio_info::quality_label(track, player.song_rate())
                 .filter(|_| crate::now_playing::quality_fits(self.pane.0, names));
-            h_flex()
-                .id("audio-info")
-                .flex_none()
+            let surface = p.surface_container_high.into();
+            let look = ButtonCustomVariant::new(cx)
+                .foreground(p.on_surface_variant.into())
+                .hover(surface)
+                .active(surface);
+            let name = label.as_ref().map_or("Audio info".into(), |label| format!("Audio info: {label}"));
+            Button::new("audio-info")
+                .custom(look)
+                .rounded(ButtonRounded::Size(px(16.)))
                 .h(px(32.))
-                .min_w(px(32.))
-                .justify_center()
-                .gap_2()
-                .when(label.is_some(), |d| d.pl_3().pr(px(10.)))
-                .rounded(px(16.))
-                .text_xs()
-                .text_color(p.on_surface_variant)
-                .cursor_pointer()
-                .when(self.audio_info_open, |d| d.bg(p.surface_container_high))
-                .hover(|s| s.bg(p.surface_container_high))
-                .tooltip(|window, cx| gpui_kit::component::tooltip::Tooltip::new("Audio info").build(window, cx))
+                .map(|button| if label.is_some() { button.pl_3().pr(px(10.)) } else { button.w(px(32.)).px_0() })
+                .selected(self.audio_info_open)
+                .tooltip("Audio info")
+                .accessibility_label(name)
                 .on_click(cx.listener(|this, _, _, cx| this.toggle_audio_info(cx)))
-                .children(label)
+                .children(label.map(|label| div().text_xs().child(label)))
                 .child(Icon::new(Lucide::Info).with_size(px(15.)))
         });
 
