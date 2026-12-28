@@ -803,6 +803,52 @@ impl ServerPlaylists {
     }
 }
 
+/// What the servers have said about artists. Kept until the app closes, by
+/// the artist's name in the library, so an answer that comes late is still
+/// its own artist's.
+#[derive(Default)]
+struct Biographies {
+    /// `None`: the server has nothing to say about them.
+    known: HashMap<String, Option<String>>,
+    /// Asked, and not answered yet.
+    asking: HashSet<String>,
+    /// Asked in vain. Tried again when a page is next opened.
+    failed: HashSet<String>,
+}
+
+impl Biographies {
+    /// Whether a server should be asked about this artist now.
+    fn wanted(&self, name: &str) -> bool {
+        !self.known.contains_key(name) && !self.asking.contains(name) && !self.failed.contains(name)
+    }
+
+    fn asked(&mut self, name: &str) {
+        self.asking.insert(name.to_string());
+    }
+
+    fn answered(&mut self, name: &str, answer: Result<Option<String>, String>) {
+        self.asking.remove(name);
+        match answer {
+            Ok(biography) => {
+                self.known.insert(name.to_string(), biography);
+            }
+            Err(_) => {
+                self.failed.insert(name.to_string());
+            }
+        }
+    }
+
+    /// The artist's biography, if a server gave one.
+    fn of(&self, name: &str) -> Option<&str> {
+        self.known.get(name)?.as_deref()
+    }
+
+    /// A page was opened: what failed before may be asked again.
+    fn visit(&mut self) {
+        self.failed.clear();
+    }
+}
+
 pub struct Shell {
     view: View,
     /// The way back from the page that is open.
@@ -903,6 +949,15 @@ pub struct Shell {
     backdrop_before: Option<std::sync::Arc<RenderImage>>,
     backdrop_since: std::time::Instant,
     backdrop_key: Option<(PathBuf, Mood)>,
+    /// What the servers have said about artists.
+    biographies: Biographies,
+    /// The open artist's biography is shown whole.
+    about_open: bool,
+    /// The picture behind the banner of the artist's page that is open, and
+    /// what it was made from. `banner_made` counts them, so each fades in.
+    banner: Option<Arc<RenderImage>>,
+    banner_key: Option<(PathBuf, Mood)>,
+    banner_made: usize,
     /// Which Settings tab is showing.
     settings_tab: usize,
     /// Smoothed loudness per frequency band, and the latest waveform, for the visualiser.
@@ -1217,6 +1272,11 @@ impl Shell {
             backdrop_before: None,
             backdrop_since: std::time::Instant::now(),
             backdrop_key: None,
+            biographies: Biographies::default(),
+            about_open: false,
+            banner: None,
+            banner_key: None,
+            banner_made: 0,
             settings_tab: 0,
             levels: vec![0.; 48],
             wave: vec![0.; WAVE_POINTS * WAVE_LAYERS.len()],
@@ -1702,6 +1762,10 @@ impl Shell {
                     Ok(artists) => {
                         this.artist_pictures.insert(source.id.clone(), artists);
                         this.show_artist_pictures(cx);
+                        // Their page may be open already, still without its biography.
+                        if let View::Artist(name) = this.view.clone() {
+                            this.ask_biography(&name, cx);
+                        }
                         cx.notify();
                         this.fetch_covers(source, cx);
                         this.tidy_covers(cx);
@@ -4288,6 +4352,76 @@ impl Shell {
 
     // ---- Chrome --------------------------------------------------------
 
+    /// Ask the artist's server what it knows about them, unless that was done.
+    /// The first enabled source that lists them under this name is asked; an
+    /// artist that none lists, as one from a folder, is never asked about.
+    fn ask_biography(&mut self, name: &str, cx: &mut Context<Self>) {
+        if !self.biographies.wanted(name) {
+            return;
+        }
+        let lists_them = self.enabled_sources().find_map(|source| {
+            let listed = self.artist_pictures.get(&source.id)?;
+            Some((source.clone(), sources::biography::listed_id(listed, name)?.to_string()))
+        });
+        let Some((source, id)) = lists_them else { return };
+        self.biographies.asked(name);
+        let name = name.to_string();
+        let asking = cx.background_executor().spawn(async move { sources::biography(&source, &id) });
+        cx.spawn(async move |this, cx| {
+            let answer = asking.await;
+            this.update(cx, |this, cx| {
+                if let Err(err) = &answer {
+                    log::warn!("biography of {name}: {err:#}");
+                }
+                this.biographies.answered(&name, answer.map_err(|err| format!("{err:#}")));
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    /// See to it that the banner of the open artist's page is made from
+    /// their picture as it is now, in the theme as it is now.
+    fn tend_banner(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let View::Artist(name) = &self.view else { return };
+        let picture = self.library.artists.iter().find(|artist| artist.name == *name).and_then(|a| a.picture.clone());
+        let mood = Mood { dark: Theme::global(cx).is_dark(), grey: self.settings.color_style == ColorStyle::Mono };
+        // The true-black theme is for black: no picture behind anything.
+        let key = picture.filter(|_| self.settings.backdrop()).map(|path| (path, mood));
+        if self.banner_key == key {
+            return;
+        }
+        self.banner_key = key.clone();
+        self.set_banner(None, window, cx);
+        let Some((path, mood)) = key.clone() else { return };
+        let made = cx
+            .background_executor()
+            .spawn(async move { backdrop::make_lit(&path, mood, backdrop::BANNER_BRIGHTEST) });
+        cx.spawn_in(window, async move |this, cx| {
+            let made = made.await;
+            this.update_in(cx, |this, window, cx| {
+                // Skip if another artist's page was opened meanwhile.
+                if this.banner_key == key {
+                    this.set_banner(made, window, cx);
+                }
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    fn set_banner(&mut self, picture: Option<Arc<RenderImage>>, window: &mut Window, cx: &mut Context<Self>) {
+        if self.banner.is_none() && picture.is_none() {
+            return;
+        }
+        if let Some(before) = std::mem::replace(&mut self.banner, picture) {
+            cx.drop_image(before, Some(window));
+        }
+        self.banner_made += 1;
+        cx.notify();
+    }
+
     /// Open a page. Where the user was is kept, so Back leads there again.
     fn go(&mut self, view: View, window: &mut Window, cx: &mut Context<Self>) {
         let place = self.trail.leave(self.place(cx), view);
@@ -4310,6 +4444,16 @@ impl Shell {
         self.confirm_remove = None;
         self.confirm_delete = None;
         self.naming_playlist = false;
+        self.about_open = false;
+        self.biographies.visit();
+        match self.view.clone() {
+            View::Artist(name) => self.ask_biography(&name, cx),
+            // The banner goes with the page it was for.
+            _ => {
+                self.banner_key = None;
+                self.set_banner(None, window, cx);
+            }
+        }
         // A page that is opened shows itself, not what was searched for over
         // the one before. A place gone back to has its search again.
         self.search.update(cx, |input, cx| input.set_value(place.query, window, cx));
@@ -7078,6 +7222,11 @@ impl Shell {
     }
 
     fn album_card_plain(&self, index: usize, p: Palette, cx: &mut Context<Self>) -> Stateful<Div> {
+        self.album_card_saying(index, self.library.albums[index].artist.clone(), p, cx)
+    }
+
+    /// An album's card with `detail` under its title.
+    fn album_card_saying(&self, index: usize, detail: String, p: Palette, cx: &mut Context<Self>) -> Stateful<Div> {
         let album = &self.library.albums[index];
         let view = View::Album { artist: album.artist.clone(), title: album.title.clone() };
         v_flex()
@@ -7095,7 +7244,7 @@ impl Shell {
                 v_flex()
                     .px_1()
                     .child(div().text_sm().font_weight(FontWeight::MEDIUM).truncate().child(album.title.clone()))
-                    .child(div().text_xs().text_color(p.on_surface_variant).truncate().child(album.artist.clone())),
+                    .child(div().text_xs().text_color(p.on_surface_variant).truncate().child(detail)),
             )
     }
 
@@ -7895,34 +8044,207 @@ impl Shell {
             )
     }
 
+    /// An artist's page: a banner in the colours of their picture with the
+    /// ways to play them, what their server says about them, their albums
+    /// with the newest first, and their songs.
     fn artist_page(&self, name: &str, p: Palette, cx: &mut Context<Self>) -> AnyElement {
+        use crate::artist::{self, MOST_ALBUMS, MOST_SONGS};
         let Some(artist) = self.library.artists.iter().find(|a| a.name == name) else {
             return empty_state(Lucide::MicVocal, "Artist not found", "It may have been removed from its source.", p)
                 .into_any_element();
         };
-        let cards: Vec<_> = artist.albums.iter().map(|&i| self.album_card(i, p, cx)).collect();
-        scroll_page("artist", &self.page_scroll)
-            .child(back_button(self.back_label(), cx.listener(|this, _, window, cx| this.step_back(window, cx))))
+        let albums = artist::albums_newest_first(&self.library, artist);
+        let songs = artist::songs(&self.library, &albums);
+        let secs: u32 = songs.iter().map(|&song| self.library.tracks[song].secs).sum();
+        let sizes = artist::banner(self.pane.1);
+        let pill = |id: &'static str| Button::new(id).rounded(ButtonRounded::Size(px(20.)));
+        let (play, shuffle, queue) = (songs.clone(), songs.clone(), songs.clone());
+        let buttons = h_flex()
+            .gap_2()
+            .child(pill("artist-play").primary().icon(Icon::new(IconName::Play)).label("Play").on_click(cx.listener(
+                move |this, _, window, cx| {
+                    this.shuffle = false;
+                    this.play(play.clone(), 0, window, cx)
+                },
+            )))
+            .child(pill("artist-shuffle").icon(Icon::new(Lucide::Shuffle)).label("Shuffle").on_click(cx.listener(
+                move |this, _, window, cx| this.shuffle_all(shuffle.clone(), window, cx),
+            )))
+            .child(pill("artist-queue").outline().icon(Icon::new(Lucide::ListPlus)).label("Add to queue").on_click(
+                cx.listener(move |this, _, window, cx| this.enqueue(queue.clone(), false, window, cx)),
+            ));
+
+        // Behind the banner: the artist's picture, blurred to its colours, or
+        // until there is one the two colours of their placeholder.
+        let dark = Theme::global(cx).is_dark();
+        // Under the panel's rounded corners, unless a notice sits above the page.
+        let corner = if self.notice.is_some() { px(0.) } else { PANEL_CORNER };
+        let behind = match &self.banner {
+            Some(picture) => img(ImageSource::Render(picture.clone()))
+                .absolute()
+                .top_0()
+                .left_0()
+                .size_full()
+                .rounded_t(corner)
+                .object_fit(ObjectFit::Cover)
+                .with_animation(("banner", self.banner_made), Animation::new(Duration::from_millis(260)), |picture, t| {
+                    picture.opacity(t)
+                })
+                .into_any_element(),
+            // One is being made, or the theme wants nothing behind things:
+            // the true-black theme is for black, also where there is no picture.
+            None if artist.picture.is_some() || !self.settings.backdrop() => div().into_any_element(),
+            None => {
+                let hue = hue_of(&artist.name);
+                let (near, far) = if dark { (0.30, 0.16) } else { (0.84, 0.72) };
+                div()
+                    .absolute()
+                    .inset_0()
+                    .rounded_t(corner)
+                    .bg(linear_gradient(
+                        120.,
+                        linear_color_stop(hsla(hue, 0.45, near, 1.), 0.),
+                        linear_color_stop(hsla((hue + 0.08) % 1., 0.50, far, 1.), 1.),
+                    ))
+                    .into_any_element()
+            }
+        };
+        let banner = div()
+            .relative()
+            .flex_none()
+            .w_full()
+            .h(px(sizes.height))
+            .child(behind)
+            // The lower part goes over into the page.
+            .child(div().absolute().left_0().right_0().bottom_0().h(px(sizes.height * 0.7)).bg(linear_gradient(
+                180.,
+                linear_color_stop(p.surface.opacity(0.), 0.),
+                linear_color_stop(p.surface, 1.),
+            )))
+            .child(
+                div().absolute().top(px(24.)).left(px(24.)).rounded(px(20.)).bg(p.surface.opacity(0.35)).child(
+                    back_button(self.back_label(), cx.listener(|this, _, window, cx| this.step_back(window, cx))),
+                ),
+            )
             .child(
                 h_flex()
-                    .gap_6()
-                    .items_center()
-                    .child(cover(artist.picture.as_ref(), &artist.name, px(120.), px(60.)))
+                    .absolute()
+                    .left(px(32.))
+                    .right(px(32.))
+                    .bottom(px(20.))
+                    .gap(px(28.))
+                    .items_end()
+                    .child(cover(artist.picture.as_ref(), &artist.name, px(sizes.picture), px(sizes.picture / 2.)))
                     .child(
                         v_flex()
                             .flex_1()
                             .min_w_0()
-                            .gap_1()
-                            .child(headline_text(artist.name.clone()))
+                            .gap(px(10.))
+                            .pb(px(6.))
                             .child(
                                 div()
-                                    .text_sm()
-                                    .text_color(p.on_surface_variant)
-                                    .child(plural(artist.albums.len(), "album")),
-                            ),
+                                    .font_family(DISPLAY_FONT)
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_size(px(sizes.name))
+                                    .line_height(px(sizes.name + 4.))
+                                    .truncate()
+                                    .child(artist.name.clone()),
+                            )
+                            // The page's own text colour: the fainter one is too faint on a picture.
+                            .child(div().text_sm().child(artist::counts(albums.len(), songs.len(), secs)))
+                            .child(buttons),
                     ),
+            );
+
+        let about = self.biographies.of(name).map(|text| {
+            let open = self.about_open;
+            // The card is the pane less the page's padding and its own.
+            let more = artist::runs_over(text, self.pane.0 - 108., 3).then(|| {
+                div()
+                    .id("about-more")
+                    .text_sm()
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(p.primary)
+                    .cursor_pointer()
+                    .hover(|s| s.underline())
+                    .child(if open { "Less" } else { "More" })
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.about_open = !this.about_open;
+                        cx.notify();
+                    }))
+            });
+            v_flex()
+                .w_full()
+                .px(px(22.))
+                .py(px(18.))
+                .gap_1()
+                .rounded(px(20.))
+                .bg(p.surface_container_low)
+                .child(div().font_family(DISPLAY_FONT).text_lg().font_weight(FontWeight::MEDIUM).child("About"))
+                .child(
+                    div()
+                        .text_sm()
+                        .text_color(p.on_surface_variant)
+                        .when(!open, |text| text.line_clamp(3).text_ellipsis())
+                        .child(text.to_string()),
+                )
+                .children(more.map(|more| h_flex().child(more)))
+        });
+
+        let cards: Vec<_> = albums
+            .iter()
+            .take(MOST_ALBUMS)
+            .map(|&album| {
+                let (year, held) = (self.library.albums[album].year, self.library.albums[album].tracks.len());
+                let card = self.album_card_saying(album, artist::album_line(year, held), p, cx);
+                self.album_menu(card, album, cx)
+            })
+            .collect();
+        let rows: Vec<_> = songs
+            .iter()
+            .take(MOST_SONGS)
+            .enumerate()
+            .map(|(n, &song)| {
+                let queue = songs.clone();
+                let row = self
+                    .track_row(("artist-song", n), song, None, p)
+                    .on_click(cx.listener(move |this, _, window, cx| this.play(queue.clone(), n, window, cx)));
+                self.track_menu(row, song, cx)
+            })
+            .collect();
+        let note = |text: Option<String>| text.map(|text| div().px_1().text_sm().text_color(p.on_surface_variant).child(text));
+        let more_albums = note(artist::cut_note(cards.len(), albums.len(), "album", "The others are on the Albums page."));
+        let more_songs =
+            note(artist::cut_note(rows.len(), songs.len(), "song", "Play, Shuffle and Add to queue take all of them."));
+
+        ScrollPage { id: "artist", scroll: self.page_scroll.clone(), content: v_flex() }
+            .child(banner)
+            .child(
+                v_flex()
+                    .px_8()
+                    .pt_6()
+                    .pb_8()
+                    .gap_8()
+                    .children(about)
+                    .child(section(
+                        "Albums",
+                        v_flex()
+                            .w_full()
+                            .min_w_0()
+                            .gap_2()
+                            .child(
+                                h_flex()
+                                    .id("artist-albums")
+                                    .w_full()
+                                    .gap_2()
+                                    .track_scroll(&self.recent_scroll)
+                                    .overflow_x_scroll()
+                                    .children(cards),
+                            )
+                            .children(more_albums),
+                    ))
+                    .child(section("Songs", v_flex().children(rows).children(more_songs))),
             )
-            .child(h_flex().flex_wrap().gap_2().children(cards))
             .into_any_element()
     }
 
@@ -8407,11 +8729,14 @@ impl Shell {
                 .min_w_0()
                 .h_full()
                 .mr_3()
-                .rounded(px(24.))
+                .relative()
+                .rounded(PANEL_CORNER)
                 .bg(p.surface)
                 .overflow_hidden()
                 .children(self.notice_bar(p, cx))
-                .child(page),
+                .child(page)
+                .child(corner_cover(false, PANEL_CORNER, p.surface_container))
+                .child(corner_cover(true, PANEL_CORNER, p.surface_container)),
         )
     }
 
@@ -8569,6 +8894,9 @@ impl Render for Shell {
         let viewport = window.viewport_size();
         let below = if immersive { 12. } else { 96. };
         self.pane = (f32::from(viewport.width) - 100., f32::from(viewport.height) - 52. - below);
+        if !self.visualizer_open {
+            self.tend_banner(window, cx);
+        }
         if immersive != self.was_immersive {
             self.was_immersive = immersive;
             self.mode_epoch += 1;
@@ -8892,6 +9220,37 @@ impl RenderOnce for ScrollPage {
             .child(ScrollBounce::new((ElementId::from(self.id), "bounce"), &self.scroll, area))
             .child(Scrollbar::vertical(&self.scroll))
     }
+}
+
+/// How round the corners of the page's panel are.
+const PANEL_CORNER: Pixels = px(24.);
+
+/// What lies outside a rounded top corner of the page's panel, painted over
+/// the page. The panel clips what scrolls in it to a rectangle, not to its
+/// rounding, so a picture that reaches its edges, as an artist's banner
+/// does, would fill the corner square once it has scrolled past it.
+fn corner_cover(right: bool, radius: Pixels, colour: Hsla) -> impl IntoElement {
+    let cover = canvas(
+        |_, _, _| (),
+        move |bounds, _, window, _| {
+            let top = bounds.top();
+            let (edge, inward) = if right { (bounds.right(), -radius) } else { (bounds.left(), radius) };
+            // The corner's square, less the quarter circle the panel fills.
+            let mut shape = PathBuilder::fill();
+            shape.move_to(point(edge, top + radius));
+            shape.line_to(point(edge, top));
+            shape.line_to(point(edge + inward, top));
+            shape.arc_to(point(radius, radius), px(0.), false, right, point(edge, top + radius));
+            shape.close();
+            if let Ok(path) = shape.build() {
+                window.paint_path(path, colour);
+            }
+        },
+    )
+    .absolute()
+    .top_0()
+    .size(radius);
+    if right { cover.right_0() } else { cover.left_0() }
 }
 
 /// A page whose body is a virtual list that does its own scrolling.
@@ -9580,7 +9939,7 @@ mod tests {
     // Not `super::*`: GPUI has a `test` attribute of its own.
     use super::{
         Arc, Asked, AtomicU64, Dictionary, DictionaryChoice, DictionaryDownload, DictionaryRow, Duration, HashMap, HashSet, Library, Locator, LyricFit, LyricLine, PathBuf,
-        Place, PlaylistInfo, QUIET_ENERGY, ServerPlaylists, SourceArtist, Trail, View, point, px,
+        Biographies, Place, PlaylistInfo, QUIET_ENERGY, ServerPlaylists, SourceArtist, Trail, View, point, px,
         SourceConfig, Status, Thinned, Track, TrackKey, album_tracks, all_read, covers_in_use, dictionary_actions, dictionary_row,
         lyric_block,
         readings_of,
@@ -9588,6 +9947,30 @@ mod tests {
         artist_tracks, colour_pieces, drifted, held_tracks, mixed, no_rows_text, seek_redraw, server_playlist_detail, thin_out,
         unknown_tracks, wanted_pictures,
     };
+
+    #[test]
+    fn a_biography_is_kept_under_its_own_artist() {
+        let mut kept = Biographies::default();
+        assert!(kept.wanted("a"));
+        kept.asked("a");
+        assert!(!kept.wanted("a"), "not asked twice while the answer is on its way");
+        // The answer for "a" comes when another artist's page is open.
+        kept.answered("a", Ok(Some("A's".into())));
+        assert_eq!((kept.of("a"), kept.of("b")), (Some("A's"), None));
+        assert!(!kept.wanted("a"));
+        // A request that failed is not repeated until a page is opened again.
+        kept.asked("b");
+        kept.answered("b", Err("offline".into()));
+        assert!(!kept.wanted("b"));
+        kept.visit();
+        assert!(kept.wanted("b"));
+        // A server with nothing to say is not asked again at all.
+        kept.asked("c");
+        kept.answered("c", Ok(None));
+        kept.visit();
+        assert_eq!(kept.of("c"), None);
+        assert!(!kept.wanted("c") && !kept.wanted("a"));
+    }
 
     /// The search results for `query`, over `view`, scrolled down a little.
     fn searched(view: View, query: &str) -> Place {

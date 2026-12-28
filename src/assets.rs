@@ -23,6 +23,7 @@ gpui_kit::assets::icon_assets!(
         VolumeX,
         Gauge,
         ListStart,
+        ListPlus,
         Languages,
         ListMusic,
         Music,

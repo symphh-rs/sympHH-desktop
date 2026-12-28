@@ -57,6 +57,17 @@ pub fn runs_over(text: &str, width: f32, lines: usize) -> bool {
     needed > width * lines as f32
 }
 
+/// The most albums and songs the page lists. Someone credited on thousands,
+/// as "Various Artists" is, would otherwise make a page too heavy to scroll.
+pub const MOST_ALBUMS: usize = 60;
+pub const MOST_SONGS: usize = 200;
+
+/// The line under a list that does not show everything: how much it shows,
+/// and `rest`, which says where the others are. `None` when all is shown.
+pub fn cut_note(shown: usize, total: usize, noun: &str, rest: &str) -> Option<String> {
+    (shown < total).then(|| format!("Showing {shown} of {}. {rest}", plural(total, noun)))
+}
+
 /// The sizes of the banner at the top of the page.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Banner {
@@ -80,7 +91,7 @@ pub fn banner(pane_height: f32) -> Banner {
 
 #[cfg(test)]
 mod tests {
-    use super::{Banner, album_line, albums_newest_first, banner, counts, runs_over, songs};
+    use super::{Banner, album_line, albums_newest_first, banner, counts, cut_note, runs_over, songs};
     use crate::library::{Library, Locator, Track};
 
     fn track(album: &str, title: &str, year: Option<u32>) -> Track {
@@ -115,6 +126,13 @@ mod tests {
         assert_eq!(counts(1, 3, 7200), "1 album · 3 songs · 2 hr");
         assert_eq!(counts(1, 2, 20), "1 album · 2 songs · 1 min");
         assert_eq!(counts(1, 2, 0), "1 album · 2 songs");
+    }
+
+    #[test]
+    fn a_list_cut_short_says_so() {
+        let note = cut_note(200, 1234, "song", "Play takes them all.");
+        assert_eq!(note.as_deref(), Some("Showing 200 of 1,234 songs. Play takes them all."));
+        assert_eq!(cut_note(5, 5, "song", "Play takes them all."), None);
     }
 
     #[test]
