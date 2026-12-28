@@ -53,6 +53,7 @@ gpui_kit::assets::icon_assets!(
         LayoutDashboard,
         Headphones,
         Download,
+        Cog,
         Languages,
         ListMusic,
         Music,
@@ -67,6 +68,40 @@ gpui_kit::assets::icon_assets!(
     ]
 );
 
+/// The marks of those the About page thanks, by file name. Each is listed
+/// here to be bundled; where each came from is in `assets/credits/README.md`.
+macro_rules! credit_marks {
+    ($($name:literal),* $(,)?) => {
+        fn credit_mark(name: &str) -> Option<&'static [u8]> {
+            match name {
+                $($name => Some(include_bytes!(concat!("../assets/credits/", $name)).as_slice()),)*
+                _ => None,
+            }
+        }
+    };
+}
+
+credit_marks![
+    "apple-music.png",
+    "feishin.png",
+    "github.png",
+    "google-fonts.png",
+    "gpui-kit.png",
+    "gpui.png",
+    "jellyfin.png",
+    "lindera.png",
+    "lrclib.png",
+    "lucide.png",
+    "musicbrainz.png",
+    "mymemory.png",
+    "navidrome.png",
+    "ncs.png",
+    "rodio.png",
+    "rust.png",
+    "sudachidict.png",
+    "symfonium.png",
+];
+
 pub struct AppAssets;
 
 impl AssetSource for AppAssets {
@@ -74,6 +109,9 @@ impl AssetSource for AppAssets {
         // The app's own mark, drawn in one colour so the theme can tint it.
         if path == "icons/symphh.svg" {
             return Ok(Some(Cow::Borrowed(include_bytes!("../assets/icons/symphh.svg"))));
+        }
+        if let Some(name) = path.strip_prefix("credits/") {
+            return Ok(credit_mark(name).map(Cow::Borrowed));
         }
         if let Some(bytes) = MusicIcons.load(path)? {
             return Ok(Some(bytes));
