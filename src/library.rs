@@ -694,6 +694,35 @@ impl LyricsTiming {
         (song - self.delay) * self.speed
     }
 
+    /// The delay as the dialog shows it: "+0.3 s".
+    pub fn delay_label(self) -> String {
+        let sign = if self.delay > 0. { "+" } else if self.delay < 0. { "−" } else { "" };
+        format!("{sign}{:.1} s", self.delay.abs())
+    }
+
+    /// What the delay does, in a sentence.
+    pub fn delay_hint(self) -> String {
+        match self.delay {
+            delay if delay > 0. => format!("Lines come {delay:.1} s later."),
+            delay if delay < 0. => format!("Lines come {:.1} s earlier.", -delay),
+            _ => "Lines show at their own times.".into(),
+        }
+    }
+
+    /// The speed as the dialog shows it: "1.05×".
+    pub fn speed_label(self) -> String {
+        format!("{:.2}×", self.speed)
+    }
+
+    /// What the speed does, in a sentence.
+    pub fn speed_hint(self) -> &'static str {
+        match self.speed {
+            speed if speed > 1. => "Lines run faster, for a sped-up version.",
+            speed if speed < 1. => "Lines run slower, for a slowed version.",
+            _ => "The same speed as the song.",
+        }
+    }
+
     /// The same within what the dialog offers, on its steps of a tenth of a
     /// second and a hundredth of the speed. What is not a number, or would
     /// leave nothing to divide by, is put at rest: a file can say anything.
@@ -746,6 +775,25 @@ mod tests {
         assert!((wait(9., 0., 1., 2.) - 0.5).abs() < 1e-4);
         // Past the last line there is nothing to wait for.
         assert_eq!(until_next_lyric(&lines, 25., LyricsTiming::default(), 1.), None);
+    }
+
+    #[test]
+    fn a_timing_says_what_it_does() {
+        let said = |delay: f32, speed: f32| {
+            let timing = LyricsTiming { delay, speed };
+            (timing.delay_label(), timing.delay_hint(), timing.speed_label(), timing.speed_hint())
+        };
+        assert_eq!(
+            said(0., 1.),
+            ("0.0 s".into(), "Lines show at their own times.".into(), "1.00×".into(), "The same speed as the song.")
+        );
+        let (label, hint, speed, about) = said(0.3, 1.05);
+        assert_eq!((label.as_str(), hint.as_str()), ("+0.3 s", "Lines come 0.3 s later."));
+        assert_eq!((speed.as_str(), about), ("1.05×", "Lines run faster, for a sped-up version."));
+        // A real minus sign, as wide as the plus.
+        let (label, hint, speed, about) = said(-10., 0.5);
+        assert_eq!((label.as_str(), hint.as_str()), ("−10.0 s", "Lines come 10.0 s earlier."));
+        assert_eq!((speed.as_str(), about), ("0.50×", "Lines run slower, for a slowed version."));
     }
 
     #[test]
