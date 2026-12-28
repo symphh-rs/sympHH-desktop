@@ -84,6 +84,7 @@ fn read_track(source_id: &str, path: PathBuf) -> Track {
         sample_rate: None,
         gain_track: None,
         gain_album: None,
+        year: None,
     };
 
     match lofty::read_from_path(&path) {
@@ -112,6 +113,7 @@ fn read_track(source_id: &str, path: PathBuf) -> Track {
                 track.gain_track = gain(ItemKey::ReplayGainTrackGain);
                 track.gain_album = gain(ItemKey::ReplayGainAlbumGain);
                 track.number = tag.track().unwrap_or(0);
+                track.year = tag.date().map(|date| u32::from(date.year)).filter(|year| *year > 0);
                 track.disc = tag.disk().unwrap_or(1);
 
                 // Cache embedded art once per album.

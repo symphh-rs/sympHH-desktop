@@ -257,6 +257,7 @@ struct Item {
     media_sources: Vec<MediaSource>,
     /// The server's loudness correction for this track, in decibels.
     normalization_gain: Option<f32>,
+    production_year: Option<u32>,
 }
 
 #[derive(Deserialize)]
@@ -317,6 +318,7 @@ impl Item {
             sample_rate: audio.and_then(|a| a.sample_rate).filter(|r| *r > 0),
             gain_track: self.normalization_gain,
             gain_album: None,
+            year: self.production_year.filter(|year| *year > 0),
         }
     }
 }
@@ -351,6 +353,15 @@ mod tests {
             // A proxy set on this machine must not come between the two.
             agent: ureq::Agent::config_builder().proxy(None).build().into(),
         }
+    }
+
+    #[test]
+    fn an_item_has_its_production_year() {
+        let sent = br#"{"Items":[{"Id":"a","Name":"With","ProductionYear":2025},
+            {"Id":"b","Name":"Zero","ProductionYear":0},{"Id":"c","Name":"Without"}]}"#;
+        let years: Vec<Option<u32>> =
+            parse_items(sent).unwrap().into_iter().map(|item| item.into_track("src").year).collect();
+        assert_eq!(years, [Some(2025), None, None]);
     }
 
     #[test]

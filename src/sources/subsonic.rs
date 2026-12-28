@@ -472,6 +472,8 @@ struct Song {
     bit_depth: Option<u8>,
     sampling_rate: Option<u32>,
     replay_gain: Option<ReplayGain>,
+    /// Servers that do not know it send 0, or leave it out.
+    year: Option<u32>,
 }
 
 #[derive(Deserialize)]
@@ -510,6 +512,7 @@ impl Song {
             sample_rate: self.sampling_rate.filter(|r| *r > 0),
             gain_track: self.replay_gain.as_ref().and_then(|g| g.track_gain),
             gain_album: self.replay_gain.as_ref().and_then(|g| g.album_gain),
+            year: self.year.filter(|year| *year > 0),
         }
     }
 }
@@ -598,8 +601,8 @@ mod tests {
             {"id":"42","title":"Song","artist":"Art","album":"Alb","track":3,"discNumber":2,
              "duration":215,"created":"2024-03-01T12:00:00.000Z","coverArt":"al-7","isDir":false,
              "bitRate":1411,"suffix":"flac","bitDepth":16,"samplingRate":44100,
-             "replayGain":{"trackGain":-7.2,"albumGain":-6.1,"trackPeak":0.98}},
-            {"id":"43","title":""}
+             "replayGain":{"trackGain":-7.2,"albumGain":-6.1,"trackPeak":0.98},"year":2024},
+            {"id":"43","title":"","year":0}
         ]}}}"#;
         let songs = parse_response(json).unwrap().search_result3.unwrap().song;
         assert_eq!(songs.len(), 2);
@@ -614,8 +617,10 @@ mod tests {
         assert_eq!((t.bitrate, t.format.as_deref()), (Some(1411), Some("FLAC")));
         assert_eq!(t.quality(None).as_deref(), Some("FLAC / 16 bit / 1411 kbps / 44.1 kHz"));
         assert_eq!((t.gain_track, t.gain_album), (Some(-7.2), Some(-6.1)));
+        assert_eq!(t.year, Some(2024));
         let bare = it.next().unwrap().into_track("src");
         assert_eq!((bare.title.as_str(), bare.artist.as_str()), ("Untitled", "Unknown artist"));
+        assert_eq!(bare.year, None, "a year of 0 is no year");
     }
 
     #[test]

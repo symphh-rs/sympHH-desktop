@@ -9783,6 +9783,7 @@ mod tests {
             sample_rate: None,
             gain_track: None,
             gain_album: None,
+            year: None,
         }
     }
 
