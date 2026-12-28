@@ -30,7 +30,7 @@ use gpui_kit::*;
 use crate::backdrop::{self, Mood};
 use crate::dictionary::{self, Dictionary};
 use crate::drawing::{self, Motion};
-use crate::config::{self, Across, Collections, LyricPlace, Levelling, LyricsChoice, Playlist, Repeat, ColorStyle, LyricsSize, PlayerPanel, VisualLayout, Visualizer, Settings, SourceConfig, SourceKind, ThemeChoice};
+use crate::config::{self, Across, Collections, LyricPlace, Levelling, LyricsChoice, Playlist, Repeat, ColorStyle, LyricsSize, PlayerLayout, PlayerPanel, VisualLayout, Visualizer, Settings, SourceConfig, SourceKind, ThemeChoice};
 use crate::library::{Library, LyricLine, Locator, SourceArtist, Track, TrackKey, current_lyric, format_time, hue_of, lyric_move, next_lyric_at, parse_lyrics};
 use crate::media::{self, Media};
 use crate::material::{self, DISPLAY_FONT, Material as _, Palette, art};
@@ -951,6 +951,8 @@ pub struct Shell {
     backdrop_before: Option<std::sync::Arc<RenderImage>>,
     backdrop_since: std::time::Instant,
     backdrop_key: Option<(PathBuf, Mood)>,
+    /// The panel that Focus hides on the now-playing page, to bring it back.
+    last_panel: PlayerPanel,
     /// What the servers have said about artists.
     biographies: Biographies,
     /// The open artist's biography is shown whole.
@@ -1219,6 +1221,8 @@ impl Shell {
             }
         };
 
+        let last_panel =
+            if settings.player_panel == PlayerPanel::Lyrics { PlayerPanel::Lyrics } else { PlayerPanel::Queue };
         let mut this = Self {
             view: View::Home,
             trail: Trail::default(),
@@ -1275,6 +1279,7 @@ impl Shell {
             backdrop_before: None,
             backdrop_since: std::time::Instant::now(),
             backdrop_key: None,
+            last_panel,
             biographies: Biographies::default(),
             about_open: false,
             banner: None,
@@ -4005,6 +4010,16 @@ impl Shell {
         }
     }
 
+    /// Put this beside the player on the now-playing page, or nothing.
+    fn show_panel(&mut self, panel: PlayerPanel, cx: &mut Context<Self>) {
+        if matches!(panel, PlayerPanel::Queue | PlayerPanel::Lyrics) {
+            self.last_panel = panel;
+        }
+        self.settings.player_panel = panel;
+        self.save_settings();
+        cx.notify();
+    }
+
     /// Open the visualiser over the whole window, and go fullscreen.
     fn open_visualizer(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.current().is_none() {
@@ -4859,17 +4874,28 @@ impl Shell {
         let album = View::Album { artist: track.album_artist.clone(), title: track.album.clone() };
         let artist = View::Artist(track.album_artist.clone());
         let secs = track.secs;
-        // The player side grows with the window: about 42% of the pane beside a
-        // panel, all of it in Focus mode. The cover is as large as fits with the
-        // header above it and the text and controls below.
-        let (pane_w, pane_h) = self.pane;
-        let side = if panel == PlayerPanel::None { pane_w } else { (pane_w * 0.42).clamp(384., 760.) };
-        // Below the cover: text 84, seek 44, controls 56, volume and speed 40,
-        // four 16 gaps, 24 padding = 312. Reserving 360 keeps a clear margin
-        // under the controls in every mode.
-        let art = (side - 64.).min(pane_h - 72. - 360.).clamp(200., 640.);
-        let source = self.source(&track.source_id).map(|s| s.label());
+        // The cover on top or on the left, as the user chose; how large each
+        // part is for this pane is worked out in `now_playing`.
+        let layout = self.settings.player_layout;
+        let stacked = crate::now_playing::stacked(self.pane, panel == PlayerPanel::None);
+        let (art, tight) = match layout {
+            PlayerLayout::Stacked => (stacked.art, stacked.tight),
+            PlayerLayout::Beside => (crate::now_playing::beside(self.pane).art, false),
+        };
+        // Artist and album on one line, and a smaller play button: where
+        // height is short, and beside the cover, where it would be wasted.
+        let compact = tight || layout == PlayerLayout::Beside;
+        let source =
+            self.source(&track.source_id).map(|s| (s.label(), matches!(s.kind, SourceKind::Local { .. })));
         let epoch = self.mode_epoch;
+        // A button of the panel switcher: an icon, with its name beside it
+        // when names are on, and as a tooltip when they are not.
+        let names = self.settings.player_names;
+        let switch = |id: &'static str, icon: Lucide, name: &'static str, chosen: bool| {
+            let button = Button::new(id).rounded(ButtonRounded::Size(px(18.))).h(px(36.)).icon(Icon::new(icon));
+            let button = if chosen { button.primary() } else { button.ghost() };
+            if names { button.px_3().label(name) } else { button.w(px(44.)).tooltip(name) }
+        };
         let tonal = |id: &'static str, icon: Lucide, tip: &'static str| {
             Button::new(id)
                 .rounded(ButtonRounded::Size(px(22.)))
@@ -4897,33 +4923,58 @@ impl Shell {
             )
             .child(
                 h_flex()
-                    .gap_4()
+                    .gap_3()
                     .items_center()
-                    .child(segmented(
-                        "player-panel",
-                        &["Queue", "Lyrics", "Visualiser", "Focus"],
-                        match panel {
-                            PlayerPanel::Queue => 0,
-                            PlayerPanel::Lyrics => 1,
-                            // Visualiser is a full view, never the selected panel.
-                            PlayerPanel::Visual => 0,
-                            PlayerPanel::None => 3,
-                        },
-                        cx.listener(|this, picked: &Vec<usize>, window, cx| {
-                            if picked.first() == Some(&2) {
-                                this.open_visualizer(window, cx);
-                                return;
-                            }
-                            this.settings.player_panel = match picked.first() {
-                                Some(1) => PlayerPanel::Lyrics,
-                                Some(3) => PlayerPanel::None,
-                                _ => PlayerPanel::Queue,
+                    .when_some(source, |d, (label, local)| {
+                        d.child(
+                            h_flex()
+                                .gap_1p5()
+                                .items_center()
+                                .text_xs()
+                                .text_color(p.on_surface_variant)
+                                .child(Icon::new(if local { Lucide::HardDrive } else { Lucide::Server }).small())
+                                .child(label),
+                        )
+                    })
+                    // One track for what can sit beside the player. The one
+                    // that does is filled; the visualiser is a view of its
+                    // own, so it never is.
+                    .child(
+                        h_flex()
+                            .p_1()
+                            .gap_0p5()
+                            .rounded(px(22.))
+                            .bg(p.surface_container_high)
+                            .child(switch("panel-queue", Lucide::ListMusic, "Queue", panel == PlayerPanel::Queue).on_click(
+                                cx.listener(|this, _, _, cx| this.show_panel(PlayerPanel::Queue, cx)),
+                            ))
+                            .child(
+                                switch("panel-lyrics", Lucide::TextQuote, "Lyrics", panel == PlayerPanel::Lyrics).on_click(
+                                    cx.listener(|this, _, _, cx| this.show_panel(PlayerPanel::Lyrics, cx)),
+                                ),
+                            )
+                            .child(switch("panel-visualiser", Lucide::AudioLines, "Visualiser", false).on_click(
+                                cx.listener(|this, _, window, cx| this.open_visualizer(window, cx)),
+                            )),
+                    )
+                    // Focus is no fourth panel: it hides the one there is,
+                    // and pressing it again brings that one back.
+                    .child(
+                        tonal(
+                            "panel-focus",
+                            if panel == PlayerPanel::None { Lucide::Minimize2 } else { Lucide::Maximize2 },
+                            if panel == PlayerPanel::None { "Leave Focus" } else { "Focus" },
+                        )
+                        .selected(panel == PlayerPanel::None)
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            let to = if this.settings.player_panel == PlayerPanel::None {
+                                this.last_panel
+                            } else {
+                                PlayerPanel::None
                             };
-                            this.save_settings();
-                            cx.notify();
-                        }),
-                    ))
-                    .when_some(source, |d, label| d.child(chip(label, p))),
+                            this.show_panel(to, cx);
+                        })),
+                    ),
             );
 
         // Volume and speed sit under the transport as two small pills. Each
@@ -4969,177 +5020,143 @@ impl Shell {
         let reveal = |group: &'static str, slider: Slider| {
             (open == Some(group)).then(|| div().w(px(120.)).mx(px(6.)).child(slider))
         };
-        let extras = h_flex()
-            .w(px(art))
-            .justify_between()
-            .items_center()
+        let volume_pill = pill("page-volume")
             .child(
-                pill("page-volume")
-                    .child(
-                        icon_button(
-                            "page-mute",
-                            if volume <= 0. { Lucide::VolumeX } else { Lucide::Volume2 },
-                            if self.muted.is_some() { "Unmute" } else { "Mute" },
-                        )
-                        .on_click(cx.listener(|this, _, window, cx| this.toggle_mute(window, cx))),
-                    )
-                    .child(value(if self.muted.is_some() {
-                        "Muted".to_string()
-                    } else {
-                        format!("{:.0}%", volume * 100.)
-                    }))
-                    .children(reveal("page-volume", Slider::new(&self.volume).accessibility_label("Volume"))),
+                icon_button(
+                    "page-mute",
+                    if volume <= 0. { Lucide::VolumeX } else { Lucide::Volume2 },
+                    if self.muted.is_some() { "Unmute" } else { "Mute" },
+                )
+                .on_click(cx.listener(|this, _, window, cx| this.toggle_mute(window, cx))),
             )
+            .child(value(if self.muted.is_some() { "Muted".to_string() } else { format!("{:.0}%", volume * 100.) }))
+            .children(reveal("page-volume", Slider::new(&self.volume).accessibility_label("Volume")));
+        // Mirrored, so this one opens towards the middle too.
+        let speed_pill = pill("page-speed")
+            .children(reveal("page-speed", Slider::new(&self.speed_slider).accessibility_label("Speed")))
+            .child(value(format!("{speed:.2}×")))
             .child(
-                // Mirrored, so this one opens towards the middle too.
-                pill("page-speed")
-                    .children(reveal("page-speed", Slider::new(&self.speed_slider).accessibility_label("Speed")))
-                    .child(value(format!("{speed:.2}×")))
-                    .child(
-                        icon_button("page-speed-step", Lucide::Gauge, "Next speed preset")
-                            .selected((speed - 1.).abs() > 0.001)
-                            .on_click(cx.listener(|this, _, window, cx| this.step_speed(window, cx))),
-                    ),
+                icon_button("page-speed-step", Lucide::Gauge, "Next speed preset")
+                    .selected((speed - 1.).abs() > 0.001)
+                    .on_click(cx.listener(|this, _, window, cx| this.step_speed(window, cx))),
             );
 
-        let player = v_flex()
-            .w(px(side))
-            .flex_none()
-            .h_full()
-            .px_8()
-            .pb_6()
-            .gap_4()
+        let title = h_flex()
+            .gap_3()
             .items_center()
-            .justify_center()
-            .child(cover(track.cover.as_ref(), &track.album, px(art), px(28.)))
             .child(
-                v_flex()
-                    .w(px(art))
-                    .gap_1()
-                    .child(
-                        h_flex()
-                            .gap_3()
-                            .items_center()
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .font_family(DISPLAY_FONT)
-                                    .text_size(px(26.))
-                                    .line_height(px(32.))
-                                    .truncate()
-                                    .child(track.title.clone()),
-                            )
-                            .child({
-                                let (key, liked) = (track.key(), self.is_liked(&track.key()));
-                                icon_button("page-like", IconName::Heart, if liked { "Unlike" } else { "Like" })
-                                    .selected(liked)
-                                    .on_click(cx.listener(move |this, _, _, cx| this.toggle_like(key.clone(), cx)))
-                            }),
-                    )
-                    .child(
-                        div()
-                            .id("player-artist")
-                            .text_color(p.primary)
-                            .truncate()
-                            .cursor_pointer()
-                            .hover(|s| s.underline())
-                            .on_click(cx.listener(move |this, _, window, cx| this.go(artist.clone(), window, cx)))
-                            .child(track.artist.clone()),
-                    )
-                    .child(
-                        div()
-                            .id("player-album")
-                            .text_sm()
-                            .text_color(p.on_surface_variant)
-                            .truncate()
-                            .cursor_pointer()
-                            .hover(|s| s.underline())
-                            .on_click(cx.listener(move |this, _, window, cx| this.go(album.clone(), window, cx)))
-                            .child(track.album.clone()),
-                    ),
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .font_family(DISPLAY_FONT)
+                    .text_size(px(26.))
+                    .line_height(px(32.))
+                    .truncate()
+                    .child(track.title.clone()),
+            )
+            .child({
+                let (key, liked) = (track.key(), self.is_liked(&track.key()));
+                icon_button("page-like", IconName::Heart, if liked { "Unlike" } else { "Like" })
+                    .selected(liked)
+                    .on_click(cx.listener(move |this, _, _, cx| this.toggle_like(key.clone(), cx)))
+            });
+        let by = div()
+            .id("player-artist")
+            .min_w_0()
+            .text_color(p.primary)
+            .truncate()
+            .cursor_pointer()
+            .hover(|s| s.underline())
+            .on_click(cx.listener(move |this, _, window, cx| this.go(artist.clone(), window, cx)))
+            .child(track.artist.clone());
+        let on = div()
+            .id("player-album")
+            .min_w_0()
+            .text_sm()
+            .text_color(p.on_surface_variant)
+            .truncate()
+            .cursor_pointer()
+            .hover(|s| s.underline())
+            .on_click(cx.listener(move |this, _, window, cx| this.go(album.clone(), window, cx)))
+            .child(track.album.clone());
+        let names = if compact {
+            // One line: each is cut where it must be, the album first.
+            h_flex()
+                .w_full()
+                .min_w_0()
+                .gap_2()
+                .items_center()
+                .child(by.flex_shrink_0().max_w(relative(0.6)))
+                .child(div().flex_none().text_sm().text_color(p.on_surface_variant).child("·"))
+                .child(on.flex_1())
+        } else {
+            v_flex().gap_1().child(by).child(on)
+        };
+        let time = |text: String| div().flex_none().text_xs().text_color(p.on_surface_variant).child(text);
+        let elapsed = time(if self.loading { "Loading…".to_string() } else { format_time(self.elapsed) });
+        let total = time(if secs == 0 { "–".to_string() } else { format_time(secs) });
+        // The play button: a fixed slot, a rounded square when paused, a wide
+        // pill while playing. Smaller where the page is compact.
+        let (slot, tall, paused) = if compact { (72., 48., 52.) } else { (88., 56., 60.) };
+        let transport = h_flex()
+            .flex_none()
+            .justify_center()
+            .items_center()
+            .gap_2()
+            .child(
+                icon_button("page-shuffle", Lucide::Shuffle, "Shuffle").selected(self.shuffle).on_click(cx.listener(
+                    |this, _, _, cx| {
+                        this.toggle_shuffle(cx);
+                    },
+                )),
             )
             .child(
-                v_flex().w(px(art)).child(seek).child(
-                    h_flex()
-                        .justify_between()
-                        .text_xs()
-                        .text_color(p.on_surface_variant)
-                        .child(if self.loading { "Loading…".to_string() } else { format_time(self.elapsed) })
-                        .child(if secs == 0 { "–".to_string() } else { format_time(secs) }),
+                tonal("page-previous", Lucide::SkipBack, "Previous")
+                    .on_click(cx.listener(|this, _, window, cx| this.previous(window, cx))),
+            )
+            .child(
+                h_flex().w(px(slot)).flex_none().justify_center().child(
+                    Button::new("page-play")
+                        .primary()
+                        .large()
+                        .rounded(ButtonRounded::Size(if self.playing { px(tall / 2.) } else { px(18.) }))
+                        .w(if self.playing { px(slot) } else { px(paused) })
+                        .h(px(tall))
+                        .icon(Icon::new(if self.playing { IconName::Pause } else { IconName::Play }))
+                        .tooltip(if self.playing { "Pause" } else { "Play" })
+                        .disabled(self.loading)
+                        .on_click(cx.listener(|this, _, window, cx| this.toggle_play(window, cx))),
                 ),
             )
             .child(
-                h_flex()
-                    .w(px(art))
-                    .justify_center()
-                    .items_center()
-                    .gap_2()
-                    .child(
-                        icon_button("page-shuffle", Lucide::Shuffle, "Shuffle")
-                            .selected(self.shuffle)
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.toggle_shuffle(cx);
-                            })),
-                    )
-                    .child(
-                        tonal("page-previous", Lucide::SkipBack, "Previous")
-                            .on_click(cx.listener(|this, _, window, cx| this.previous(window, cx))),
-                    )
-                    .child(
-                        // A fixed slot: rounded square when paused, a wide pill while playing.
-                        h_flex().w(px(88.)).flex_none().justify_center().child(
-                            Button::new("page-play")
-                                .primary()
-                                .large()
-                                .rounded(ButtonRounded::Size(if self.playing { px(28.) } else { px(18.) }))
-                                .w(if self.playing { px(88.) } else { px(60.) })
-                                .h(px(56.))
-                                .icon(Icon::new(if self.playing { IconName::Pause } else { IconName::Play }))
-                                .tooltip(if self.playing { "Pause" } else { "Play" })
-                                .disabled(self.loading)
-                                .on_click(cx.listener(|this, _, window, cx| this.toggle_play(window, cx))),
-                        ),
-                    )
-                    .child(
-                        tonal("page-next", Lucide::SkipForward, "Next")
-                            .on_click(cx.listener(|this, _, window, cx| this.next(false, window, cx))),
-                    )
-                    .child(
-                        icon_button(
-                            "page-repeat",
-                            if self.settings.playback.repeat == Repeat::One { Lucide::Repeat1 } else { Lucide::Repeat },
-                            match self.settings.playback.repeat {
-                                Repeat::Off => "Repeat is off",
-                                Repeat::All => "Repeating the queue",
-                                Repeat::One => "Repeating this track",
-                            },
-                        )
-                            .selected(self.settings.playback.repeat != Repeat::Off)
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.cycle_repeat(cx);
-                            })),
-                    ),
+                tonal("page-next", Lucide::SkipForward, "Next")
+                    .on_click(cx.listener(|this, _, window, cx| this.next(false, window, cx))),
             )
-            .child(extras);
-        // Entering the page, the player rises from where the bottom bar was.
-        let player = if self.mode_animates {
-            player
-                .with_animation(
-                    ("player-rise", epoch),
-                    Animation::new(Duration::from_millis(320)).with_easing(ease_out_quint()),
-                    |player, t| player.opacity(t).pt(px((1. - t) * 120.)),
+            .child(
+                icon_button(
+                    "page-repeat",
+                    if self.settings.playback.repeat == Repeat::One { Lucide::Repeat1 } else { Lucide::Repeat },
+                    match self.settings.playback.repeat {
+                        Repeat::Off => "Repeat is off",
+                        Repeat::All => "Repeating the queue",
+                        Repeat::One => "Repeating this track",
+                    },
                 )
-                .into_any_element()
-        } else {
-            player.into_any_element()
-        };
-        let beside = matches!(panel, PlayerPanel::Queue | PlayerPanel::Lyrics).then(|| {
-            let side = div()
-                .flex_1()
-                .min_w_0()
-                .h_full()
-                .child(self.side_pane.clone().cached(StyleRefinement::default().size_full()));
+                .selected(self.settings.playback.repeat != Repeat::Off)
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.cycle_repeat(cx);
+                })),
+            );
+        // The queue or the lyrics, which fade in as the page opens.
+        let panel_pane = matches!(panel, PlayerPanel::Queue | PlayerPanel::Lyrics).then(|| {
+            let side = div().flex_1().child(self.side_pane.clone().cached(StyleRefinement::default().size_full()));
+            // Beside the player it has the height, under the controls the width.
+            let side = match layout {
+                PlayerLayout::Stacked => side.min_w_0().h_full(),
+                // Its own padding is taken back, so that its heading and rows
+                // line up with the name and the controls above them.
+                PlayerLayout::Beside => side.min_h_0().ml(px(-32.)).mr(px(-20.)),
+            };
             if self.mode_animates {
                 side.with_animation(
                     ("panel-fade", epoch),
@@ -5151,15 +5168,95 @@ impl Shell {
                 side.into_any_element()
             }
         });
+        // Entering the page, the player rises from where the bottom bar was.
+        let rising = |player: Div| {
+            if self.mode_animates {
+                player
+                    .with_animation(
+                        ("player-rise", epoch),
+                        Animation::new(Duration::from_millis(320)).with_easing(ease_out_quint()),
+                        |player, t| player.opacity(t).pt(px((1. - t) * 120.)),
+                    )
+                    .into_any_element()
+            } else {
+                player.into_any_element()
+            }
+        };
 
-        v_flex()
-            .flex_1()
-            .min_h_0()
-            .w_full()
-            .min_w_0()
-            .child(header)
-            .child(h_flex().flex_1().min_h_0().w_full().min_w_0().child(player).children(beside))
-            .into_any_element()
+        let body = match layout {
+            PlayerLayout::Stacked => {
+                // Roomy: the times under the seek bar, and volume and speed
+                // in a row of their own at the bottom. Tight: volume and
+                // speed between the times, and no such row. The rows may be
+                // wider than a small cover; they stay centred under it.
+                let (under_seek, last_row) = if tight {
+                    let row = h_flex()
+                        .min_w(px(art))
+                        .items_center()
+                        .gap_1()
+                        .child(elapsed)
+                        .child(volume_pill)
+                        .child(div().flex_1())
+                        .child(speed_pill)
+                        .child(total);
+                    (row, None)
+                } else {
+                    let pills =
+                        h_flex().w(px(art)).justify_between().items_center().child(volume_pill).child(speed_pill);
+                    (h_flex().w(px(art)).justify_between().child(elapsed).child(total), Some(pills))
+                };
+                let player = v_flex()
+                    .w(px(stacked.side))
+                    .flex_none()
+                    .h_full()
+                    .px_8()
+                    .pb_6()
+                    .gap(if tight { px(12.) } else { px(16.) })
+                    .items_center()
+                    .justify_center()
+                    .child(cover(track.cover.as_ref(), &track.album, px(art), px(28.)))
+                    .child(v_flex().w(px(art)).gap_1().child(title).child(names))
+                    .child(v_flex().items_center().child(div().w(px(art)).child(seek)).child(under_seek))
+                    .child(transport.w(px(art)))
+                    .children(last_row);
+                h_flex().flex_1().min_h_0().w_full().min_w_0().child(rising(player)).children(panel_pane)
+            }
+            PlayerLayout::Beside => {
+                // With no panel under them, the name and the controls stand
+                // in the middle of the cover's height.
+                let alone = panel_pane.is_none();
+                let rest = v_flex()
+                    .flex_1()
+                    .min_w_0()
+                    .h_full()
+                    .gap_3()
+                    .when(alone, |rest| rest.justify_center())
+                    .child(v_flex().gap_1().child(title).child(names))
+                    .child(
+                        v_flex().child(seek).child(h_flex().justify_between().child(elapsed).child(total)),
+                    )
+                    .child(
+                        h_flex()
+                            .justify_between()
+                            .items_center()
+                            .gap_2()
+                            .child(transport)
+                            .child(h_flex().gap_1().child(volume_pill).child(speed_pill)),
+                    )
+                    .children(panel_pane);
+                let player = h_flex()
+                    .size_full()
+                    .px_6()
+                    .pb_6()
+                    .gap(px(28.))
+                    .items_center()
+                    .child(cover(track.cover.as_ref(), &track.album, px(art), px(28.)))
+                    .child(rest);
+                h_flex().flex_1().min_h_0().w_full().min_w_0().child(rising(player))
+            }
+        };
+
+        v_flex().flex_1().min_h_0().w_full().min_w_0().child(header).child(body).into_any_element()
     }
 
     /// The queue or the lyrics, beside the player on the now-playing page.
@@ -6845,6 +6942,34 @@ impl Shell {
                             p,
                         )
                     }))
+                    .child(setting_row(
+                        "Now-playing layout",
+                        "Where the cover is on the page of the playing song.",
+                        segmented(
+                            "player-layout",
+                            &["Cover on top", "Cover on the left"],
+                            if self.settings.player_layout == PlayerLayout::Beside { 1 } else { 0 },
+                            cx.listener(|this, picked: &Vec<usize>, _, cx| {
+                                this.settings.player_layout =
+                                    if picked.first() == Some(&1) { PlayerLayout::Beside } else { PlayerLayout::Stacked };
+                                this.save_settings();
+                                cx.notify();
+                            }),
+                        ),
+                        p,
+                    ))
+                    .child(setting_row(
+                        "Names on the now-playing buttons",
+                        "Show Queue, Lyrics and Visualiser as words beside their icons.",
+                        Switch::new("player-names").checked(self.settings.player_names).on_click(cx.listener(
+                            |this, on: &bool, _, cx| {
+                                this.settings.player_names = *on;
+                                this.save_settings();
+                                cx.notify();
+                            },
+                        )),
+                        p,
+                    ))
                     .child(setting_row(
                         "Colour from cover art",
                         "Tint the app to match the playing album. Off uses the palette below.",

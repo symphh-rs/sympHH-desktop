@@ -35,7 +35,7 @@ pub fn stacked((width, height): (f32, f32), alone: bool) -> Stacked {
     /// The cover the roomy arrangement must manage, or the tight one is
     /// used; and the largest the tight one makes it, so that the two meet
     /// at one size and the cover does not jump as the window is dragged.
-    const ENOUGH: f32 = 360.;
+    const ENOUGH: f32 = 300.;
     // About 42% of the pane beside a panel, all of it alone.
     let side = if alone { width } else { (width * 0.42).clamp(384., 760.) };
     let tight = height - ROOMY < ENOUGH;
@@ -68,9 +68,12 @@ mod tests {
         // A window with room is as it always was.
         let roomy = stacked((1180., 800.), false);
         assert_eq!((roomy.art, roomy.tight), (368., false));
+        // So is the window the app opens in: 1200 by 800 leaves a pane 736 high.
+        let opened = stacked((1100., 736.), false);
+        assert_eq!((opened.art, opened.tight), (304., false));
         // Where the two meet, the cover is the same size.
-        assert_eq!((stacked((1180., 792.), false).art, stacked((1180., 792.), false).tight), (360., false));
-        assert_eq!((stacked((1180., 791.), false).art, stacked((1180., 791.), false).tight), (360., true));
+        assert_eq!((stacked((1180., 732.), false).art, stacked((1180., 732.), false).tight), (300., false));
+        assert_eq!((stacked((1180., 731.), false).art, stacked((1180., 731.), false).tight), (300., true));
         let sizes: Vec<f32> = (500..=900).map(|height| stacked((1180., height as f32), false).art).collect();
         for pair in sizes.windows(2) {
             assert!(pair[1] >= pair[0] && pair[1] - pair[0] <= 1., "{pair:?}");
