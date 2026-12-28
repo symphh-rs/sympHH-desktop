@@ -778,8 +778,6 @@ impl Player {
     }
 
     /// What is known just now about the sound on its way out.
-    // The Audio info panel shows it (a later task).
-    #[allow(dead_code)]
     pub fn snapshot(&self) -> Snapshot {
         if self.moved.swap(false, Ordering::Relaxed) {
             self.output.borrow_mut().device = device_name(cpal::default_host().default_output_device().as_ref());
@@ -793,8 +791,6 @@ impl Player {
     }
 
     /// The sounding song's own sample rate, before it is converted.
-    // The song's quality line shows it (a later task).
-    #[allow(dead_code)]
     pub fn song_rate(&self) -> Option<u32> {
         let (_, layout, _) = self.sounding()?;
         layout.get().map(|(rate, _)| rate)
