@@ -649,6 +649,58 @@ pub fn next_lyric_at(lines: &[LyricLine], position: f32) -> Option<f32> {
     lines.iter().filter_map(|l| l.at).find(|at| *at > position)
 }
 
+/// How the timed lyrics on screen are moved to fit the song: every line
+/// `delay` seconds later, and the lyrics run at `speed` times their own
+/// pace, for ones timed to a faster or slower version. A line stamped `at`
+/// is sung at `at / speed + delay`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct LyricsTiming {
+    pub delay: f32,
+    pub speed: f32,
+}
+
+impl Default for LyricsTiming {
+    fn default() -> Self {
+        Self { delay: 0., speed: 1. }
+    }
+}
+
+impl LyricsTiming {
+    /// The furthest lines are moved either way, in seconds.
+    pub const DELAY_MOST: f32 = 10.;
+    pub const SPEED_LEAST: f32 = 0.5;
+    pub const SPEED_MOST: f32 = 1.5;
+
+    /// Whether the lyrics are moved at all.
+    pub fn is_set(self) -> bool {
+        self != Self::default()
+    }
+
+    /// When in the song a line stamped `at` is sung. Never before it starts.
+    pub fn in_song(self, at: f32) -> f32 {
+        (at / self.speed + self.delay).max(0.)
+    }
+
+    /// What the lyrics stamp the moment `song` seconds into the song.
+    pub fn in_lyrics(self, song: f32) -> f32 {
+        (song - self.delay) * self.speed
+    }
+
+    /// The same within what the dialog offers, on its steps of a tenth of a
+    /// second and a hundredth of the speed. What is not a number, or would
+    /// leave nothing to divide by, is put at rest: a file can say anything.
+    pub fn tidied(self) -> Self {
+        let delay = if self.delay.is_nan() { 0. } else { self.delay.clamp(-Self::DELAY_MOST, Self::DELAY_MOST) };
+        let speed = if self.speed.is_nan() || self.speed == 0. {
+            1.
+        } else {
+            self.speed.clamp(Self::SPEED_LEAST, Self::SPEED_MOST)
+        };
+        // Whole tenths and hundredths, with no trace of the sums that got there.
+        Self { delay: (delay * 10.).round() / 10. + 0., speed: (speed * 100.).round() / 100. }
+    }
+}
+
 pub fn format_time(secs: u32) -> String {
     if secs >= 3600 {
         format!("{}:{:02}:{:02}", secs / 3600, secs / 60 % 60, secs % 60)
@@ -669,6 +721,55 @@ pub fn hue_of(name: &str) -> f32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn lyrics_at_rest_are_where_they_are_stamped() {
+        let rest = LyricsTiming::default();
+        assert!(!rest.is_set());
+        assert_eq!((rest.in_song(42.5), rest.in_lyrics(42.5)), (42.5, 42.5));
+    }
+
+    #[test]
+    fn a_delay_moves_every_line_later() {
+        let late = LyricsTiming { delay: 0.3, speed: 1. };
+        assert!(late.is_set());
+        assert!((late.in_song(10.) - 10.3).abs() < 1e-4);
+        // The song at 10.3 is singing what is stamped 10.
+        assert!((late.in_lyrics(10.3) - 10.).abs() < 1e-4);
+        // Earlier, and never before the song starts.
+        let early = LyricsTiming { delay: -2., speed: 1. };
+        assert_eq!(early.in_song(5.), 3.);
+        assert_eq!(early.in_song(1.), 0.);
+    }
+
+    #[test]
+    fn a_speed_fits_lyrics_timed_to_a_faster_or_slower_song() {
+        // Lyrics that run a tenth fast: what they stamp 110 is sung at 100.
+        let fast = LyricsTiming { delay: 0., speed: 1.1 };
+        assert!(fast.is_set());
+        assert!((fast.in_song(110.) - 100.).abs() < 1e-3);
+        let both = LyricsTiming { delay: 1.5, speed: 0.8 };
+        assert!((both.in_song(80.) - 101.5).abs() < 1e-3);
+        for at in [0.5, 12., 200.] {
+            assert!((both.in_lyrics(both.in_song(at)) - at).abs() < 1e-3, "{at}");
+        }
+    }
+
+    #[test]
+    fn a_timing_from_a_file_is_brought_into_range() {
+        let tidy = |delay: f32, speed: f32| LyricsTiming { delay, speed }.tidied();
+        // Nothing to divide by, or not a number: at rest.
+        assert_eq!(tidy(0., 0.).speed, 1.);
+        assert_eq!(tidy(f32::NAN, f32::NAN), LyricsTiming::default());
+        assert_eq!(tidy(f32::INFINITY, -3.), LyricsTiming { delay: 10., speed: 0.5 });
+        assert_eq!(tidy(-40., 9.), LyricsTiming { delay: -10., speed: 1.5 });
+        // To the steps the dialog moves in, so that a value shows as it is kept.
+        let stepped = tidy(0.26, 1.014);
+        assert!((stepped.delay - 0.3).abs() < 1e-5 && (stepped.speed - 1.01).abs() < 1e-5, "{stepped:?}");
+        // A hair off rest, as sums of tenths are, is rest.
+        assert!(!tidy(0.1 + 0.2 - 0.3, 1.).is_set());
+    }
+
 
     #[test]
     fn lyrics_rest_at_the_top_until_the_first_line() {
