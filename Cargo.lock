@@ -7283,6 +7283,7 @@ dependencies = [
  "unicode-normalization",
  "ureq",
  "windows-registry 0.6.1",
+ "zbus 5.19.0",
  "zip",
 ]
 
