@@ -25,7 +25,8 @@ impl Held {
 pub const RELEASE: f32 = 0.2;
 
 /// A source turned down, one gain for all its channels, only where it would
-/// go over full volume.
+/// go over full volume. It comes after the resampler, whose overshoots it
+/// catches, and before the deck's fade, which it would undo.
 pub struct Limit<S> {
     source: S,
     held: Arc<Held>,

@@ -1,8 +1,8 @@
 //! Audio output and processing.
 //!
 //! Sound goes decoder → `Dsp` (levelling, equaliser, mono, balance) →
-//! `Resample` (to the output's rate) → `Faded` (the deck's fade) → `Limit`
-//! (nothing over full volume) → `Tap` (copy for the visualiser) → one of two
+//! `Resample` (to the output's rate) → `Limit` (nothing over full volume) →
+//! `Faded` (the deck's fade) → `Tap` (copy for the visualiser) → one of two
 //! decks → the output device.
 //! Two decks let one track fade out while the next fades in. The device
 //! stream lives on its own thread (it is not `Send` on every platform); the
@@ -336,7 +336,9 @@ impl<S: rodio::Source> rodio::Source for Dsp<S> {
 }
 
 /// Applies the deck's fade to a source. It comes after the resampler, which
-/// reads ahead: a fade put before it would be heard late.
+/// reads ahead: a fade put before it would be heard late. It comes after the
+/// limiter too, which would undo part of a loud song's fade, and let two loud
+/// songs in a crossfade add up to more than full volume.
 struct Faded<S> {
     source: S,
     fade: Arc<Fade>,
@@ -677,9 +679,9 @@ impl Player {
         let processed = Dsp::new(audio.0, self.shared.clone(), gain);
         let rate = self.output.borrow().rate;
         let resampled = Resample::new(processed, rate, self.shared.clone(), layout.clone());
-        let faded = Faded::new(resampled, self.decks[deck].fade.clone(), start_level);
+        let limited = Limit::new(resampled, held.clone());
         Tap {
-            source: Limit::new(faded, held.clone()),
+            source: Faded::new(limited, self.decks[deck].fade.clone(), start_level),
             recent: self.recent.clone(),
             id: self.started.get(),
             layout,
@@ -1049,6 +1051,36 @@ mod tests {
         assert!((0.08..0.12).contains(&half), "{half}");
         assert!(out.len() > 30_000);
         assert!(out[4_896..].iter().all(|v| *v == 0.));
+    }
+
+    /// What `chain` needs to make chains as it does for playing.
+    fn player(rate: u32) -> Player {
+        let (first, _) = rodio::Player::new();
+        let (second, _) = rodio::Player::new();
+        Player::with_decks(first, second, output(rate))
+    }
+
+    /// Decibels that take `tone` to twice full volume.
+    const TO_TWICE_FULL: f32 = 20.;
+
+    /// Were the fade before the limiter, the limiter would undo it.
+    #[test]
+    fn a_fade_turns_down_a_limited_song() {
+        let player = player(48_000);
+        player.decks[0].fade.set(0.5, 0.1);
+        let out: Vec<f32> = player.chain(Audio(Box::new(tone(1000., 2))), 0, TO_TWICE_FULL, 0.5).collect();
+        assert!((peak(&out) - 0.5).abs() < 0.01, "{}", peak(&out));
+    }
+
+    #[test]
+    fn two_boosted_decks_in_a_crossfade_stay_within_full_volume() {
+        let player = player(48_000);
+        player.decks[0].fade.set(0., 0.5);
+        player.decks[1].fade.set(1., 0.5);
+        let chain = |deck, level| player.chain(Audio(Box::new(tone(1000., 2))), deck, TO_TWICE_FULL, level);
+        let mixed: Vec<f32> = chain(0, 1.).zip(chain(1, 0.)).map(|(old, new)| old + new).collect();
+        let loudest = mixed.iter().fold(0f32, |m, v| m.max(v.abs()));
+        assert!((0.99..=1.001).contains(&loudest), "{loudest}");
     }
 
     #[test]
