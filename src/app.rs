@@ -4330,14 +4330,21 @@ impl Shell {
     /// The whole bar moves the window. On Windows the system takes every press
     /// on such an area for itself and the click never arrives, so whatever can
     /// be clicked here must `occlude` the bar behind it.
+    ///
+    /// The window's own buttons come after all this, and what does not fit
+    /// pushes them out of the window. So nothing here has a width it insists
+    /// on: the two sides share what the search box leaves, and in a narrow
+    /// window the search box is the one that gives way.
     fn title_bar(&self, p: Palette, cx: &mut Context<Self>) -> impl IntoElement {
         TitleBar::new().h(px(52.)).child(
             h_flex()
                 .w_full()
+                .min_w_0()
                 .items_center()
+                .gap_2()
                 .child(
                     h_flex()
-                        .w(px(240.))
+                        .flex_1()
                         .gap_2()
                         .items_center()
                         .font_family(DISPLAY_FONT)
@@ -4346,24 +4353,26 @@ impl Shell {
                         .child("sympHH"),
                 )
                 .child(
-                    h_flex().flex_1().justify_center().child(
-                        h_flex()
-                            .occlude()
-                            .w(px(440.))
-                            .h(px(36.))
-                            .px_3()
-                            .rounded_full()
-                            .bg(p.surface_container_high)
-                            .child(
-                                Input::new(&self.search)
-                                    .appearance(false)
-                                    .cleanable(true)
-                                    .prefix(Icon::new(IconName::Search).small().text_color(p.on_surface_variant)),
-                            ),
-                    ),
+                    h_flex()
+                        .occlude()
+                        .w(px(440.))
+                        .min_w(px(160.))
+                        .h(px(36.))
+                        .px_3()
+                        .rounded_full()
+                        .bg(p.surface_container_high)
+                        .child(
+                            Input::new(&self.search)
+                                .appearance(false)
+                                .cleanable(true)
+                                .prefix(Icon::new(IconName::Search).small().text_color(p.on_surface_variant)),
+                        ),
                 )
                 .child(
-                    h_flex().w(px(240.)).justify_end().gap_2().pr_2().children(match &self.update {
+                    // The padding is on what is inside: on the side itself it
+                    // would make it wider than the other, and the search box
+                    // would no longer be in the middle.
+                    h_flex().flex_1().justify_end().child(h_flex().gap_2().pr_2().children(match &self.update {
                         UpdateState::Ready(version) => Some(
                             Button::new("restart-to-update")
                                 .occlude()
@@ -4390,7 +4399,7 @@ impl Shell {
                             .occlude()
                             .selected(self.view == View::Settings)
                             .on_click(cx.listener(|this, _, window, cx| this.go(View::Settings, window, cx))),
-                    ),
+                    )),
                 ),
         )
     }
