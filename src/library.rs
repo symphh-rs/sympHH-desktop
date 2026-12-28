@@ -144,8 +144,14 @@ impl Track {
 pub struct Library {
     /// Where each track is in `tracks`.
     pub by_key: HashMap<TrackKey, usize>,
+    /// The library's songs, and after them the ones set aside: see `build_with`.
     pub tracks: Vec<Track>,
+    /// How many of `tracks` belong to the library itself.
+    pub shown_tracks: usize,
+    /// The library's albums, and after them those of the songs set aside.
     pub albums: Vec<Album>,
+    /// How many of `albums` belong to the library itself.
+    pub shown_albums: usize,
     pub artists: Vec<Artist>,
     /// For each track, the index of its album.
     pub album_of: Vec<usize>,
@@ -235,23 +241,42 @@ fn word_score(word: &str, field: &str) -> Option<u32> {
 
 impl Library {
     /// Build the library from every source's tracks.
-    pub fn build(mut tracks: Vec<Track>) -> Self {
+    #[cfg(test)]
+    pub fn build(tracks: Vec<Track>) -> Self {
+        Self::build_with(tracks, Vec::new())
+    }
+
+    /// Build the library from every source's tracks. The songs in `aside` can
+    /// be looked up by key, so a playlist can show and play them, but no list
+    /// of tracks, albums or artists has them, and search does not find them.
+    pub fn build_with(mut tracks: Vec<Track>, mut aside: Vec<Track>) -> Self {
         let key = |s: &str| s.to_lowercase();
-        tracks.sort_by(|a, b| {
-            (key(&a.album_artist), key(&a.album), a.disc, a.number, key(&a.title)).cmp(&(
-                key(&b.album_artist),
-                key(&b.album),
-                b.disc,
-                b.number,
-                key(&b.title),
-            ))
-        });
+        let in_order = |tracks: &mut Vec<Track>| {
+            tracks.sort_by(|a, b| {
+                (key(&a.album_artist), key(&a.album), a.disc, a.number, key(&a.title)).cmp(&(
+                    key(&b.album_artist),
+                    key(&b.album),
+                    b.disc,
+                    b.number,
+                    key(&b.title),
+                ))
+            })
+        };
+        in_order(&mut tracks);
+        let shown_tracks = tracks.len();
+        if !aside.is_empty() {
+            let mut known: std::collections::HashSet<TrackKey> = tracks.iter().map(Track::key).collect();
+            aside.retain(|t| known.insert(t.key()));
+            in_order(&mut aside);
+            tracks.append(&mut aside);
+        }
 
         let mut albums: Vec<Album> = Vec::new();
-        let mut album_index: HashMap<(String, String), usize> = HashMap::new();
+        let mut album_index: HashMap<(bool, String, String), usize> = HashMap::new();
         let mut album_of = Vec::with_capacity(tracks.len());
         for (i, t) in tracks.iter().enumerate() {
-            let k = (key(&t.album_artist), key(&t.album));
+            // An album with songs of both kinds is kept as two.
+            let k = (i < shown_tracks, key(&t.album_artist), key(&t.album));
             let ai = *album_index.entry(k).or_insert_with(|| {
                 albums.push(Album {
                     title: t.album.clone(),
@@ -274,9 +299,11 @@ impl Library {
             }
         }
 
+        let shown_albums = album_of[..shown_tracks].iter().max().map_or(0, |last| last + 1);
+
         let mut artists: Vec<Artist> = Vec::new();
         let mut artist_index: HashMap<String, usize> = HashMap::new();
-        for (ai, album) in albums.iter().enumerate() {
+        for (ai, album) in albums[..shown_albums].iter().enumerate() {
             let idx = *artist_index.entry(key(&album.artist)).or_insert_with(|| {
                 artists.push(Artist {
                     name: album.artist.clone(),
@@ -289,9 +316,9 @@ impl Library {
             artists[idx].albums.push(ai);
         }
 
-        let mut recent_tracks: Vec<usize> = (0..tracks.len()).collect();
+        let mut recent_tracks: Vec<usize> = (0..shown_tracks).collect();
         recent_tracks.sort_by_key(|&i| std::cmp::Reverse(tracks[i].added));
-        let mut recent_albums: Vec<usize> = (0..albums.len()).collect();
+        let mut recent_albums: Vec<usize> = (0..shown_albums).collect();
         recent_albums.sort_by_key(|&i| std::cmp::Reverse(albums[i].added));
 
         // Each album can also get a cover fetched online; it is tried last.
@@ -304,7 +331,9 @@ impl Library {
         let mut library = Self {
             by_key,
             tracks,
+            shown_tracks,
             albums,
+            shown_albums,
             artists,
             album_of,
             recent_tracks,
@@ -438,6 +467,7 @@ impl Library {
         let mut found: Vec<(u32, usize)> = self
             .search_text()
             .iter()
+            .take(self.shown_tracks)
             .enumerate()
             .filter_map(|(index, text)| {
                 let mut total = 0;
@@ -680,6 +710,29 @@ mod tests {
             gain_track: None,
             gain_album: None,
         }
+    }
+
+    #[test]
+    fn songs_set_aside_are_only_found_by_key() {
+        let shown = track("B", "Two", 1, "b1", 1);
+        // Newest, first by name, and one of them on an album that is shown.
+        let aside = [track("A", "One", 1, "a1", 9), track("B", "Two", 2, "b2", 8)];
+        let lib = Library::build_with(vec![shown.clone()], vec![aside[0].clone(), aside[1].clone(), shown.clone()]);
+        assert_eq!((lib.shown_tracks, lib.shown_albums), (1, 1));
+        assert_eq!(lib.tracks.len(), 3, "one the library holds is not set aside too");
+        assert_eq!((lib.recent_tracks.as_slice(), lib.recent_albums.as_slice()), ([0].as_slice(), [0].as_slice()));
+        assert_eq!(lib.albums[0].tracks, [0]);
+        assert_eq!(lib.artists.iter().map(|a| a.name.as_str()).collect::<Vec<_>>(), ["B"]);
+        assert_eq!(lib.artists[0].albums, [0]);
+        assert!(lib.search("a1").is_empty() && lib.search("b2").is_empty());
+        assert_eq!(lib.search("b1"), [0]);
+        for song in &aside {
+            let at = lib.by_key[&song.key()];
+            assert_eq!(lib.tracks[at].title, song.title);
+            assert!(lib.albums[lib.album_of[at]].tracks.contains(&at), "its cover can be looked up");
+        }
+        let none = Library::build_with(Vec::new(), vec![shown]);
+        assert_eq!((none.shown_tracks, none.shown_albums, none.artists.len()), (0, 0, 0));
     }
 
     #[test]

@@ -35,7 +35,7 @@ use crate::library::{Library, LyricLine, Locator, SourceArtist, Track, TrackKey,
 use crate::media::{self, Media};
 use crate::material::{self, DISPLAY_FONT, Material as _, Palette, art};
 use crate::player::{Audio, EQ_BANDS, EQ_PRESETS, EQ_RANGE, Player};
-use crate::sources::subsonic::PlaylistInfo;
+use crate::sources::subsonic::{PlaylistInfo, ServerLibrary};
 use crate::sources::{self, ServerKind};
 
 const ROW: Pixels = px(56.);
@@ -728,6 +728,13 @@ pub struct Shell {
     /// Tracks per source id, as last synced, and the songs a server playlist
     /// has brought in since.
     synced: HashMap<String, Vec<Track>>,
+    /// Songs per source id that a server playlist has brought in from a
+    /// library that is switched off: only playlists show them.
+    aside: HashMap<String, Vec<Track>>,
+    /// Source id whose options are open on the Sources page.
+    source_options: Option<String>,
+    /// The libraries of each server that was asked, or why that failed.
+    server_libraries: HashMap<String, Result<Vec<ServerLibrary>, String>>,
     /// Each source's artists and the pictures it has of them, per source id.
     artist_pictures: HashMap<String, Vec<SourceArtist>>,
     /// Where the covers being downloaded right now will be kept, so that none
@@ -1070,6 +1077,9 @@ impl Shell {
             sources,
             status: HashMap::new(),
             synced: HashMap::new(),
+            aside: HashMap::new(),
+            source_options: None,
+            server_libraries: HashMap::new(),
             artist_pictures: HashMap::new(),
             downloading: HashSet::new(),
             dictionary_choice: (!settings.dictionary_asked).then(DictionaryChoice::start),
@@ -1355,6 +1365,11 @@ impl Shell {
         self.sources.iter().filter(|s| s.enabled)
     }
 
+    /// Whether a source that is on leaves out some of its server's libraries.
+    fn hides_libraries(&self) -> bool {
+        self.enabled_sources().any(|s| !s.hidden_libraries.is_empty())
+    }
+
     fn is_enabled(&self, id: &str) -> bool {
         self.source(id).is_some_and(|s| s.enabled)
     }
@@ -1434,14 +1449,18 @@ impl Shell {
         cx.spawn(async move |this, cx| {
             let result = task.await;
             this.update(cx, |this, cx| {
-                // The source may have been removed while it was syncing.
-                if this.source(&source.id).is_none() {
+                // The source may have been removed while it was syncing. When
+                // other libraries were chosen, another sync is on its way.
+                if this.source(&source.id).is_none_or(|now| now.hidden_libraries != source.hidden_libraries) {
                     return;
                 }
                 match result {
                     Ok(tracks) => {
                         this.status.insert(source.id.clone(), Status::Ready);
                         this.synced.insert(source.id.clone(), tracks);
+                        if source.hidden_libraries.is_empty() {
+                            this.aside.remove(&source.id);
+                        }
                         this.rebuild(cx);
                         this.fetch_playlists(source.clone(), cx);
                         // Songs only the open playlist had brought in went with
@@ -1532,8 +1551,16 @@ impl Shell {
                         if new.is_empty() {
                             return;
                         }
+                        // With a library switched off, a song the last sync
+                        // did not bring is taken to be from there. If it is
+                        // only new, the next sync puts it in its place.
+                        let hides_some = this.source(&source.id).is_some_and(|s| !s.hidden_libraries.is_empty());
                         if let Some(synced) = this.synced.get_mut(&source.id) {
-                            synced.extend(new);
+                            if hides_some {
+                                this.aside.entry(source.id.clone()).or_default().extend(new);
+                            } else {
+                                synced.extend(new);
+                            }
                             this.rebuild(cx);
                             this.fetch_covers(source, cx);
                         } else if !this.is_syncing(&source.id) {
@@ -1647,6 +1674,7 @@ impl Shell {
             .synced
             .get(&source.id)
             .into_iter()
+            .chain(self.aside.get(&source.id))
             .flatten()
             .filter_map(|t| Some((t.cover_id.clone()?, t.cover.clone()?)))
             .collect();
@@ -1705,7 +1733,8 @@ impl Shell {
         if !all_read(&self.sources, &self.status, &self.artist_pictures) {
             return;
         }
-        let keep = covers_in_use(&self.synced, &self.library, &self.queue);
+        let mut keep = covers_in_use(&self.synced, &self.library, &self.queue);
+        keep.extend(self.aside.values().flatten().filter_map(|track| track.cover.clone()));
         cx.background_executor()
             .spawn(async move {
                 let removed = sources::prune_covers(&keep);
@@ -1727,13 +1756,10 @@ impl Shell {
     /// Rebuild the merged library from what each enabled source last synced,
     /// and the songs a server playlist has brought in since.
     fn rebuild(&mut self, cx: &mut Context<Self>) {
-        let tracks = self
-            .enabled_sources()
-            .filter_map(|s| self.synced.get(&s.id))
-            .flatten()
-            .cloned()
-            .collect();
-        self.library = Library::build(tracks);
+        let of_enabled = |kept: &HashMap<String, Vec<Track>>| -> Vec<Track> {
+            self.enabled_sources().filter_map(|s| kept.get(&s.id)).flatten().cloned().collect()
+        };
+        self.library = Library::build_with(of_enabled(&self.synced), of_enabled(&self.aside));
         self.show_artist_pictures(cx);
         if self.source_filter.as_ref().is_some_and(|id| !self.is_enabled(id)) {
             self.source_filter = None;
@@ -1751,9 +1777,9 @@ impl Shell {
         let mut view: Vec<usize> = match self.album_sort {
             AlbumSort::Added => lib.recent_albums.clone(),
             // The library is already ordered by artist, then album.
-            AlbumSort::Artist => (0..lib.albums.len()).collect(),
+            AlbumSort::Artist => (0..lib.shown_albums).collect(),
             AlbumSort::Title => {
-                let mut all: Vec<usize> = (0..lib.albums.len()).collect();
+                let mut all: Vec<usize> = (0..lib.shown_albums).collect();
                 all.sort_by_cached_key(|&i| lib.albums[i].title.to_lowercase());
                 all
             }
@@ -1770,9 +1796,9 @@ impl Shell {
         self.track_view = match self.track_sort {
             TrackSort::Added => lib.recent_tracks.clone(),
             // The library is already ordered by artist, album, then track number.
-            TrackSort::Artist => (0..lib.tracks.len()).collect(),
+            TrackSort::Artist => (0..lib.shown_tracks).collect(),
             TrackSort::Title => {
-                let mut all: Vec<usize> = (0..lib.tracks.len()).collect();
+                let mut all: Vec<usize> = (0..lib.shown_tracks).collect();
                 all.sort_by_cached_key(|&i| lib.tracks[i].title.to_lowercase());
                 all
             }
@@ -2603,7 +2629,7 @@ impl Shell {
                 if exists {
                     this.notice = Some(format!("{} is already a source.", path.display()));
                 } else {
-                    this.add_source(SourceConfig { id: config::new_id(), kind: SourceKind::Local { path }, enabled: true }, cx);
+                    this.add_source(SourceConfig::new(config::new_id(), SourceKind::Local { path }), cx);
                 }
                 cx.notify();
             })
@@ -2656,7 +2682,7 @@ impl Shell {
                         if duplicate {
                             let _ = crate::secrets::delete(&id);
                             this.form.error = Some("This server and user is already a source.".into());
-                        } else if this.add_source(SourceConfig { id: id.clone(), kind, enabled: true }, cx) {
+                        } else if this.add_source(SourceConfig::new(id.clone(), kind), cx) {
                             if store == crate::secrets::Store::File {
                                 this.notice = Some(
                                     "No system keychain was available, so the sign-in token is kept in a \
@@ -2681,6 +2707,63 @@ impl Shell {
         .detach();
     }
 
+    /// Open or close a source's options. Its server is asked for its
+    /// libraries each time they open, as those can change.
+    fn toggle_source_options(&mut self, id: &str, cx: &mut Context<Self>) {
+        cx.notify();
+        if self.source_options.as_deref() == Some(id) {
+            self.source_options = None;
+            return;
+        }
+        self.source_options = Some(id.to_string());
+        self.fetch_libraries(id, cx);
+    }
+
+    /// Ask a server in the background which libraries it has.
+    fn fetch_libraries(&mut self, id: &str, cx: &mut Context<Self>) {
+        let Some(source) = self.source(id).filter(|s| s.has_libraries()).cloned() else { return };
+        let fetching = libraries_request(id);
+        if !self.fetching.insert(fetching.clone()) {
+            return;
+        }
+        cx.notify();
+        let task = cx.background_executor().spawn({
+            let source = source.clone();
+            async move { sources::libraries(&source) }
+        });
+        cx.spawn(async move |this, cx| {
+            let result = task.await;
+            this.update(cx, |this, cx| {
+                this.fetching.remove(&fetching);
+                cx.notify();
+                if this.source(&source.id).is_some() {
+                    this.server_libraries.insert(source.id, result.map_err(|err| format!("{err:#}")));
+                }
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    /// Show or leave out the songs of one of a server's libraries.
+    fn show_library(&mut self, id: &str, library: &str, on: bool, cx: &mut Context<Self>) {
+        let Some(index) = self.sources.iter().position(|s| s.id == id) else { return };
+        let was = self.sources[index].hidden_libraries.clone();
+        let hidden = &mut self.sources[index].hidden_libraries;
+        hidden.retain(|kept| kept != library);
+        if !on {
+            hidden.push(library.to_string());
+        }
+        cx.notify();
+        if let Err(err) = config::save_sources(&self.sources) {
+            self.sources[index].hidden_libraries = was;
+            self.notice = Some(format!("Could not save the source: {err:#}"));
+            return;
+        }
+        let source = self.sources[index].clone();
+        self.sync(source, cx);
+    }
+
     fn remove_source(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
         let Some(index) = self.sources.iter().position(|s| s.id == id) else { return };
         let removed = self.sources.remove(index);
@@ -2695,6 +2778,8 @@ impl Shell {
         }
         self.status.remove(id);
         self.synced.remove(id);
+        self.aside.remove(id);
+        self.server_libraries.remove(id);
         self.artist_pictures.remove(id);
         self.server_playlists.remove(id);
         self.confirm_remove = None;
@@ -4203,7 +4288,16 @@ impl Shell {
                     .on_click(cx.listener(|this, _, window, cx| this.go(View::Sources, window, cx))),
             )
             .into_any_element(),
-            _ if self.library.tracks.is_empty() => {
+            // Playlists can play songs from the libraries that are switched
+            // off, also when that leaves the library itself empty.
+            View::Playlists if self.hides_libraries() => self.playlists_page(p, cx),
+            View::ServerPlaylist { source, id } if self.hides_libraries() => {
+                self.server_playlist_page(source, id, p, cx)
+            }
+            _ if self.library.tracks.is_empty()
+                || (self.library.shown_tracks == 0
+                    && matches!(self.view, View::Home | View::Tracks | View::Albums | View::Artists)) =>
+            {
                 let syncing = self.enabled_sources().any(|s| matches!(self.status.get(&s.id), Some(Status::Syncing)));
                 if self.enabled_sources().next().is_none() {
                     empty_state(
@@ -4227,7 +4321,8 @@ impl Shell {
                     empty_state(
                         Lucide::Disc3,
                         "No music found",
-                        "Your sources have no tracks, or could not be read. Check them on the Sources page.",
+                        "Your sources have no tracks, could not be read, or have their libraries switched off. \
+                         Check them on the Sources page.",
                         p,
                     )
                     .into_any_element()
@@ -6738,8 +6833,8 @@ impl Shell {
                     div().text_sm().text_color(p.on_surface_variant).child(format!(
                         "{} · {} · {}",
                         plural(self.enabled_sources().count(), "source"),
-                        plural(lib.albums.len(), "album"),
-                        plural(lib.tracks.len(), "track"),
+                        plural(lib.shown_albums, "album"),
+                        plural(lib.shown_tracks, "track"),
                     )),
                 ),
             )
@@ -7818,13 +7913,11 @@ impl Shell {
             .rounded(ButtonRounded::Size(px(20.)))
             .label(if confirming { "Confirm remove" } else { "Remove" });
         let remove = if confirming { remove.danger() } else { remove.ghost() };
+        let open = source.has_libraries() && self.source_options.as_deref() == Some(id.as_str());
 
-        h_flex()
-            .p_4()
+        let row = h_flex()
             .gap_4()
             .items_center()
-            .rounded(px(16.))
-            .bg(p.surface_container_low)
             .child(
                 div()
                     .size(px(40.))
@@ -7857,6 +7950,17 @@ impl Shell {
                         move |this, _, _, cx| this.sync(source.clone(), cx)
                     })),
             )
+            .when(source.has_libraries(), |d| {
+                let id = id.clone();
+                d.child(
+                    Button::new(SharedString::from(format!("options-{id}")))
+                        .ghost()
+                        .rounded(ButtonRounded::Size(px(20.)))
+                        .label("Options")
+                        .selected(open)
+                        .on_click(cx.listener(move |this, _, _, cx| this.toggle_source_options(&id, cx))),
+                )
+            })
             .child(remove.on_click(cx.listener({
                 let id = id.clone();
                 move |this, _, window, cx| {
@@ -7873,7 +7977,53 @@ impl Shell {
                     .checked(source.enabled)
                     .accessibility_label(format!("Show songs from {} {}", source.label(), source.location()))
                     .on_click(cx.listener(move |this, on: &bool, window, cx| this.enable_source(&id, *on, window, cx))),
-            )
+            );
+        v_flex()
+            .p_4()
+            .gap_4()
+            .rounded(px(16.))
+            .bg(p.surface_container_low)
+            .child(row)
+            .when(open, |d| d.child(self.library_options(source, p, cx)))
+    }
+
+    /// The switches for which of a server's libraries to show.
+    fn library_options(&self, source: &SourceConfig, p: Palette, cx: &mut Context<Self>) -> Div {
+        let quiet = |text: String| div().text_sm().text_color(p.on_surface_variant).child(text);
+        let list = v_flex()
+            .pl(px(56.))
+            .gap_3()
+            .child(
+                v_flex()
+                    .gap_1()
+                    .child(div().text_sm().font_weight(FontWeight::MEDIUM).child("Libraries"))
+                    .child(div().text_xs().text_color(p.on_surface_variant).child(
+                        "Songs in a library that is off stay out of your tracks, albums, artists, search and \
+                         shuffle. The server's playlists still play them.",
+                    )),
+            );
+        match self.server_libraries.get(&source.id) {
+            None if self.fetching.contains(&libraries_request(&source.id)) => list.child(quiet("Loading…".into())),
+            None => list.child(quiet("Not loaded yet.".into())),
+            Some(Err(err)) => list.child(div().text_sm().text_color(p.error).child(err.clone())),
+            Some(Ok(libraries)) if libraries.is_empty() => {
+                list.child(quiet("This server does not list any libraries.".into()))
+            }
+            Some(Ok(libraries)) => list.children(libraries.iter().map(|library| {
+                let (id, of) = (source.id.clone(), library.id.clone());
+                h_flex()
+                    .gap_4()
+                    .items_center()
+                    .justify_between()
+                    .child(div().min_w_0().truncate().text_sm().child(library.name.clone()))
+                    .child(
+                        Switch::new(SharedString::from(format!("library-{id}-{of}")))
+                            .checked(!source.hidden_libraries.contains(&of))
+                            .accessibility_label(format!("Show songs from the library {}", library.name))
+                            .on_click(cx.listener(move |this, on: &bool, _, cx| this.show_library(&id, &of, *on, cx))),
+                    )
+            })),
+        }
     }
 
     // ---- Now playing ---------------------------------------------------
@@ -8443,6 +8593,11 @@ fn track_count(shown: usize, hidden: usize) -> String {
 /// What `Shell::fetching` holds while a server playlist's songs are asked for.
 fn playlist_request(source: &str, playlist: &str) -> String {
     format!("{source}\n{playlist}")
+}
+
+/// What `Shell::fetching` holds while a server is asked for its libraries.
+fn libraries_request(source: &str) -> String {
+    format!("{source}\n\nlibraries")
 }
 
 /// The line under a server playlist's name. An empty `host` is left out.

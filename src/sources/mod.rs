@@ -54,7 +54,8 @@ pub fn sync(source: &SourceConfig) -> Result<Vec<Track>> {
     match &source.kind {
         SourceKind::Local { path } => local::scan(&source.id, path),
         SourceKind::Subsonic { url, username } => {
-            let tracks = subsonic::Client::for_source(&source.id, url, username)?.all_tracks(&source.id)?;
+            let tracks = subsonic::Client::for_source(&source.id, url, username)?
+                .all_tracks(&source.id, &source.hidden_libraries)?;
             drop_cached_placeholders(tracks.iter().filter_map(|t| t.cover.as_deref()).collect());
             Ok(tracks)
         }
@@ -75,6 +76,17 @@ pub fn artists(source: &SourceConfig) -> Result<Vec<SourceArtist>> {
         SourceKind::Jellyfin { url, user_id, .. } => {
             jellyfin::Client::for_source(&source.id, url, user_id)?.artists(&source.id)
         }
+    }
+}
+
+/// The libraries a source's server keeps its songs in. Only Subsonic servers
+/// are asked.
+pub fn libraries(source: &SourceConfig) -> Result<Vec<subsonic::ServerLibrary>> {
+    match &source.kind {
+        SourceKind::Subsonic { url, username } => {
+            subsonic::Client::for_source(&source.id, url, username)?.libraries()
+        }
+        SourceKind::Local { .. } | SourceKind::Jellyfin { .. } => Ok(Vec::new()),
     }
 }
 

@@ -138,6 +138,9 @@ Open **Sources** and choose **Add folder** or **Add server**.
 - Remote tracks are downloaded in full before they play.
 - The switch beside a source hides its songs everywhere, without removing it.
   Likes and playlists come back with it when you switch it on again.
+- **Options** beside a Navidrome or other Subsonic server lists its libraries.
+  Songs in one you switch off stay out of your tracks, albums, artists, search
+  and shuffle, but the server's playlists still play them.
 
 ## Things that go online
 

@@ -73,6 +73,13 @@ pub struct PlaylistInfo {
     pub smart: bool,
 }
 
+/// One of the libraries (music folders) a server keeps its songs in.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ServerLibrary {
+    pub id: String,
+    pub name: String,
+}
+
 /// The server has no such thing any more (error 70), which is not a failure to reach it.
 #[derive(Debug)]
 pub struct Missing;
@@ -145,21 +152,43 @@ impl Client {
         self.get_json("ping", &[]).map(|_| ())
     }
 
-    /// Every song on the server, via paged `search3` with an empty query.
-    pub fn all_tracks(&self, source_id: &str) -> Result<Vec<Track>> {
+    /// The libraries this user can see on the server.
+    pub fn libraries(&self) -> Result<Vec<ServerLibrary>> {
+        self.get_json("getMusicFolders", &[]).map(libraries_from)
+    }
+
+    /// Every song on the server, but for those in the libraries with the ids
+    /// in `hidden`.
+    pub fn all_tracks(&self, source_id: &str, hidden: &[String]) -> Result<Vec<Track>> {
+        if hidden.is_empty() {
+            return self.tracks_in(None, source_id);
+        }
+        let mut tracks = Vec::new();
+        let mut seen = std::collections::HashSet::new();
+        for library in self.libraries()?.iter().filter(|library| !hidden.contains(&library.id)) {
+            let found = self.tracks_in(Some(&library.id), source_id)?;
+            tracks.extend(found.into_iter().filter(|track| seen.insert(track.locator.clone())));
+        }
+        Ok(tracks)
+    }
+
+    /// Every song in one library, or on the whole server, via paged `search3`
+    /// with an empty query.
+    fn tracks_in(&self, library: Option<&str>, source_id: &str) -> Result<Vec<Track>> {
         let mut tracks = Vec::new();
         let mut offset = 0usize;
+        let page = PAGE.to_string();
         loop {
-            let response = self.get_json(
-                "search3",
-                &[
-                    ("query", "\"\""),
-                    ("artistCount", "0"),
-                    ("albumCount", "0"),
-                    ("songCount", &PAGE.to_string()),
-                    ("songOffset", &offset.to_string()),
-                ],
-            )?;
+            let from = offset.to_string();
+            let mut params = vec![
+                ("query", "\"\""),
+                ("artistCount", "0"),
+                ("albumCount", "0"),
+                ("songCount", page.as_str()),
+                ("songOffset", from.as_str()),
+            ];
+            params.extend(library.map(|id| ("musicFolderId", id)));
+            let response = self.get_json("search3", &params)?;
             let songs = response.search_result3.map(|r| r.song).unwrap_or_default();
             let count = songs.len();
             tracks.extend(songs.into_iter().map(|s| s.into_track(source_id)));
@@ -289,6 +318,23 @@ struct Response {
     playlists: Option<Playlists>,
     playlist: Option<PlaylistReply>,
     artists: Option<Artists>,
+    #[serde(rename = "musicFolders")]
+    music_folders: Option<MusicFolders>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct MusicFolders {
+    #[serde(default)]
+    music_folder: Vec<MusicFolder>,
+}
+
+#[derive(Deserialize)]
+struct MusicFolder {
+    /// A number on most servers, text on some.
+    id: serde_json::Value,
+    #[serde(default)]
+    name: String,
 }
 
 /// The artists as sent: in groups by first letter.
@@ -464,6 +510,18 @@ fn artists_from(response: Response, source_id: &str) -> Vec<SourceArtist> {
     listed.filter_map(|artist| artist.into_artist(source_id)).collect()
 }
 
+fn libraries_from(response: Response) -> Vec<ServerLibrary> {
+    let folders = response.music_folders.into_iter().flat_map(|f| f.music_folder);
+    folders
+        .map(|folder| {
+            let id = folder.id.as_str().map_or_else(|| folder.id.to_string(), str::to_string);
+            let name = folder.name.trim();
+            let name = if name.is_empty() { format!("Library {id}") } else { name.to_string() };
+            ServerLibrary { id, name }
+        })
+        .collect()
+}
+
 fn playlists_from(response: Response) -> Vec<PlaylistInfo> {
     response.playlists.map(|p| p.playlist.iter().map(PlaylistReply::info).collect()).unwrap_or_default()
 }
@@ -618,6 +676,49 @@ mod tests {
         // A proxy set on this machine must not come between the two.
         client.agent = ureq::Agent::config_builder().proxy(None).build().into();
         client
+    }
+
+    #[test]
+    fn lists_a_servers_libraries() {
+        let json = r#"{"subsonic-response":{"status":"ok","musicFolders":{"musicFolder":[
+            {"id":1,"name":"Music Library"},{"id":"b"}]}}}"#;
+        let library = |id: &str, name: &str| ServerLibrary { id: id.into(), name: name.into() };
+        assert_eq!(
+            libraries_from(parse_response(json).unwrap()),
+            [library("1", "Music Library"), library("b", "Library b")]
+        );
+        let absent = r#"{"subsonic-response":{"status":"ok"}}"#;
+        assert!(libraries_from(parse_response(absent).unwrap()).is_empty());
+    }
+
+    #[test]
+    fn leaves_out_the_songs_of_hidden_libraries() {
+        let songs = |ids: &[&str]| {
+            let songs: Vec<_> = ids.iter().map(|id| format!(r#"{{"id":"{id}"}}"#)).collect();
+            format!(r#"{{"subsonic-response":{{"status":"ok","searchResult3":{{"song":[{}]}}}}}}"#, songs.join(","))
+        };
+        let folders = r#"{"subsonic-response":{"status":"ok","musicFolders":{"musicFolder":[
+            {"id":1,"name":"Music"},{"id":2,"name":"Funk"},{"id":3,"name":"Live"}]}}}"#;
+        let (base, server) = stand_in(vec![folders.to_string(), songs(&["a", "b"]), songs(&["b", "c"])]);
+        let tracks = client_of(&base).all_tracks("src", &["2".to_string()]).unwrap();
+        let ids: Vec<_> = tracks.into_iter().map(|t| t.locator).collect();
+        assert_eq!(ids, ["a", "b", "c"].map(|id| Locator::Subsonic(id.into())), "each song once");
+        let asked = server.join().unwrap();
+        assert!(asked[0].starts_with("GET /rest/getMusicFolders.view?"), "{}", asked[0]);
+        assert!(asked[1].contains("&musicFolderId=1 "), "{}", asked[1]);
+        assert!(asked[2].contains("&musicFolderId=3 "), "{}", asked[2]);
+
+        // With nothing hidden the server is asked for everything at once.
+        let (base, server) = stand_in(vec![songs(&["a"])]);
+        assert_eq!(client_of(&base).all_tracks("src", &[]).unwrap().len(), 1);
+        assert!(!server.join().unwrap()[0].contains("musicFolderId"));
+
+        // Not knowing the libraries is a failure, not a reason to show all.
+        let (base, server) = stand_in(vec![
+            r#"{"subsonic-response":{"status":"failed","error":{"code":0,"message":"no"}}}"#.to_string(),
+        ]);
+        assert!(client_of(&base).all_tracks("src", &["2".to_string()]).is_err());
+        server.join().unwrap();
     }
 
     #[test]

@@ -24,6 +24,10 @@ pub struct SourceConfig {
     /// Off hides its songs everywhere, without forgetting the source.
     #[serde(default = "on")]
     pub enabled: bool,
+    /// Ids of the server's libraries whose songs are left out. The ones to
+    /// leave out are kept, so that a library added on the server shows up.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub hidden_libraries: Vec<String>,
 }
 
 fn on() -> bool {
@@ -31,6 +35,15 @@ fn on() -> bool {
 }
 
 impl SourceConfig {
+    pub fn new(id: String, kind: SourceKind) -> Self {
+        Self { id, kind, enabled: true, hidden_libraries: Vec::new() }
+    }
+
+    /// Whether it can be chosen which of its libraries to show.
+    pub fn has_libraries(&self) -> bool {
+        matches!(self.kind, SourceKind::Subsonic { .. })
+    }
+
     pub fn label(&self) -> &'static str {
         match self.kind {
             SourceKind::Local { .. } => "Local",
@@ -672,11 +685,12 @@ mod tests {
     #[test]
     fn sources_round_trip_as_json() {
         let sources = vec![
-            SourceConfig { id: "a".into(), kind: SourceKind::Local { path: "/music".into() }, enabled: true },
+            SourceConfig::new("a".into(), SourceKind::Local { path: "/music".into() }),
             SourceConfig {
                 id: "b".into(),
                 kind: SourceKind::Subsonic { url: "https://m.example".into(), username: "alice".into() },
                 enabled: false,
+                hidden_libraries: vec!["2".into()],
             },
         ];
         let json = serde_json::to_string(&sources).unwrap();
@@ -689,14 +703,13 @@ mod tests {
         let json = r#"[{"id":"a","kind":{"type":"local","path":"/music"}}]"#;
         let sources: Vec<SourceConfig> = serde_json::from_str(json).unwrap();
         assert!(sources[0].enabled);
+        assert!(sources[0].hidden_libraries.is_empty(), "nor is any library left out");
     }
 
     #[test]
     fn a_servers_host_is_its_address_without_scheme_or_path() {
-        let server = |url: &str| SourceConfig {
-            id: "s".into(),
-            kind: SourceKind::Subsonic { url: url.into(), username: "me".into() },
-            enabled: true,
+        let server = |url: &str| {
+            SourceConfig::new("s".into(), SourceKind::Subsonic { url: url.into(), username: "me".into() })
         };
         assert_eq!(server("https://music.example.org").host().as_deref(), Some("music.example.org"));
         assert_eq!(server("http://192.168.1.5:4533/navidrome").host().as_deref(), Some("192.168.1.5:4533"));
@@ -705,7 +718,7 @@ mod tests {
             Some("music.example.org:4533"),
             "a sign-in in the address is not shown"
         );
-        let folder = SourceConfig { id: "f".into(), kind: SourceKind::Local { path: "/music".into() }, enabled: true };
+        let folder = SourceConfig::new("f".into(), SourceKind::Local { path: "/music".into() });
         assert_eq!(folder.host(), None);
     }
 }
