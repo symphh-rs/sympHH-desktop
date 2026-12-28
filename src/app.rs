@@ -1005,8 +1005,6 @@ pub struct Shell {
     home_at: usize,
     home_explore: Vec<usize>,
     home_artists: Vec<usize>,
-    /// Home's sections are being arranged.
-    home_editing: bool,
     /// How far each of Home's rows of cards is scrolled sideways.
     home_rows: HashMap<crate::home::Section, ScrollHandle>,
     /// Which Settings tab is showing.
@@ -1337,7 +1335,6 @@ impl Shell {
             home_at: 0,
             home_explore: Vec::new(),
             home_artists: Vec::new(),
-            home_editing: false,
             home_rows: crate::home::Section::ALL.iter().map(|section| (*section, ScrollHandle::new())).collect(),
             settings_tab: 0,
             card: 184.,
@@ -4629,9 +4626,6 @@ impl Shell {
         self.naming_playlist = false;
         self.about_open = false;
         self.biographies.visit();
-        if self.view != View::Home {
-            self.home_editing = false;
-        }
         // The banner of the artist's page seen last is kept, so that coming
         // back to it from one of their albums finds it as it was.
         if let View::Artist(name) = self.view.clone() {
@@ -7064,7 +7058,7 @@ impl Shell {
             .child(
                 v_flex().gap_4().child(headline("Settings")).child(h_flex().child(segmented(
                     "settings-tab",
-                    &["Appearance", "Playback", "Lyrics", "Library", "Shortcuts", "About"],
+                    &["Appearance", "Home", "Playback", "Lyrics", "Library", "Shortcuts", "About"],
                     tab,
                     cx.listener(|this, picked: &Vec<usize>, _, cx| {
                         this.settings_tab = picked.first().copied().unwrap_or(0);
@@ -7072,7 +7066,36 @@ impl Shell {
                     }),
                 ))),
             )
-            .children((tab == 1).then(|| self.playback_tab(p, cx)))
+            .children((tab == 2).then(|| self.playback_tab(p, cx)))
+            .children((tab == 1).then(|| {
+                let bars: Vec<AnyElement> = crate::home::arranged(&self.settings.home)
+                    .into_iter()
+                    .map(|(section, on)| self.home_bar(section, on, p, cx))
+                    .collect();
+                card("Home")
+                    .child(
+                        h_flex()
+                            .justify_between()
+                            .items_center()
+                            .gap_4()
+                            .child(div().text_sm().text_color(p.on_surface_variant).child(
+                                "What the Home page shows, and in what order. A section with nothing to show yet \
+                                 is left out of the page until it has something.",
+                            ))
+                            .child(
+                                Button::new("home-reset")
+                                    .outline()
+                                    .rounded(ButtonRounded::Size(px(20.)))
+                                    .label("Reset")
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.settings.home.clear();
+                                        this.save_settings();
+                                        cx.notify();
+                                    })),
+                            ),
+                    )
+                    .child(v_flex().gap_2().children(bars))
+            }))
             .children((tab == 0).then(|| {
                 card("Appearance")
                     .child(setting_row(
@@ -7256,7 +7279,7 @@ impl Shell {
                         p,
                     ))
             }))
-            .children((tab == 2).then(|| {
+            .children((tab == 3).then(|| {
                 card("Lyrics")
                     .child(setting_row(
                         "Text size",
@@ -7327,8 +7350,8 @@ impl Shell {
                         p,
                     ))
             }))
-            .children((tab == 2).then(|| self.dictionary_rows(card("Japanese dictionary"), p, cx)))
-            .children((tab == 3).then(|| {
+            .children((tab == 3).then(|| self.dictionary_rows(card("Japanese dictionary"), p, cx)))
+            .children((tab == 4).then(|| {
                 card("Library")
                     .child(setting_row(
                         "Fetch missing lyrics and covers",
@@ -7475,8 +7498,8 @@ impl Shell {
                     p,
                 ))
             }))
-            .children((tab == 5).then(|| self.about_tab(p, cx)))
-            .children((tab == 4).then(|| {
+            .children((tab == 6).then(|| self.about_tab(p, cx)))
+            .children((tab == 5).then(|| {
                 card("Keyboard shortcuts").child(v_flex().gap_3().children(SHORTCUTS.iter().map(|(keys, what)| {
                     h_flex()
                         .justify_between()
@@ -7485,7 +7508,7 @@ impl Shell {
                         .children(Keystroke::parse(keys).ok().map(Kbd::new))
                 })))
             }))
-            .children((tab == 4).then(|| {
+            .children((tab == 5).then(|| {
                 div()
                     .text_sm()
                     .text_color(p.on_surface_variant)
@@ -7494,73 +7517,29 @@ impl Shell {
             .into_any_element()
     }
 
-    /// Home: its sections in the user's order, or, while they are being
-    /// arranged, the list of them.
+    /// Home: its sections in the user's order. Which there are and where
+    /// they stand is chosen in Settings.
     fn home_page(&self, p: Palette, cx: &mut Context<Self>) -> AnyElement {
-        use crate::home;
         let lib = &self.library;
-        let sections = home::arranged(&self.settings.home);
-        let pill = |id: &'static str| Button::new(id).rounded(ButtonRounded::Size(px(20.)));
-        let under = if self.home_editing {
-            "Choose what Home shows, and in what order".to_string()
-        } else {
-            format!(
-                "{} · {} · {}",
-                plural(self.enabled_sources().count(), "source"),
-                plural(lib.shown_albums, "album"),
-                plural(lib.shown_tracks, "track"),
-            )
-        };
-        let tools = if self.home_editing {
-            h_flex()
-                .gap_2()
-                .child(pill("home-reset").outline().label("Reset").on_click(cx.listener(|this, _, _, cx| {
-                    this.settings.home.clear();
-                    this.save_settings();
-                    cx.notify();
-                })))
-                .child(pill("home-done").primary().label("Done").on_click(cx.listener(|this, _, _, cx| {
-                    this.home_editing = false;
-                    cx.notify();
-                })))
-        } else {
-            h_flex().child(
-                pill("home-customise")
-                    .outline()
-                    .icon(Icon::new(Lucide::SlidersHorizontal))
-                    .label("Customise")
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.home_editing = true;
-                        this.page_scroll.set_offset(point(px(0.), px(0.)));
-                        cx.notify();
-                    })),
-            )
-        };
-        let page = scroll_page("home", &self.page_scroll).child(
-            h_flex()
-                .justify_between()
-                .items_end()
-                .gap_4()
-                .child(
-                    v_flex()
-                        .gap_1()
-                        .child(headline("Home"))
-                        .child(div().text_sm().text_color(p.on_surface_variant).child(under)),
-                )
-                .child(tools),
-        );
-        if self.home_editing {
-            let bars: Vec<AnyElement> =
-                sections.iter().map(|(section, on)| self.home_bar(*section, *on, p, cx)).collect();
-            return page.child(v_flex().gap_2().children(bars)).into_any_element();
-        }
         // A section with nothing to show is left out.
-        let parts: Vec<AnyElement> = sections
-            .iter()
+        let parts: Vec<AnyElement> = crate::home::arranged(&self.settings.home)
+            .into_iter()
             .filter(|(_, on)| *on)
-            .filter_map(|(section, _)| self.home_section(*section, p, cx))
+            .filter_map(|(section, _)| self.home_section(section, p, cx))
             .collect();
-        page.children(parts).into_any_element()
+        scroll_page("home", &self.page_scroll)
+            .child(
+                v_flex().gap_1().child(headline("Home")).child(
+                    div().text_sm().text_color(p.on_surface_variant).child(format!(
+                        "{} · {} · {}",
+                        plural(self.enabled_sources().count(), "source"),
+                        plural(lib.shown_albums, "album"),
+                        plural(lib.shown_tracks, "track"),
+                    )),
+                ),
+            )
+            .children(parts)
+            .into_any_element()
     }
 
     /// One line of the list Home's sections are arranged in: its name, what
@@ -7588,8 +7567,8 @@ impl Shell {
             .items_center()
             .rounded(px(16.))
             .border_1()
-            .border_color(if on { p.surface_container_low } else { p.outline_variant })
-            .when(on, |bar| bar.bg(p.surface_container_low))
+            .border_color(if on { p.surface_container } else { p.outline_variant })
+            .when(on, |bar| bar.bg(p.surface_container))
             .child(
                 div()
                     .w(px(200.))
