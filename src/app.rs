@@ -7662,17 +7662,10 @@ impl Shell {
                 if albums.is_empty() {
                     return None;
                 }
-                // Three to a row; a row that is not full keeps its tiles' width.
-                let mut rows: Vec<Div> = Vec::new();
-                for (n, &album) in albums.iter().enumerate() {
-                    let row = if n % 3 == 0 { h_flex().gap_2() } else { rows.pop().unwrap_or_else(h_flex) };
-                    rows.push(row.child(self.album_tile(album, p, cx)));
-                }
-                let spare = (3 - albums.len() % 3) % 3;
-                if let Some(last) = rows.pop() {
-                    rows.push(last.children((0..spare).map(|_| div().flex_1())));
-                }
-                section_named(section.name(), v_flex().gap_2().children(rows)).into_any_element()
+                // Tiles of one width, as many to a row as fit: stretched over
+                // a wide window, two of them were mostly empty.
+                let tiles: Vec<AnyElement> = albums.into_iter().map(|album| self.album_tile(album, p, cx)).collect();
+                section_named(section.name(), h_flex().flex_wrap().gap_2().children(tiles)).into_any_element()
             }
             Section::RecentlyAdded => {
                 let cards = lib.recent_albums.iter().take(12).map(|&album| self.album_card(album, p, cx)).collect();
@@ -7942,8 +7935,8 @@ impl Shell {
         let view = View::Album { artist: album.artist.clone(), title: album.title.clone() };
         let tile = h_flex()
             .id(("album-tile", index))
-            .flex_1()
-            .min_w_0()
+            .flex_none()
+            .w(px(256.))
             .h(px(56.))
             .pr_3()
             .gap_3()
