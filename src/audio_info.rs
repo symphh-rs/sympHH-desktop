@@ -142,7 +142,12 @@ pub fn report(facts: &Facts) -> Report {
     .into_iter()
     .flatten()
     .collect();
-    let limiter = if limiting { format!("Holding back {:.1} dB", snapshot.held_db) } else { "Idle".into() };
+    let limiter = match format!("{:.1}", snapshot.held_db) {
+        _ if !limiting => "Idle".into(),
+        // It acts, so it never reads as nothing.
+        held if held == "0.0" => "Holding back under 0.1 dB".into(),
+        held => format!("Holding back {held} dB"),
+    };
     let processing = Stage {
         name: "Processing",
         value: FLOAT.into(),
@@ -459,6 +464,13 @@ mod tests {
         case.snapshot.held_db = 1.2;
         let report = case.report();
         assert_eq!(says(&report.stages[1], "Limiter"), lit("Holding back 1.2 dB"));
+        assert!(report.changed.contains(&"limiter"));
+        case.snapshot.held_db = 0.06;
+        assert_eq!(says(&case.report().stages[1], "Limiter"), lit("Holding back 0.1 dB"));
+        // Too little to put a figure to, and still acting.
+        case.snapshot.held_db = 0.02;
+        let report = case.report();
+        assert_eq!(says(&report.stages[1], "Limiter"), lit("Holding back under 0.1 dB"));
         assert!(report.changed.contains(&"limiter"));
 
         let mut case = base();
