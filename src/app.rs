@@ -417,8 +417,10 @@ impl Trail {
             return Place::top_of(to);
         }
         // Going to where one just came from is a step back: an album's
-        // artist, from the album that was opened on the artist's page.
-        if self.0.last().is_some_and(|last| last.view == to && !last.searching()) {
+        // artist, from the album that was opened on the artist's page. Not
+        // from the results of a search, though: those are a place to come
+        // back to, and Back must not pass them by.
+        if !from.searching() && self.0.last().is_some_and(|last| last.view == to && !last.searching()) {
             return self.0.pop().unwrap_or_else(|| Place::top_of(to));
         }
         // The page that is open already, asked for again, is no step.
@@ -958,6 +960,7 @@ pub struct Shell {
     banner: Option<Arc<RenderImage>>,
     banner_key: Option<(PathBuf, Mood)>,
     banner_made: usize,
+    banner_since: std::time::Instant,
     /// Which Settings tab is showing.
     settings_tab: usize,
     /// Smoothed loudness per frequency band, and the latest waveform, for the visualiser.
@@ -1277,6 +1280,7 @@ impl Shell {
             banner: None,
             banner_key: None,
             banner_made: 0,
+            banner_since: std::time::Instant::now(),
             settings_tab: 0,
             levels: vec![0.; 48],
             wave: vec![0.; WAVE_POINTS * WAVE_LAYERS.len()],
@@ -4387,8 +4391,7 @@ impl Shell {
         let View::Artist(name) = &self.view else { return };
         let picture = self.library.artists.iter().find(|artist| artist.name == *name).and_then(|a| a.picture.clone());
         let mood = Mood { dark: Theme::global(cx).is_dark(), grey: self.settings.color_style == ColorStyle::Mono };
-        // The true-black theme is for black: no picture behind anything.
-        let key = picture.filter(|_| self.settings.backdrop()).map(|path| (path, mood));
+        let key = picture.filter(|_| crate::artist::banner_in_colour(self.settings.theme)).map(|path| (path, mood));
         if self.banner_key == key {
             return;
         }
@@ -4419,6 +4422,7 @@ impl Shell {
             cx.drop_image(before, Some(window));
         }
         self.banner_made += 1;
+        self.banner_since = std::time::Instant::now();
         cx.notify();
     }
 
@@ -4446,13 +4450,10 @@ impl Shell {
         self.naming_playlist = false;
         self.about_open = false;
         self.biographies.visit();
-        match self.view.clone() {
-            View::Artist(name) => self.ask_biography(&name, cx),
-            // The banner goes with the page it was for.
-            _ => {
-                self.banner_key = None;
-                self.set_banner(None, window, cx);
-            }
+        // The banner of the artist's page seen last is kept, so that coming
+        // back to it from one of their albums finds it as it was.
+        if let View::Artist(name) = self.view.clone() {
+            self.ask_biography(&name, cx);
         }
         // A page that is opened shows itself, not what was searched for over
         // the one before. A place gone back to has its search again.
@@ -4476,9 +4477,9 @@ impl Shell {
     /// be clicked here must `occlude` the bar behind it.
     ///
     /// The window's own buttons come after all this, and what does not fit
-    /// pushes them out of the window. So nothing here has a width it insists
-    /// on: the two sides share what the search box leaves, and in a narrow
-    /// window the search box is the one that gives way.
+    /// pushes them out of the window. So the two sides have no width they
+    /// insist on: they share what the search box leaves, which is enough
+    /// for both down to the narrowest the window can be made.
     fn title_bar(&self, p: Palette, cx: &mut Context<Self>) -> impl IntoElement {
         TitleBar::new().h(px(52.)).child(
             h_flex()
@@ -4500,7 +4501,6 @@ impl Shell {
                     h_flex()
                         .occlude()
                         .w(px(440.))
-                        .min_w(px(160.))
                         .h(px(36.))
                         .px_3()
                         .rounded_full()
@@ -8079,21 +8079,30 @@ impl Shell {
         let dark = Theme::global(cx).is_dark();
         // Under the panel's rounded corners, unless a notice sits above the page.
         let corner = if self.notice.is_some() { px(0.) } else { PANEL_CORNER };
+        const FADE: Duration = Duration::from_millis(260);
         let behind = match &self.banner {
-            Some(picture) => img(ImageSource::Render(picture.clone()))
-                .absolute()
-                .top_0()
-                .left_0()
-                .size_full()
-                .rounded_t(corner)
-                .object_fit(ObjectFit::Cover)
-                .with_animation(("banner", self.banner_made), Animation::new(Duration::from_millis(260)), |picture, t| {
-                    picture.opacity(t)
-                })
-                .into_any_element(),
-            // One is being made, or the theme wants nothing behind things:
-            // the true-black theme is for black, also where there is no picture.
-            None if artist.picture.is_some() || !self.settings.backdrop() => div().into_any_element(),
+            Some(picture) => {
+                let shown = img(ImageSource::Render(picture.clone()))
+                    .absolute()
+                    .top_0()
+                    .left_0()
+                    .size_full()
+                    .rounded_t(corner)
+                    .object_fit(ObjectFit::Cover);
+                // New, it fades in. On coming back to the page it is simply there.
+                if self.banner_since.elapsed() < FADE {
+                    shown
+                        .with_animation(("banner", self.banner_made), Animation::new(FADE), |picture, t| picture.opacity(t))
+                        .into_any_element()
+                } else {
+                    shown.into_any_element()
+                }
+            }
+            // One is being made, or the theme is the black one, which has
+            // no colour here even where there is no picture.
+            None if artist.picture.is_some() || !artist::banner_in_colour(self.settings.theme) => {
+                div().into_any_element()
+            }
             None => {
                 let hue = hue_of(&artist.name);
                 let (near, far) = if dark { (0.30, 0.16) } else { (0.84, 0.72) };
@@ -10027,6 +10036,25 @@ mod tests {
         // But from the search results over it, it is one.
         trail.leave(searched(album("Saitei Kaiwai"), "kaiwai"), album("Saitei Kaiwai"));
         assert_eq!(trail.back(&album("Saitei Kaiwai")), Some(searched(album("Saitei Kaiwai"), "kaiwai")));
+    }
+
+    #[test]
+    fn a_search_is_never_skipped_on_the_way_back() {
+        // Artists, an artist, their album; then a search there, and "Go to
+        // artist" on a result. The artist is where one came from, but the
+        // results are where one is.
+        let artist = View::Artist("tuki.".into());
+        let mut trail = Trail::default();
+        trail.leave(Place::top_of(View::Artists), artist.clone());
+        trail.leave(Place::top_of(artist.clone()), album("Saitei Kaiwai"));
+        let results = searched(album("Saitei Kaiwai"), "kaiwai");
+        assert_eq!(trail.leave(results.clone(), artist.clone()), Place::top_of(artist.clone()));
+        assert_eq!(trail.back(&artist), Some(results.clone()));
+        // The same through the now-playing page.
+        trail.leave(Place::top_of(album("Saitei Kaiwai")), View::Player);
+        trail.leave(Place::top_of(View::Player), artist.clone());
+        trail.leave(searched(artist.clone(), "tuki"), View::Player);
+        assert_eq!(trail.back(&View::Player), Some(searched(artist, "tuki")));
     }
 
     #[test]

@@ -111,6 +111,30 @@ pub fn biography(source: &SourceConfig, artist_id: &str) -> Result<Option<String
     }
 }
 
+/// A year as servers send it: a number as a rule, text from some, and from
+/// some nothing of use. Whatever is not a whole year above 0 is no year, and
+/// never an error: one odd field must not cost a library its songs.
+pub(crate) fn loose_year<'de, D: serde::Deserializer<'de>>(from: D) -> std::result::Result<Option<u32>, D::Error> {
+    use serde::Deserialize as _;
+    let year = match serde_json::Value::deserialize(from)? {
+        serde_json::Value::Number(number) => number.as_u64(),
+        serde_json::Value::String(text) => text.trim().parse().ok(),
+        _ => None,
+    };
+    Ok(year.and_then(|year| u32::try_from(year).ok()).filter(|year| *year > 0))
+}
+
+/// An id as text, whether the server sent it as text or as a number.
+pub(crate) fn loose_id<'de, D: serde::Deserializer<'de>>(from: D) -> std::result::Result<Option<String>, D::Error> {
+    use serde::Deserialize as _;
+    let id = match serde_json::Value::deserialize(from)? {
+        serde_json::Value::String(text) => Some(text),
+        serde_json::Value::Number(number) => Some(number.to_string()),
+        _ => None,
+    };
+    Ok(id.filter(|id| !id.is_empty()))
+}
+
 /// The libraries a source's server keeps its songs in. Only Subsonic servers
 /// are asked.
 pub fn libraries(source: &SourceConfig) -> Result<Vec<subsonic::ServerLibrary>> {

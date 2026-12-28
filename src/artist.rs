@@ -44,7 +44,9 @@ pub fn songs(library: &Library, albums: &[usize]) -> Vec<usize> {
 }
 
 /// Whether `text` needs more than `lines` lines of `width` pixels, at the
-/// size the page's text has. A guess from the characters, not a measurement.
+/// size the page's text has. A guess from the characters, not a measurement,
+/// and one that would sooner say yes: "More" on text that just fits costs
+/// nothing, while text cut short with no "More" cannot be read to its end.
 pub fn runs_over(text: &str, width: f32, lines: usize) -> bool {
     // A letter of the page's text is about this wide; a wide character, as
     // of Chinese, Japanese or Korean, twice that.
@@ -53,8 +55,10 @@ pub fn runs_over(text: &str, width: f32, lines: usize) -> bool {
         matches!(u32::from(c),
             0x1100..=0x115F | 0x2E80..=0xA4CF | 0xAC00..=0xD7A3 | 0xF900..=0xFAFF | 0xFE30..=0xFE4F | 0xFF00..=0xFF60 | 0xFFE0..=0xFFE6)
     };
+    // Lines break at words, so none of them is full to its end.
+    const FULL: f32 = 0.88;
     let needed: f32 = text.chars().map(|c| if wide(c) { LETTER * 2. } else { LETTER }).sum();
-    needed > width * lines as f32
+    needed > width * lines as f32 * FULL
 }
 
 /// The most albums and songs the page lists. Someone credited on thousands,
@@ -66,6 +70,13 @@ pub const MOST_SONGS: usize = 200;
 /// and `rest`, which says where the others are. `None` when all is shown.
 pub fn cut_note(shown: usize, total: usize, noun: &str, rest: &str) -> Option<String> {
     (shown < total).then(|| format!("Showing {shown} of {}. {rest}", plural(total, noun)))
+}
+
+/// Whether the banner has the artist's colours behind it. The true-black
+/// theme is for black, so there it has none. This is not the visualiser's
+/// own choice of a backdrop, which says nothing about pages.
+pub fn banner_in_colour(theme: crate::config::ThemeChoice) -> bool {
+    theme != crate::config::ThemeChoice::Black
 }
 
 /// The sizes of the banner at the top of the page.
@@ -91,7 +102,8 @@ pub fn banner(pane_height: f32) -> Banner {
 
 #[cfg(test)]
 mod tests {
-    use super::{Banner, album_line, albums_newest_first, banner, counts, cut_note, runs_over, songs};
+    use super::{Banner, album_line, albums_newest_first, banner, banner_in_colour, counts, cut_note, runs_over, songs};
+    use crate::config::ThemeChoice;
     use crate::library::{Library, Locator, Track};
 
     fn track(album: &str, title: &str, year: Option<u32>) -> Track {
@@ -168,12 +180,25 @@ mod tests {
 
     #[test]
     fn more_is_offered_only_for_long_text() {
-        // 700 wide holds a hundred letters a line, or fifty wide characters.
-        assert!(!runs_over(&"a".repeat(300), 700., 3));
+        // 700 wide holds a hundred letters a line, or fifty wide characters,
+        // if no room were lost where the lines break. Some always is, so
+        // text that comes near three full lines counts as running over:
+        // "More" on text that just fits costs nothing, and text that is cut
+        // with no "More" cannot be read to its end.
+        assert!(!runs_over(&"a".repeat(250), 700., 3));
+        assert!(runs_over(&"a".repeat(280), 700., 3));
         assert!(runs_over(&"a".repeat(301), 700., 3));
-        assert!(!runs_over(&"あ".repeat(150), 700., 3));
-        assert!(runs_over(&"あ".repeat(151), 700., 3));
+        assert!(!runs_over(&"あ".repeat(125), 700., 3));
+        assert!(runs_over(&"あ".repeat(140), 700., 3));
         assert!(runs_over(&format!("{}{}", "a".repeat(200), "月".repeat(51)), 700., 3));
         assert!(!runs_over("", 700., 3));
+    }
+
+    #[test]
+    fn only_the_black_theme_has_no_colour_behind_the_banner() {
+        assert!(!banner_in_colour(ThemeChoice::Black));
+        for theme in [ThemeChoice::System, ThemeChoice::Light, ThemeChoice::Dark] {
+            assert!(banner_in_colour(theme), "{theme:?}");
+        }
     }
 }

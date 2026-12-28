@@ -14,37 +14,83 @@ pub fn listed_id<'a>(listed: &'a [SourceArtist], name: &str) -> Option<&'a str> 
 
 /// A biography as plain text on one line, or `None` if nothing is left of it.
 pub fn clean(text: &str) -> Option<String> {
-    let plain = entities(&without_tags(text));
-    let settled = plain.split_whitespace().collect::<Vec<_>>().join(" ");
+    let plain = entities(&without_tags(start_of(text, MOST_READ)));
+    let mut settled = plain.split_whitespace().collect::<Vec<_>>().join(" ");
+    if let Some((end, _)) = settled.char_indices().nth(MOST) {
+        // Cut at a word, and say that there was more.
+        let cut = settled[..end].rfind(' ').unwrap_or(end);
+        settled.truncate(cut);
+        settled.push('…');
+    }
     // A full stop left over from a sentence that was all link says nothing.
     (settled.chars().filter(|c| c.is_alphanumeric()).count() >= 2).then_some(settled)
+}
+
+/// The most characters of a biography that are kept. What servers send is a
+/// few paragraphs; this is several pages.
+pub const MOST: usize = 6000;
+
+/// How much of what a server sent is read at all, in bytes.
+const MOST_READ: usize = 256 * 1024;
+
+/// The first `most` bytes of `text`, or fewer so as not to split a character.
+fn start_of(text: &str, most: usize) -> &str {
+    let mut end = most.min(text.len());
+    while !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    &text[..end]
 }
 
 /// What ends a line or a block on a page. Their place is taken by a space.
 const BREAKS: [&str; 13] = ["br", "p", "div", "li", "ul", "ol", "tr", "h1", "h2", "h3", "h4", "h5", "h6"];
 
-/// `text` with its tags taken out, and with them the link that only says to
-/// read more elsewhere (Last.fm ends every summary with one).
+/// `text` with its tags taken out, and with them what a page would not show
+/// (scripts, styles, comments) and the link that only says to read more
+/// elsewhere (Last.fm ends every summary with one).
+///
+/// The text is gone through once, whatever is in it: a reply of nothing but
+/// brackets must not keep a thread busy for minutes.
 fn without_tags(text: &str) -> String {
     let mut plain = String::with_capacity(text.len());
     let mut rest = text;
+    // Once no ">" is left, no "<" after it opens a tag, and it is not looked for again.
+    let mut closers_left = true;
     while let Some(start) = rest.find('<') {
         plain.push_str(&rest[..start]);
         let after = &rest[start + 1..];
-        let is_tag = after.starts_with(|c: char| c.is_ascii_alphabetic() || c == '/');
-        let Some(end) = after.find('>').filter(|_| is_tag) else {
-            // A lone "<", as in "<3".
+        if let Some(comment) = after.strip_prefix("!--") {
+            rest = comment.find("-->").map_or("", |end| &comment[end + 3..]);
+            continue;
+        }
+        let opens = closers_left && after.starts_with(|c: char| c.is_ascii_alphabetic() || c == '/');
+        let Some(end) = opens.then(|| after.find('>')).flatten() else {
+            // A lone "<", as in "<3", or a tag that never ends.
+            closers_left &= !opens;
             plain.push('<');
             rest = after;
             continue;
         };
-        let name: String =
-            after[..end].trim_start_matches('/').chars().take_while(char::is_ascii_alphanumeric).collect::<String>().to_lowercase();
+        let closing = after.starts_with('/');
+        let name: String = after[..end]
+            .trim_start_matches('/')
+            .chars()
+            .take_while(char::is_ascii_alphanumeric)
+            .collect::<String>()
+            .to_lowercase();
         rest = &after[end + 1..];
-        if name == "a" && !after.starts_with('/') {
-            let said = rest.find("</").map_or(rest, |close| &rest[..close]);
-            if said.trim_start().to_lowercase().starts_with("read more") {
-                rest = &rest[said.len()..];
+        if closing {
+            if BREAKS.contains(&name.as_str()) {
+                plain.push(' ');
+            }
+        } else if name == "script" || name == "style" {
+            // Up to its end; the closing tag goes as any tag does.
+            rest = closing_tag(rest, &name).map_or("", |at| &rest[at..]);
+        } else if name == "a" {
+            // Only the start of what it says is looked at.
+            let says: String = rest.trim_start().chars().take(9).collect::<String>().to_lowercase();
+            if says == "read more" {
+                rest = rest.find("</").map_or("", |close| &rest[close..]);
             }
         } else if BREAKS.contains(&name.as_str()) {
             plain.push(' ');
@@ -52,6 +98,14 @@ fn without_tags(text: &str) -> String {
     }
     plain.push_str(rest);
     plain
+}
+
+/// Where the closing tag of `name` starts in `text`, in whatever case.
+fn closing_tag(text: &str, name: &str) -> Option<usize> {
+    text.match_indices("</").map(|(at, _)| at).find(|at| {
+        text[at + 2..].bytes().zip(name.bytes()).filter(|(found, wanted)| found.eq_ignore_ascii_case(wanted)).count()
+            == name.len()
+    })
 }
 
 /// `text` with its entities written out: "&amp;" as "&", "&#39;" as "'".
@@ -62,8 +116,9 @@ fn entities(text: &str) -> String {
     while let Some(start) = rest.find('&') {
         plain.push_str(&rest[..start]);
         let after = &rest[start + 1..];
-        let known = after.find(';').filter(|end| *end <= 10).and_then(|end| Some((entity(&after[..end])?, end)));
-        match known {
+        // No entity is longer than this, so no further is looked.
+        let end = after.bytes().take(11).position(|byte| byte == b';');
+        match end.and_then(|end| Some((entity(&after[..end])?, end))) {
             Some((character, end)) => {
                 plain.push(character);
                 rest = &after[end + 1..];
@@ -85,7 +140,8 @@ fn entity(name: &str) -> Option<char> {
             Some(hex) => u32::from_str_radix(hex, 16).ok()?,
             None => number.parse().ok()?,
         };
-        return char::from_u32(code).filter(|c| !c.is_control());
+        // A line break written out as a number is white space like any other.
+        return char::from_u32(code).map(|c| if c.is_control() { ' ' } else { c });
     }
     Some(match name {
         "amp" => '&',
@@ -124,7 +180,7 @@ fn entity(name: &str) -> Option<char> {
 
 #[cfg(test)]
 mod tests {
-    use super::{clean, listed_id};
+    use super::{MOST, clean, listed_id};
     use crate::library::SourceArtist;
 
     fn artist(name: &str, id: Option<&str>) -> SourceArtist {
@@ -140,6 +196,28 @@ mod tests {
         assert_eq!(clean("<p>One.</p><p>Two.<br>Three.</p>").as_deref(), Some("One. Two. Three."));
         // A link in the text keeps its words; an entity nobody knows stays as it is.
         assert_eq!(clean("By <a href=\"x\">Ado</a> &bogus; &amp;amp;").as_deref(), Some("By Ado &bogus; &amp;"));
+    }
+
+    #[test]
+    fn a_careless_servers_biography_is_still_fit_to_show() {
+        // Line breaks written as entities are white space.
+        assert_eq!(clean("One.&#10;&#13;Two.&#9;Three.").as_deref(), Some("One. Two. Three."));
+        // What a page would not show is not shown here either.
+        let hidden = "A<script>alert(1)</script>B <style>p { color: red }</style><!-- a note -->C";
+        assert_eq!(clean(hidden).as_deref(), Some("AB C"));
+        // Far more than anyone writes about an artist is cut short, at a word.
+        let kept = clean(&"word ".repeat(10_000)).unwrap();
+        assert!(kept.chars().count() <= MOST + 1 && kept.ends_with("word…"), "{} characters", kept.chars().count());
+        assert_eq!(clean(&"word ".repeat(40)).unwrap(), "word ".repeat(40).trim_end());
+    }
+
+    #[test]
+    fn a_reply_of_nothing_but_brackets_is_read_through_once() {
+        let started = std::time::Instant::now();
+        for hostile in ["<", "&", "<a>", "<a href=", "&amp"] {
+            clean(&hostile.repeat(30_000));
+        }
+        assert!(started.elapsed() < std::time::Duration::from_secs(3), "{:?}", started.elapsed());
     }
 
     #[test]

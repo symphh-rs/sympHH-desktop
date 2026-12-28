@@ -393,6 +393,7 @@ struct ArtistIndex {
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct ArtistReply {
+    #[serde(default, deserialize_with = "crate::sources::loose_id")]
     id: Option<String>,
     #[serde(default)]
     name: String,
@@ -492,6 +493,7 @@ struct Song {
     sampling_rate: Option<u32>,
     replay_gain: Option<ReplayGain>,
     /// Servers that do not know it send 0, or leave it out.
+    #[serde(default, deserialize_with = "crate::sources::loose_year")]
     year: Option<u32>,
 }
 
@@ -531,7 +533,7 @@ impl Song {
             sample_rate: self.sampling_rate.filter(|r| *r > 0),
             gain_track: self.replay_gain.as_ref().and_then(|g| g.track_gain),
             gain_album: self.replay_gain.as_ref().and_then(|g| g.album_gain),
-            year: self.year.filter(|year| *year > 0),
+            year: self.year,
         }
     }
 }
@@ -545,8 +547,7 @@ impl ArtistReply {
         let picture = picture_id
             .as_ref()
             .and_then(|id| crate::sources::cover_path(&format!("subsonic\n{source_id}\n{id}")).ok());
-        let id = self.id.filter(|id| !id.is_empty());
-        (!name.is_empty()).then(|| SourceArtist { name: name.to_string(), id, picture_id, picture })
+        (!name.is_empty()).then(|| SourceArtist { name: name.to_string(), id: self.id, picture_id, picture })
     }
 }
 
@@ -641,6 +642,20 @@ mod tests {
         let bare = it.next().unwrap().into_track("src");
         assert_eq!((bare.title.as_str(), bare.artist.as_str()), ("Untitled", "Unknown artist"));
         assert_eq!(bare.year, None, "a year of 0 is no year");
+        // A year that is not a number as it should be never costs the songs.
+        let loose = r#"{"subsonic-response":{"status":"ok","searchResult3":{"song":[
+            {"id":"1","title":"a","year":"2024"},{"id":"2","title":"b","year":"n/a"},
+            {"id":"3","title":"c","year":null},{"id":"4","title":"d","year":2024.5},{"id":"5","title":"e","year":-3}
+        ]}}}"#;
+        let years: Vec<Option<u32>> = parse_response(loose)
+            .unwrap()
+            .search_result3
+            .unwrap()
+            .song
+            .into_iter()
+            .map(|song| song.into_track("src").year)
+            .collect();
+        assert_eq!(years, [Some(2024), None, None, None, None]);
     }
 
     #[test]
@@ -694,6 +709,11 @@ mod tests {
         assert!(artists[1..].iter().all(|a| a.picture_id.is_none() && a.picture.is_none()));
         let absent = r#"{"subsonic-response":{"status":"ok"}}"#;
         assert!(artists_from(parse_response(absent).unwrap(), "src").is_empty());
+        // An id sent as a number is an id all the same.
+        let numbered = r#"{"subsonic-response":{"status":"ok","artists":{"index":[{"name":"A","artist":[
+            {"id":17,"name":"Ado"},{"id":null,"name":"Eve"}]}]}}}"#;
+        let ids: Vec<_> = artists_from(parse_response(numbered).unwrap(), "src").into_iter().map(|a| a.id).collect();
+        assert_eq!(ids, [Some("17".to_string()), None]);
     }
 
     /// A stand-in server on this machine: it answers each request with the

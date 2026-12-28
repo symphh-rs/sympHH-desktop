@@ -274,6 +274,7 @@ struct Item {
     media_sources: Vec<MediaSource>,
     /// The server's loudness correction for this track, in decibels.
     normalization_gain: Option<f32>,
+    #[serde(default, deserialize_with = "crate::sources::loose_year")]
     production_year: Option<u32>,
 }
 
@@ -335,7 +336,7 @@ impl Item {
             sample_rate: audio.and_then(|a| a.sample_rate).filter(|r| *r > 0),
             gain_track: self.normalization_gain,
             gain_album: None,
-            year: self.production_year.filter(|year| *year > 0),
+            year: self.production_year,
         }
     }
 }
@@ -390,6 +391,10 @@ mod tests {
         let years: Vec<Option<u32>> =
             parse_items(sent).unwrap().into_iter().map(|item| item.into_track("src").year).collect();
         assert_eq!(years, [Some(2025), None, None]);
+        let loose = br#"{"Items":[{"Id":"a","Name":"Text","ProductionYear":"2025"},{"Id":"b","Name":"Odd","ProductionYear":[1]}]}"#;
+        let years: Vec<Option<u32>> =
+            parse_items(loose).unwrap().into_iter().map(|item| item.into_track("src").year).collect();
+        assert_eq!(years, [Some(2025), None], "a year that is not a number never costs the songs");
     }
 
     #[test]
