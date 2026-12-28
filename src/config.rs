@@ -7,6 +7,7 @@ use anyhow::{Context as _, Result};
 use serde::{Deserialize, Serialize};
 
 use crate::dictionary::Dictionary;
+use crate::library::LyricsTiming;
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "lowercase")]
@@ -506,6 +507,55 @@ pub struct Collections {
     pub playlists: Vec<Playlist>,
     /// Tracks whose lyrics the user chose a source for.
     pub lyrics: Vec<LyricsPick>,
+    /// Lyrics the user moved to fit their song.
+    #[serde(deserialize_with = "lenient_timings")]
+    pub lyric_timings: Vec<LyricsTimed>,
+}
+
+/// A delay and a speed kept for one text of a track's lyrics.
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct LyricsTimed {
+    pub track: crate::library::TrackKey,
+    /// The lyrics found online, not the track's own: two texts, two timings.
+    pub online: bool,
+    pub delay: f32,
+    pub speed: f32,
+}
+
+/// The kept timings as the file has them. Whatever in it is not a timing of
+/// a track is passed over, and what is out of range is brought in: this list
+/// lives with the liked songs and the playlists, and must never cost them.
+fn lenient_timings<'de, D: serde::Deserializer<'de>>(from: D) -> Result<Vec<LyricsTimed>, D::Error> {
+    use serde_json::Value;
+    let Value::Array(items) = Value::deserialize(from)? else { return Ok(Vec::new()) };
+    let timed = items.into_iter().filter_map(|item| {
+        let track = serde_json::from_value(item.get("track")?.clone()).ok()?;
+        let number = |name: &str, rest: f32| item.get(name).and_then(Value::as_f64).map_or(rest, |n| n as f32);
+        let timing = LyricsTiming { delay: number("delay", 0.), speed: number("speed", 1.) }.tidied();
+        let online = item.get("online").and_then(Value::as_bool).unwrap_or(false);
+        timing.is_set().then_some(LyricsTimed { track, online, delay: timing.delay, speed: timing.speed })
+    });
+    Ok(timed.collect())
+}
+
+impl Collections {
+    /// How a track's lyrics are moved to fit it: its own, or the ones found
+    /// `online`. At rest when the user never moved them.
+    pub fn lyric_timing(&self, track: &crate::library::TrackKey, online: bool) -> LyricsTiming {
+        self.lyric_timings
+            .iter()
+            .find(|timed| &timed.track == track && timed.online == online)
+            .map_or_else(LyricsTiming::default, |timed| LyricsTiming { delay: timed.delay, speed: timed.speed })
+    }
+
+    /// Keep `timing` for those lyrics; at rest, keep nothing.
+    pub fn set_lyric_timing(&mut self, track: crate::library::TrackKey, online: bool, timing: LyricsTiming) {
+        let timing = timing.tidied();
+        self.lyric_timings.retain(|timed| !(timed.track == track && timed.online == online));
+        if timing.is_set() {
+            self.lyric_timings.push(LyricsTimed { track, online, delay: timing.delay, speed: timing.speed });
+        }
+    }
 }
 
 /// Which lyrics to show for a track that may have them in two places.
@@ -615,6 +665,62 @@ pub fn save_sources(sources: &[SourceConfig]) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A track of a made-up source.
+    fn key(id: &str) -> crate::library::TrackKey {
+        crate::library::TrackKey { source_id: "s".into(), locator: crate::library::Locator::Subsonic(id.into()) }
+    }
+
+    #[test]
+    fn a_songs_lyrics_keep_their_delay_and_speed() {
+        let mut kept = Collections::default();
+        let moved = LyricsTiming { delay: 0.3, speed: 1.05 };
+        kept.set_lyric_timing(key("a"), true, moved);
+        assert_eq!(kept.lyric_timing(&key("a"), true), moved);
+        // The track's own lyrics are another text, with a timing of their own.
+        assert_eq!(kept.lyric_timing(&key("a"), false), LyricsTiming::default());
+        assert_eq!(kept.lyric_timing(&key("b"), true), LyricsTiming::default());
+        kept.set_lyric_timing(key("a"), false, LyricsTiming { delay: -1., speed: 1. });
+        assert_eq!((kept.lyric_timing(&key("a"), true), kept.lyric_timings.len()), (moved, 2));
+        // It survives the file.
+        let json = serde_json::to_string(&kept).unwrap();
+        assert_eq!(serde_json::from_str::<Collections>(&json).unwrap(), kept);
+        // Set again: still one entry for that text, with the new value.
+        kept.set_lyric_timing(key("a"), true, LyricsTiming { delay: 2., speed: 1. });
+        assert_eq!((kept.lyric_timing(&key("a"), true).delay, kept.lyric_timings.len()), (2., 2));
+        // Back at rest, nothing is kept for it.
+        kept.set_lyric_timing(key("a"), true, LyricsTiming::default());
+        kept.set_lyric_timing(key("a"), false, LyricsTiming::default());
+        assert!(kept.lyric_timings.is_empty());
+    }
+
+    #[test]
+    fn odd_lyric_timings_never_cost_the_likes() {
+        let track = serde_json::to_string(&key("a")).unwrap();
+        let odd = [
+            "7".to_string(),
+            "\"none\"".to_string(),
+            "null".to_string(),
+            "{}".to_string(),
+            "[7, null, {\"online\": true}, {\"track\": 3}]".to_string(),
+            format!("[{{\"track\": {track}, \"online\": \"yes\", \"delay\": \"soon\", \"speed\": 0}}]"),
+        ];
+        for timings in odd {
+            let json = format!("{{\"liked\": [{track}], \"lyric_timings\": {timings}}}");
+            let kept: Collections = serde_json::from_str(&json).unwrap_or_else(|err| panic!("{timings}: {err}"));
+            assert_eq!(kept.liked, vec![key("a")], "{timings}");
+            assert!(kept.lyric_timings.is_empty(), "{timings}");
+        }
+        // What can be made out of an entry is kept, brought into range.
+        let json = format!(
+            "{{\"lyric_timings\": [{{\"track\": {track}, \"online\": true, \"delay\": 99, \"speed\": 0}}, \
+             {{\"track\": {track}, \"delay\": 0.5, \"later\": \"field\"}}]}}"
+        );
+        let kept: Collections = serde_json::from_str(&json).unwrap();
+        assert_eq!(kept.lyric_timing(&key("a"), true), LyricsTiming { delay: 10., speed: 1. });
+        assert_eq!(kept.lyric_timing(&key("a"), false), LyricsTiming { delay: 0.5, speed: 1. });
+    }
+
 
     #[test]
     fn settings_tolerate_missing_and_unknown_fields() {
@@ -793,6 +899,7 @@ mod tests {
             liked: vec![key("a")],
             playlists: vec![Playlist { id: "p1".into(), name: "Road trip".into(), tracks: vec![key("a"), key("b")] }],
             lyrics: vec![LyricsPick { track: key("b"), choice: LyricsChoice::Online }],
+            lyric_timings: vec![LyricsTimed { track: key("b"), online: true, delay: -0.4, speed: 1.02 }],
         };
         let json = serde_json::to_string(&collections).unwrap();
         assert_eq!(serde_json::from_str::<Collections>(&json).unwrap(), collections);
