@@ -119,42 +119,52 @@ const SHORTCUTS: [(&str, &str); 24] = [
 ];
 
 /// Free services sympHH asks for things, run by other people at their own cost.
-const ABOUT_SERVICES: [(&str, &str, &str); 6] = [
-    ("LRCLIB", "Lyrics, timed and plain, from a free and open database kept up by its community.", "https://lrclib.net"),
-    ("Apple Music catalogue", "Original titles of songs known by a translated one, to find their lyrics.", "https://music.apple.com"),
-    ("MusicBrainz", "The open music encyclopedia, used to find which release an album is.", "https://musicbrainz.org"),
-    ("Cover Art Archive", "Album covers, a joint project of MusicBrainz and the Internet Archive.", "https://coverartarchive.org"),
-    ("MyMemory", "Machine translation of lyrics, within its free daily allowance.", "https://mymemory.translated.net"),
-    ("GitHub", "Hosts the source code, builds the releases and serves the updates.", "https://github.com/symphh-rs/symphh-player"),
+/// Someone sympHH has to thank: what for in a word or two, who, what for in
+/// a sentence, where they live, and an icon for what they do.
+struct Credit {
+    role: &'static str,
+    name: &'static str,
+    what: &'static str,
+    url: &'static str,
+    icon: Lucide,
+}
+
+const ABOUT_SERVICES: [Credit; 6] = [
+    Credit { role: "Lyrics", name: "LRCLIB", what: "Lyrics, timed and plain, from a free and open database kept up by its community.", url: "https://lrclib.net", icon: Lucide::MicVocal },
+    Credit { role: "Original titles", name: "Apple Music catalogue", what: "Original titles of songs known by a translated one, to find their lyrics.", url: "https://music.apple.com", icon: Lucide::Apple },
+    Credit { role: "Which release", name: "MusicBrainz", what: "The open music encyclopedia, used to find which release an album is.", url: "https://musicbrainz.org", icon: Lucide::Brain },
+    Credit { role: "Album covers", name: "Cover Art Archive", what: "Album covers, a joint project of MusicBrainz and the Internet Archive.", url: "https://coverartarchive.org", icon: Lucide::Images },
+    Credit { role: "Translation", name: "MyMemory", what: "Machine translation of lyrics, within its free daily allowance.", url: "https://mymemory.translated.net", icon: Lucide::Languages },
+    Credit { role: "Code, builds, updates", name: "GitHub", what: "Hosts the source code, builds the releases and serves the updates.", url: "https://github.com/symphh-rs/symphh-player", icon: Lucide::Github },
 ];
 
 /// The software, data and fonts inside sympHH.
-const ABOUT_BUILT_WITH: [(&str, &str, &str); 14] = [
-    ("GPUI", "The interface framework from the Zed editor.", "https://github.com/zed-industries/gpui"),
-    ("GPUI Kit", "Buttons, sliders, menus and the rest of the widgets, from Longbridge.", "https://github.com/longbridge/gpui-kit"),
-    ("Lucide", "The icons.", "https://lucide.dev"),
-    ("rodio and Symphonia", "Decoding and playing audio.", "https://github.com/RustAudio/rodio"),
-    ("Lofty", "Reading tags and embedded covers from music files.", "https://github.com/Serial-ATA/lofty-rs"),
-    ("Lindera and IPADIC", "Splitting Japanese into words and finding their readings, with the IPA dictionary.", "https://github.com/lindera/lindera"),
-    ("SudachiDict", "A larger dictionary for Japanese readings, from Works Applications.", "https://github.com/WorksApplications/SudachiDict"),
-    ("pinyin", "Readings for Chinese lyrics.", "https://github.com/mozillazg/rust-pinyin"),
-    ("material-colors", "Material You colour schemes from an album cover.", "https://github.com/Aiving/material-colors"),
-    ("souvlaki", "Media keys and desktop media controls.", "https://github.com/Sinono3/souvlaki"),
-    ("keepawake", "Keeping the screen on while the visualiser runs.", "https://github.com/segevfiner/keepawake-rs"),
-    ("ureq", "Talking to servers.", "https://github.com/algesten/ureq"),
-    ("Rubik", "The text typeface, by Hubert and Fischer, Meir Sadan and Cyreal.", "https://fonts.google.com/specimen/Rubik"),
-    ("Gabarito", "The display typeface, by Naipe Foundry.", "https://fonts.google.com/specimen/Gabarito"),
+const ABOUT_BUILT_WITH: [Credit; 14] = [
+    Credit { role: "Interface", name: "GPUI", what: "The interface framework from the Zed editor.", url: "https://github.com/zed-industries/gpui", icon: Lucide::AppWindow },
+    Credit { role: "Widgets", name: "GPUI Kit", what: "Buttons, sliders, menus and the rest of the widgets, from Longbridge.", url: "https://github.com/longbridge/gpui-kit", icon: Lucide::Blocks },
+    Credit { role: "Icons", name: "Lucide", what: "The icons.", url: "https://lucide.dev", icon: Lucide::Shapes },
+    Credit { role: "Audio", name: "rodio and Symphonia", what: "Decoding and playing audio.", url: "https://github.com/RustAudio/rodio", icon: Lucide::AudioWaveform },
+    Credit { role: "Tags", name: "Lofty", what: "Reading tags and embedded covers from music files.", url: "https://github.com/Serial-ATA/lofty-rs", icon: Lucide::Tags },
+    Credit { role: "Japanese words", name: "Lindera and IPADIC", what: "Splitting Japanese into words and finding their readings, with the IPA dictionary.", url: "https://github.com/lindera/lindera", icon: Lucide::Scissors },
+    Credit { role: "Japanese dictionary", name: "SudachiDict", what: "A larger dictionary for Japanese readings, from Works Applications.", url: "https://github.com/WorksApplications/SudachiDict", icon: Lucide::BookA },
+    Credit { role: "Chinese readings", name: "pinyin", what: "Readings for Chinese lyrics.", url: "https://github.com/mozillazg/rust-pinyin", icon: Lucide::WholeWord },
+    Credit { role: "Colour", name: "material-colors", what: "Material You colour schemes from an album cover.", url: "https://github.com/Aiving/material-colors", icon: Lucide::Palette },
+    Credit { role: "Media keys", name: "souvlaki", what: "Media keys and desktop media controls.", url: "https://github.com/Sinono3/souvlaki", icon: Lucide::KeyboardMusic },
+    Credit { role: "Staying awake", name: "keepawake", what: "Keeping the screen on while the visualiser runs.", url: "https://github.com/segevfiner/keepawake-rs", icon: Lucide::Coffee },
+    Credit { role: "Network", name: "ureq", what: "Talking to servers.", url: "https://github.com/algesten/ureq", icon: Lucide::Globe },
+    Credit { role: "Text typeface", name: "Rubik", what: "The text typeface, by Hubert and Fischer, Meir Sadan and Cyreal.", url: "https://fonts.google.com/specimen/Rubik", icon: Lucide::Type },
+    Credit { role: "Display typeface", name: "Gabarito", what: "The display typeface, by Naipe Foundry.", url: "https://fonts.google.com/specimen/Gabarito", icon: Lucide::ALargeSmall },
 ];
 
 /// Where ideas came from, and what sympHH plays from.
-const ABOUT_INSPIRED_BY: [(&str, &str, &str); 7] = [
-    ("Navidrome", "A music server sympHH plays from, and the Subsonic API it speaks.", "https://www.navidrome.org"),
-    ("Jellyfin", "The free media server sympHH plays from.", "https://jellyfin.org"),
-    ("Symphonium", "The idea of one player for every source.", "https://symphonium.app"),
-    ("Feishin", "A desktop player for self-hosted music, and how it finds lyrics.", "https://github.com/jeffvli/feishin"),
-    ("cava", "How a good audio visualiser analyses sound.", "https://github.com/karlstav/cava"),
-    ("end-4 dots-hyprland and iNiR", "Material design on the Linux desktop.", "https://github.com/end-4/dots-hyprland"),
-    ("NoCopyrightSounds", "The music in the screenshots.", "https://ncs.io"),
+const ABOUT_INSPIRED_BY: [Credit; 7] = [
+    Credit { role: "Plays from", name: "Navidrome", what: "A music server sympHH plays from, and the Subsonic API it speaks.", url: "https://www.navidrome.org", icon: Lucide::Sailboat },
+    Credit { role: "Plays from", name: "Jellyfin", what: "The free media server sympHH plays from.", url: "https://jellyfin.org", icon: Lucide::Fish },
+    Credit { role: "One player, every source", name: "Symphonium", what: "The idea of one player for every source.", url: "https://symphonium.app", icon: Lucide::Music4 },
+    Credit { role: "Finding lyrics", name: "Feishin", what: "A desktop player for self-hosted music, and how it finds lyrics.", url: "https://github.com/jeffvli/feishin", icon: Lucide::Disc3 },
+    Credit { role: "Analysing sound", name: "cava", what: "How a good audio visualiser analyses sound.", url: "https://github.com/karlstav/cava", icon: Lucide::AudioLines },
+    Credit { role: "Material on Linux", name: "end-4 dots-hyprland and iNiR", what: "Material design on the Linux desktop.", url: "https://github.com/end-4/dots-hyprland", icon: Lucide::LayoutDashboard },
+    Credit { role: "Screenshot music", name: "NoCopyrightSounds", what: "The music in the screenshots.", url: "https://ncs.io", icon: Lucide::Headphones },
 ];
 
 /// Register the shortcuts. Plain keys are off while typing in a text field;
@@ -6825,7 +6835,7 @@ impl Shell {
                 .child(div().font_family(DISPLAY_FONT).text_lg().font_weight(FontWeight::MEDIUM).child(title))
         };
         // One thank-you: a name that opens its site, and what sympHH owes it.
-        let thanks = |n: usize, group: &'static str, (name, what, url): (&'static str, &'static str, &'static str)| {
+        let thanks = |n: usize, group: &'static str, &Credit { name, what, url, .. }: &'static Credit| {
             h_flex()
                 .gap_6()
                 .items_start()
@@ -6842,8 +6852,8 @@ impl Shell {
                 )
                 .child(div().flex_1().min_w_0().text_sm().text_color(p.on_surface_variant).child(what))
         };
-        let group = |title: &'static str, id: &'static str, rows: &[(&'static str, &'static str, &'static str)]| {
-            card(title).children(rows.iter().enumerate().map(|(n, row)| thanks(n, id, *row)))
+        let group = |title: &'static str, id: &'static str, rows: &'static [Credit]| {
+            card(title).children(rows.iter().enumerate().map(|(n, row)| thanks(n, id, row)))
         };
         v_flex()
             .gap_4()
@@ -10873,7 +10883,7 @@ mod tests {
     // Not `super::*`: GPUI has a `test` attribute of its own.
     use super::{
         Arc, Asked, AtomicU64, Dictionary, DictionaryChoice, DictionaryDownload, DictionaryRow, Duration, HashMap, HashSet, Library, Locator, LyricFit, LyricLine, PathBuf,
-        Biographies, Place, PlaylistInfo, album_grid, QUIET_ENERGY, ServerPlaylists, SourceArtist, Trail, View, point, px,
+        ABOUT_BUILT_WITH, ABOUT_INSPIRED_BY, ABOUT_SERVICES, Biographies, Credit, Place, PlaylistInfo, album_grid, QUIET_ENERGY, ServerPlaylists, SourceArtist, Trail, View, point, px,
         SourceConfig, Status, Thinned, Track, TrackKey, album_tracks, all_read, covers_in_use, dictionary_actions, dictionary_row,
         lyric_block,
         readings_of,
@@ -10881,6 +10891,23 @@ mod tests {
         artist_tracks, colour_pieces, drifted, held_tracks, mixed, no_rows_text, seek_redraw, server_playlist_detail, thin_out,
         unknown_tracks, wanted_pictures,
     };
+
+    #[test]
+    fn every_credit_says_what_for_and_where() {
+        assert_eq!((ABOUT_SERVICES.len(), ABOUT_BUILT_WITH.len(), ABOUT_INSPIRED_BY.len()), (6, 14, 7));
+        let all: Vec<&Credit> = ABOUT_SERVICES.iter().chain(&ABOUT_BUILT_WITH).chain(&ABOUT_INSPIRED_BY).collect();
+        for credit in &all {
+            let name = credit.name;
+            assert!(!name.is_empty() && credit.what.ends_with('.'), "{name}: a name and a sentence");
+            let words = credit.role.split_whitespace().count();
+            assert!((1..=4).contains(&words), "{name}: a role of a few words, not {:?}", credit.role);
+            assert!(credit.url.starts_with("https://"), "{name}: {}", credit.url);
+            assert_eq!(all.iter().filter(|other| other.name == name).count(), 1, "{name} twice");
+        }
+        // Each is told apart by its icon within its act, as far as that goes.
+        let icons = |act: &[Credit]| act.iter().map(|credit| format!("{:?}", credit.icon)).collect::<HashSet<_>>().len();
+        assert_eq!((icons(&ABOUT_SERVICES), icons(&ABOUT_BUILT_WITH), icons(&ABOUT_INSPIRED_BY)), (6, 14, 7));
+    }
 
     #[test]
     fn a_row_of_albums_ends_where_the_list_does() {
