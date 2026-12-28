@@ -3103,8 +3103,12 @@ impl Shell {
     }
 
     /// Tell the server of the track that sounds something about it. A file
-    /// on this computer has no server.
+    /// on this computer has no server, and no server is told anything while
+    /// scrobbling is switched off.
     fn tell(&mut self, what: sources::PlayReport) {
+        if !self.settings.scrobble {
+            return;
+        }
         let Some(listening) = self.listening.as_ref().filter(|listening| listening.for_server()) else { return };
         let Some(source) = self.source(&listening.track.source_id) else { return };
         self.reporter.tell(source, &listening.track.locator, what);
@@ -3146,6 +3150,30 @@ impl Shell {
             self.tell(what);
         }
         self.listening = None;
+    }
+
+    /// Switch telling servers what plays on or off. Off: the server of the
+    /// track that sounds is first told that it is over, so that it does not
+    /// go on showing it. On: it is told where the track in the player
+    /// stands. The track is followed all the while, for the record kept
+    /// here, so one that is switched on before it has been heard for long
+    /// enough still counts as played on its server.
+    fn set_scrobbling(&mut self, on: bool) {
+        if !on {
+            if let Some(what) = self.listening.as_ref().map(Listening::over) {
+                self.tell(what);
+            }
+        }
+        self.settings.scrobble = on;
+        self.save_settings();
+        if on {
+            if let Some(what) = self.listening.as_ref().map(Listening::started) {
+                self.tell(what);
+            }
+            if let Some(what) = self.listening.as_ref().filter(|_| !self.playing).map(|listening| listening.paused(true)) {
+                self.tell(what);
+            }
+        }
     }
 
     /// Volume-levelling gain for a track under the current setting, in decibels.
@@ -7339,6 +7367,20 @@ impl Shell {
                                 this.save_settings();
                                 this.lyrics = Lyrics::Unloaded;
                                 this.fetch_online_covers(cx);
+                                cx.notify();
+                            })),
+                        p,
+                    ))
+                    .child(setting_row(
+                        "Scrobble to your server",
+                        "Tells a song's server that the song is on and, once half of it or four minutes \
+                         have been heard, that it was played. The server counts plays by this and may \
+                         pass them on to Last.fm or ListenBrainz. Off: servers are told nothing.",
+                        Switch::new("scrobble")
+                            .checked(self.settings.scrobble)
+                            .accessibility_label("Scrobble to your server")
+                            .on_click(cx.listener(|this, on: &bool, _, cx| {
+                                this.set_scrobbling(*on);
                                 cx.notify();
                             })),
                         p,
