@@ -266,7 +266,7 @@ fn menu_item(shell: &WeakEntity<Shell>, label: impl Into<SharedString>, action: 
     })
 }
 
-#[derive(Clone, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 enum View {
     Home,
     Albums,
@@ -360,6 +360,86 @@ impl View {
             View::Sources => Some(Tab::Sources),
             View::Player | View::Settings => None,
         }
+    }
+
+    /// The page this one belongs under: where Back leads when the way here
+    /// is not known.
+    fn parent(&self) -> Option<View> {
+        match self {
+            View::Album { .. } => Some(View::Albums),
+            View::Artist(_) => Some(View::Artists),
+            View::Liked | View::Playlist(_) | View::ServerPlaylist { .. } => Some(View::Playlists),
+            View::Player | View::Settings => Some(View::Home),
+            _ => None,
+        }
+    }
+}
+
+/// Somewhere the user was: a page, what the search box said over it, and how
+/// far things were scrolled there.
+#[derive(Clone, Debug, PartialEq)]
+struct Place {
+    view: View,
+    /// What the search box said. With something in it, the results covered
+    /// the page.
+    query: String,
+    /// How far the page, the Home page's row of albums and the search
+    /// results were scrolled.
+    page: Point<Pixels>,
+    recent: Point<Pixels>,
+    results: Point<Pixels>,
+}
+
+impl Place {
+    /// A page opened anew: nothing searched for, and at its top.
+    fn top_of(view: View) -> Self {
+        Self { view, query: String::new(), page: Point::default(), recent: Point::default(), results: Point::default() }
+    }
+
+    fn searching(&self) -> bool {
+        !self.query.trim().is_empty()
+    }
+}
+
+/// The places Back leads through, the one left last at the end.
+#[derive(Default)]
+struct Trail(Vec<Place>);
+
+impl Trail {
+    /// How many places are remembered.
+    const MOST: usize = 50;
+
+    /// The user leaves `from` for the page `to`. Returns the place to show.
+    fn leave(&mut self, from: Place, to: View) -> Place {
+        // A tab is a new start.
+        if Tab::ALL.iter().any(|tab| tab.view() == to) {
+            self.0.clear();
+            return Place::top_of(to);
+        }
+        // Going to where one just came from is a step back: an album's
+        // artist, from the album that was opened on the artist's page.
+        if self.0.last().is_some_and(|last| last.view == to && !last.searching()) {
+            return self.0.pop().unwrap_or_else(|| Place::top_of(to));
+        }
+        // The page that is open already, asked for again, is no step.
+        if from.view != to || from.searching() {
+            self.0.push(from);
+            if self.0.len() > Self::MOST {
+                self.0.remove(0);
+            }
+        }
+        Place::top_of(to)
+    }
+
+    /// One step back from the page `from`: the place left last, or the page
+    /// `from` belongs under when the way to it is not known.
+    fn back(&mut self, from: &View) -> Option<Place> {
+        self.0.pop().or_else(|| from.parent().map(Place::top_of))
+    }
+
+    /// Where `back` would lead, without going there.
+    fn before(&self, from: &View) -> Option<Place> {
+        self.0.last().cloned().or_else(|| from.parent().map(Place::top_of))
     }
 }
 
@@ -725,8 +805,8 @@ impl ServerPlaylists {
 
 pub struct Shell {
     view: View,
-    /// Where to return to when the now-playing page is closed.
-    before_player: View,
+    /// The way back from the page that is open.
+    trail: Trail,
     sources: Vec<SourceConfig>,
     status: HashMap<String, Status>,
     /// Tracks per source id, as last synced, and the songs a server playlist
@@ -1083,7 +1163,7 @@ impl Shell {
 
         let mut this = Self {
             view: View::Home,
-            before_player: View::Home,
+            trail: Trail::default(),
             sources,
             status: HashMap::new(),
             synced: HashMap::new(),
@@ -3850,11 +3930,11 @@ impl Shell {
     }
 
     fn toggle_now_playing(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let target = if self.view == View::Player { self.before_player.clone() } else { View::Player };
-        if target == View::Player {
-            self.before_player = self.view.clone();
+        if self.view == View::Player {
+            self.step_back(window, cx);
+        } else {
+            self.go(View::Player, window, cx);
         }
-        self.go(target, window, cx);
     }
 
     /// Open the visualiser over the whole window, and go fullscreen.
@@ -3907,7 +3987,7 @@ impl Shell {
         cx.notify();
     }
 
-    /// Escape: leave the now-playing, album or artist page.
+    /// Escape: close what lies over the page, or else go back a page.
     fn go_back(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.show_shortcuts {
             self.show_shortcuts = false;
@@ -3939,15 +4019,56 @@ impl Shell {
             cx.notify();
             return;
         }
-        let target = match &self.view {
-            View::Player => self.before_player.clone(),
-            View::Album { .. } => View::Albums,
-            View::Artist(_) => View::Artists,
-            View::Liked | View::Playlist(_) | View::ServerPlaylist { .. } => View::Playlists,
-            View::Settings => View::Home,
-            _ => return,
+        self.step_back(window, cx);
+    }
+
+    /// Back to where the open page was reached from: that page, with what
+    /// was searched for there, scrolled as it was.
+    fn step_back(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(place) = self.trail.back(&self.view) {
+            self.show(place, window, cx);
+        }
+    }
+
+    /// Where the user is now, for the way back to it.
+    fn place(&self, cx: &App) -> Place {
+        Place {
+            view: self.view.clone(),
+            query: self.search.read(cx).value().to_string(),
+            page: self.page_scroll.offset(),
+            recent: self.recent_scroll.offset(),
+            results: self.results_scroll.0.borrow().base_handle.offset(),
+        }
+    }
+
+    /// What the button that leads back says: where it leads.
+    fn back_label(&self) -> SharedString {
+        let Some(place) = self.trail.before(&self.view) else { return "Back".into() };
+        if place.searching() {
+            return "Search".into();
+        }
+        let name = match &place.view {
+            View::Home => "Home".to_string(),
+            View::Tracks => "Tracks".to_string(),
+            View::Albums => "Albums".to_string(),
+            View::Artists => "Artists".to_string(),
+            View::Playlists => "Playlists".to_string(),
+            View::Sources => "Sources".to_string(),
+            View::Settings => "Settings".to_string(),
+            View::Player => "Now playing".to_string(),
+            View::Liked => "Liked songs".to_string(),
+            View::Album { title, .. } => title.clone(),
+            View::Artist(name) => name.clone(),
+            View::Playlist(id) => {
+                let list = self.collections.playlists.iter().find(|list| list.id == *id);
+                list.map_or_else(|| "Playlist".to_string(), |list| list.name.clone())
+            }
+            View::ServerPlaylist { source, id } => {
+                let list = self.server_playlists.get(source).and_then(|kept| kept.lists.iter().find(|l| l.id == *id));
+                list.map_or_else(|| "Playlist".to_string(), |list| list.name.clone())
+            }
         };
-        self.go(target, window, cx);
+        shortened(&name, 32).into()
     }
 
     /// Right-click menu for a library track. In a playlist's own page
@@ -4167,24 +4288,32 @@ impl Shell {
 
     // ---- Chrome --------------------------------------------------------
 
+    /// Open a page. Where the user was is kept, so Back leads there again.
     fn go(&mut self, view: View, window: &mut Window, cx: &mut Context<Self>) {
+        let place = self.trail.leave(self.place(cx), view);
+        self.show(place, window, cx);
+    }
+
+    fn show(&mut self, place: Place, window: &mut Window, cx: &mut Context<Self>) {
         // One position serves every list of this kind, so one that is opened
         // anew starts at its top. Back from the now-playing page it stays.
         if self.view == View::Playlists
-            && matches!(view, View::Liked | View::Playlist(_) | View::ServerPlaylist { .. })
+            && matches!(place.view, View::Liked | View::Playlist(_) | View::ServerPlaylist { .. })
         {
             self.playlist_scroll.scroll_to_item(0, ScrollStrategy::Top);
         }
-        self.view = view;
+        self.view = place.view;
         self.momentum.stop();
-        self.page_scroll.set_offset(point(px(0.), px(0.)));
-        self.recent_scroll.set_offset(point(px(0.), px(0.)));
+        self.page_scroll.set_offset(place.page);
+        self.recent_scroll.set_offset(place.recent);
+        self.results_scroll.0.borrow().base_handle.set_offset(place.results);
         self.confirm_remove = None;
         self.confirm_delete = None;
         self.naming_playlist = false;
-        // Leaving search shows the page that was asked for.
-        self.search.update(cx, |input, cx| input.set_value("", window, cx));
-        self.results.clear();
+        // A page that is opened shows itself, not what was searched for over
+        // the one before. A place gone back to has its search again.
+        self.search.update(cx, |input, cx| input.set_value(place.query, window, cx));
+        self.refresh_results(cx);
         // A server's playlists can change at any time, so look again.
         match self.view.clone() {
             View::Playlists => {
@@ -4587,7 +4716,6 @@ impl Shell {
         // under the controls in every mode.
         let art = (side - 64.).min(pane_h - 72. - 360.).clamp(200., 640.);
         let source = self.source(&track.source_id).map(|s| s.label());
-        let back = self.before_player.clone();
         let epoch = self.mode_epoch;
         let tonal = |id: &'static str, icon: Lucide, tip: &'static str| {
             Button::new(id)
@@ -4612,7 +4740,7 @@ impl Shell {
                     .rounded(ButtonRounded::Size(px(20.)))
                     .icon(Icon::new(IconName::ArrowLeft))
                     .label("Back")
-                    .on_click(cx.listener(move |this, _, window, cx| this.go(back.clone(), window, cx))),
+                    .on_click(cx.listener(|this, _, window, cx| this.step_back(window, cx))),
             )
             .child(
                 h_flex()
@@ -7372,8 +7500,8 @@ impl Shell {
                     .pb_4()
                     .gap_3()
                     .child(back_button(
-                        "Playlists",
-                        cx.listener(|this, _, window, cx| this.go(View::Playlists, window, cx)),
+                        self.back_label(),
+                        cx.listener(|this, _, window, cx| this.step_back(window, cx)),
                     ))
                     .child(
                         h_flex()
@@ -7450,8 +7578,8 @@ impl Shell {
                     .pb_4()
                     .gap_3()
                     .child(back_button(
-                        "Playlists",
-                        cx.listener(|this, _, window, cx| this.go(View::Playlists, window, cx)),
+                        self.back_label(),
+                        cx.listener(|this, _, window, cx| this.step_back(window, cx)),
                     ))
                     .child(
                         h_flex()
@@ -7765,7 +7893,7 @@ impl Shell {
         };
         let cards: Vec<_> = artist.albums.iter().map(|&i| self.album_card(i, p, cx)).collect();
         scroll_page("artist", &self.page_scroll)
-            .child(back_button("Artists", cx.listener(|this, _, window, cx| this.go(View::Artists, window, cx))))
+            .child(back_button(self.back_label(), cx.listener(|this, _, window, cx| this.step_back(window, cx))))
             .child(
                 h_flex()
                     .gap_6()
@@ -7809,7 +7937,7 @@ impl Shell {
             })
             .collect();
         scroll_page("album", &self.page_scroll)
-            .child(back_button("Albums", cx.listener(|this, _, window, cx| this.go(View::Albums, window, cx))))
+            .child(back_button(self.back_label(), cx.listener(|this, _, window, cx| this.step_back(window, cx))))
             .child(
                 h_flex()
                     .gap_6()
@@ -8662,6 +8790,15 @@ fn thousands(n: usize) -> String {
     digits
 }
 
+/// `text`, cut to `most` characters at most, the last of them an ellipsis.
+fn shortened(text: &str, most: usize) -> String {
+    if text.chars().count() <= most {
+        return text.to_string();
+    }
+    let kept: String = text.chars().take(most.saturating_sub(1)).collect();
+    format!("{}…", kept.trim_end())
+}
+
 fn plural(n: usize, noun: &str) -> String {
     let digits = thousands(n);
     if n == 1 { format!("{digits} {noun}") } else { format!("{digits} {noun}s") }
@@ -9228,7 +9365,7 @@ fn empty_state(icon: Lucide, title: &str, body: &str, p: Palette) -> Div {
 }
 
 fn back_button(
-    label: &'static str,
+    label: SharedString,
     on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
 ) -> impl IntoElement {
     h_flex().child(
@@ -9434,7 +9571,7 @@ mod tests {
     // Not `super::*`: GPUI has a `test` attribute of its own.
     use super::{
         Arc, Asked, AtomicU64, Dictionary, DictionaryChoice, DictionaryDownload, DictionaryRow, Duration, HashMap, HashSet, Library, Locator, LyricFit, LyricLine, PathBuf,
-        PlaylistInfo, QUIET_ENERGY, ServerPlaylists, SourceArtist,
+        Place, PlaylistInfo, QUIET_ENERGY, ServerPlaylists, SourceArtist, Trail, View, point, px,
         SourceConfig, Status, Thinned, Track, TrackKey, album_tracks, all_read, covers_in_use, dictionary_actions, dictionary_row,
         lyric_block,
         readings_of,
@@ -9442,6 +9579,83 @@ mod tests {
         artist_tracks, colour_pieces, drifted, held_tracks, mixed, no_rows_text, seek_redraw, server_playlist_detail, thin_out,
         unknown_tracks, wanted_pictures,
     };
+
+    /// The search results for `query`, over `view`, scrolled down a little.
+    fn searched(view: View, query: &str) -> Place {
+        Place { query: query.into(), results: point(px(0.), px(-300.)), ..Place::top_of(view) }
+    }
+
+    fn album(title: &str) -> View {
+        View::Album { artist: "tuki.".into(), title: title.into() }
+    }
+
+    #[test]
+    fn back_from_a_song_s_page_leads_to_the_search_it_was_found_with() {
+        // Found by searching, then "Go to album" on the result.
+        let mut trail = Trail::default();
+        let results = searched(View::Home, "tuki");
+        assert_eq!(trail.leave(results.clone(), album("Saitei Kaiwai")), Place::top_of(album("Saitei Kaiwai")));
+        assert_eq!(trail.before(&album("Saitei Kaiwai")), Some(results.clone()));
+        assert_eq!(trail.back(&album("Saitei Kaiwai")), Some(results.clone()), "the search, as it was scrolled");
+        // The same from the now-playing page, opened while the results showed.
+        trail.leave(results.clone(), View::Player);
+        assert_eq!(trail.back(&View::Player), Some(results));
+        // Nothing is left to go back to: Home has no page above it.
+        assert_eq!(trail.back(&View::Home), None);
+    }
+
+    #[test]
+    fn back_goes_the_way_one_came() {
+        let mut trail = Trail::default();
+        let home = Place { page: point(px(0.), px(-900.)), ..Place::top_of(View::Home) };
+        trail.leave(home.clone(), album("Saitei Kaiwai"));
+        trail.leave(Place::top_of(album("Saitei Kaiwai")), View::Artist("tuki.".into()));
+        trail.leave(Place::top_of(View::Artist("tuki.".into())), album("Hyururirapappa"));
+        assert_eq!(trail.back(&album("Hyururirapappa")), Some(Place::top_of(View::Artist("tuki.".into()))));
+        assert_eq!(trail.back(&View::Artist("tuki.".into())), Some(Place::top_of(album("Saitei Kaiwai"))));
+        assert_eq!(trail.back(&album("Saitei Kaiwai")), Some(home), "not the list of albums, and where it was scrolled");
+        // With no way remembered, a page leads to the list it belongs to.
+        assert_eq!(trail.back(&album("Saitei Kaiwai")), Some(Place::top_of(View::Albums)));
+        assert_eq!(trail.before(&View::Settings), Some(Place::top_of(View::Home)));
+    }
+
+    #[test]
+    fn going_to_where_one_came_from_is_a_step_back() {
+        let mut trail = Trail::default();
+        let artist = Place { page: point(px(0.), px(-40.)), ..Place::top_of(View::Artist("tuki.".into())) };
+        trail.leave(Place::top_of(View::Artists), View::Artist("tuki.".into()));
+        trail.leave(artist.clone(), album("Saitei Kaiwai"));
+        // "Go to artist" on the album leads back to the page, as it was left.
+        assert_eq!(trail.leave(Place::top_of(album("Saitei Kaiwai")), View::Artist("tuki.".into())), artist);
+        assert_eq!(trail.back(&View::Artist("tuki.".into())), Some(Place::top_of(View::Artists)));
+        // The page that is open, asked for again, is no step at all.
+        trail.leave(Place::top_of(View::Artists), album("Saitei Kaiwai"));
+        trail.leave(Place::top_of(album("Saitei Kaiwai")), album("Saitei Kaiwai"));
+        assert_eq!(trail.back(&album("Saitei Kaiwai")), Some(Place::top_of(View::Artists)));
+        // But from the search results over it, it is one.
+        trail.leave(searched(album("Saitei Kaiwai"), "kaiwai"), album("Saitei Kaiwai"));
+        assert_eq!(trail.back(&album("Saitei Kaiwai")), Some(searched(album("Saitei Kaiwai"), "kaiwai")));
+    }
+
+    #[test]
+    fn a_tab_starts_the_way_back_over() {
+        let mut trail = Trail::default();
+        trail.leave(searched(View::Home, "tuki"), album("Saitei Kaiwai"));
+        assert_eq!(trail.leave(Place::top_of(album("Saitei Kaiwai")), View::Tracks), Place::top_of(View::Tracks));
+        assert_eq!(trail.back(&View::Tracks), None);
+        // Only so many places are kept, the latest ones.
+        for n in 0..Trail::MOST + 5 {
+            trail.leave(Place::top_of(album(&n.to_string())), album(&(n + 1).to_string()));
+        }
+        let mut steps = 0;
+        let mut from = album(&(Trail::MOST + 5).to_string());
+        while let Some(place) = trail.back(&from) {
+            from = place.view;
+            steps += 1;
+        }
+        // The last step is the one to the list of albums.
+        assert_eq!((steps, from), (Trail::MOST + 1, View::Albums));
+    }
 
     #[test]
     fn a_hidden_sources_songs_leave_the_queue() {
