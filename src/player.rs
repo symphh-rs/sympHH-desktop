@@ -70,6 +70,12 @@ fn db(decibels: f32) -> f32 {
     10f32.powf(decibels / 20.)
 }
 
+/// Whether a band of the equaliser runs a filter: flat ones are left out, and
+/// ones above what the song's sample rate can carry, where that is known.
+pub fn band_runs(hz: f32, gain: f32, rate: Option<u32>) -> bool {
+    gain.abs() > 0.05 && rate.is_none_or(|rate| hz < rate as f32 * 0.45)
+}
+
 /// One peaking filter of the equaliser.
 #[derive(Clone, Copy, Default)]
 struct Biquad {
@@ -218,8 +224,7 @@ impl<S: rodio::Source> Dsp<S> {
             EQ_BANDS
                 .iter()
                 .zip(self.effects.eq)
-                // Leave out flat bands and ones above what this sample rate can carry.
-                .filter(|(hz, gain)| gain.abs() > 0.05 && **hz < rate as f32 * 0.45)
+                .filter(|(hz, gain)| band_runs(**hz, *gain, Some(rate)))
                 .map(|(hz, gain)| Biquad::peaking(*hz, gain, rate as f32))
                 .collect()
         } else {

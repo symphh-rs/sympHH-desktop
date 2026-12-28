@@ -4,7 +4,7 @@
 
 use crate::config::{Levelled, Levelling, Playback};
 use crate::library::Track;
-use crate::player::{EQ_PRESETS, Snapshot};
+use crate::player::{EQ_BANDS, EQ_PRESETS, Snapshot, band_runs};
 use crate::resample::Quality;
 
 /// What the Processing and Volume stages work in.
@@ -66,10 +66,13 @@ pub fn report(facts: &Facts) -> Report {
     let bit_depth = track.bit_depth.filter(|bits| *bits > 0);
 
     let gain = if playback.levelling == Levelling::Off { 0. } else { levelled.db };
-    // On with every band at nothing, it changes nothing.
-    let equalising = effects.eq_on && effects.eq.iter().any(|band| *band != 0.);
+    // On with no band running a filter, it changes nothing.
+    let equalising = effects.eq_on && EQ_BANDS.iter().zip(effects.eq).any(|(hz, gain)| band_runs(*hz, gain, song_rate));
     let preamp = effects.preamp != 0.;
-    let balance = effects.balance != 0.;
+    // Only two channels are balanced, and it takes more than one to mix to mono.
+    // A song of unknown channels counts as touched.
+    let balance = effects.balance != 0. && song_channels.is_none_or(|channels| channels == 2);
+    let mono = effects.mono && song_channels.is_none_or(|channels| channels > 1);
     let speed = playback.speed != 1.;
     let resampling = song_rate.is_some_and(|rate| rate != output.rate);
     // A mono song played on both of two channels is not mixed.
@@ -84,7 +87,7 @@ pub fn report(facts: &Facts) -> Report {
         (equalising, "equaliser"),
         (preamp, "pre-amp"),
         (balance, "balance"),
-        (effects.mono, "mono"),
+        (mono, "mono"),
         (speed, "speed"),
         (resampling, "resampler"),
         (mixing, "channels"),
@@ -127,8 +130,9 @@ pub fn report(facts: &Facts) -> Report {
     } else {
         EQ_PRESETS.iter().find(|(_, gains)| *gains == effects.eq).map_or("Custom", |(name, _)| name)
     };
+    // Names what is switched on, whether or not it touches this song.
     let others: Vec<String> = [
-        balance.then(|| {
+        (effects.balance != 0.).then(|| {
             let side = if effects.balance < 0. { "Left" } else { "Right" };
             format!("{side} {}", percent(effects.balance.abs()))
         }),
@@ -150,7 +154,7 @@ pub fn report(facts: &Facts) -> Report {
             Line {
                 name: "Balance, mono, speed",
                 value: if others.is_empty() { OFF.into() } else { others.join(DOT) },
-                dim: others.is_empty(),
+                dim: !(balance || mono || speed),
             },
             Line { name: "Limiter", value: limiter, dim: !limiting },
         ],
@@ -179,7 +183,8 @@ pub fn report(facts: &Facts) -> Report {
 
     let volume = Stage {
         name: "Volume",
-        value: percent(volume),
+        // Short of full never reads as full.
+        value: percent(if quieter { volume.min(0.99) } else { volume }),
         hint: Some(format!("Set in sympHH, in {FLOAT}")),
         lines: Vec::new(),
         dim: false,
@@ -530,23 +535,98 @@ mod tests {
     }
 
     #[test]
+    fn balance_and_mono_count_only_on_the_songs_they_touch() {
+        // Dsp mixes to mono only with more than one channel, and balances only two.
+        let mut case = untouched();
+        case.snapshot.song = Some((48_000, 1));
+        case.playback.effects.mono = true;
+        case.playback.effects.balance = -0.3;
+        let report = case.report();
+        assert_eq!(last_line(&report.changed), "Untouched by sympHH");
+        assert_eq!(says(&report.stages[1], "Balance, mono, speed"), dim("Left 30% · Mono"));
+        // Speed touches any song.
+        case.playback.speed = 1.25;
+        let report = case.report();
+        assert_eq!(says(&report.stages[1], "Balance, mono, speed"), lit("Left 30% · Mono · 1.25×"));
+        assert_eq!(report.changed, ["speed"]);
+
+        let mut case = untouched();
+        case.snapshot.song = Some((48_000, 6));
+        case.playback.effects.balance = -0.3;
+        let report = case.report();
+        assert!(!report.changed.contains(&"balance"));
+        assert_eq!(says(&report.stages[1], "Balance, mono, speed"), dim("Left 30%"));
+        case.playback.effects.mono = true;
+        let report = case.report();
+        assert!(report.changed.contains(&"mono") && !report.changed.contains(&"balance"));
+        assert_eq!(says(&report.stages[1], "Balance, mono, speed"), lit("Left 30% · Mono"));
+
+        // Stereo, and a song not yet sounding, whose channels are not known.
+        for song in [Some((48_000, 2)), None] {
+            case.snapshot.song = song;
+            let report = case.report();
+            assert!(report.changed.contains(&"balance") && report.changed.contains(&"mono"), "{song:?}");
+            assert_eq!(says(&report.stages[1], "Balance, mono, speed"), lit("Left 30% · Mono"));
+        }
+    }
+
+    #[test]
+    fn the_equaliser_counts_only_when_a_band_runs() {
+        let mut case = untouched();
+        case.playback.effects.eq_on = true;
+        case.playback.effects.eq[9] = 3.;
+        case.snapshot.song = Some((22_050, 2));
+        let report = case.report();
+        assert!(!report.changed.contains(&"equaliser"), "16 kHz is above what 22.05 kHz carries");
+        assert_eq!(says(&report.stages[1], "Equaliser"), dim("Custom"));
+        case.snapshot.song = Some((44_100, 2));
+        let report = case.report();
+        assert!(report.changed.contains(&"equaliser"));
+        assert_eq!(says(&report.stages[1], "Equaliser"), lit("Custom"));
+        // With the rate unknown, only the gain is looked at.
+        case.snapshot.song = None;
+        case.track.sample_rate = None;
+        assert!(case.report().changed.contains(&"equaliser"));
+        // Too small a gain to run a filter.
+        case.playback.effects.eq[9] = 0.05;
+        assert!(!case.report().changed.contains(&"equaliser"));
+    }
+
+    #[test]
+    fn below_full_volume_never_reads_full() {
+        let mut case = untouched();
+        case.volume = 0.996;
+        let report = case.report();
+        assert_eq!(report.stages[3].value, "99%");
+        assert_eq!(report.changed, ["volume"]);
+        case.volume = 1.;
+        let report = case.report();
+        assert_eq!(report.stages[3].value, "100%");
+        assert!(report.changed.is_empty());
+    }
+
+    #[test]
     fn the_changed_list_keeps_the_specs_order() {
         let mut case = base();
         case.playback.effects.preamp = 3.;
         case.playback.effects.balance = 0.5;
         case.playback.effects.mono = true;
         case.playback.speed = 1.25;
-        case.snapshot.song = Some((44_100, 6));
         case.snapshot.held_db = 1.2;
         case.snapshot.output.float = false;
         case.snapshot.output.bits = 16;
+        // Balance needs a stereo song and "channels" one that is not, so no song has both.
+        assert_eq!(
+            case.report().changed,
+            ["levelling", "equaliser", "pre-amp", "balance", "mono", "speed", "resampler", "volume", "limiter", "bit depth"]
+        );
+        case.snapshot.song = Some((44_100, 6));
         assert_eq!(
             case.report().changed,
             [
                 "levelling",
                 "equaliser",
                 "pre-amp",
-                "balance",
                 "mono",
                 "speed",
                 "resampler",
