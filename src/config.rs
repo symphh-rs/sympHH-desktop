@@ -349,10 +349,23 @@ pub struct Settings {
     pub albums_grid: bool,
     /// How large the interface is drawn, in percent of the screen's own
     /// scale. Read it with `interface_scale`.
+    #[serde(deserialize_with = "percent")]
     pub interface_size: u32,
     /// Home's sections in the user's order, and which are shown. Read it
     /// with `home::arranged`, which makes it whole.
+    #[serde(deserialize_with = "crate::home::lenient")]
     pub home: Vec<crate::home::Saved>,
+}
+
+/// A percentage as someone might write it by hand: 90, "90" or "90%". What
+/// is none of these is 100, and never an error that costs the other settings.
+fn percent<'de, D: serde::Deserializer<'de>>(from: D) -> std::result::Result<u32, D::Error> {
+    let written = match serde_json::Value::deserialize(from)? {
+        serde_json::Value::Number(number) => number.as_f64(),
+        serde_json::Value::String(text) => text.trim().trim_end_matches('%').trim().parse().ok(),
+        _ => None,
+    };
+    Ok(written.filter(|percent| (1. ..=1000.).contains(percent)).map_or(100, |percent| percent.round() as u32))
 }
 
 /// The sizes the interface can be drawn at, in percent.
@@ -605,6 +618,26 @@ mod tests {
         assert_eq!(s, Settings { theme: ThemeChoice::Dark, ..Settings::default() });
         let round: Settings = serde_json::from_str(&serde_json::to_string(&s).unwrap()).unwrap();
         assert_eq!(round, s);
+    }
+
+    #[test]
+    fn one_odd_setting_never_costs_the_others() {
+        // The list of Home's sections, edited by hand or written by a later version.
+        for home in [r#"[{"section":"explore"}]"#, r#"["explore"]"#, r#""all""#, r#"[{"section":7,"on":"yes"}]"#, "null", "{}"] {
+            let read: Settings = serde_json::from_str(&format!(r#"{{"theme":"dark","home":{home}}}"#))
+                .unwrap_or_else(|err| panic!("{home}: {err}"));
+            assert_eq!(read.theme, ThemeChoice::Dark, "{home}");
+        }
+        let read: Settings =
+            serde_json::from_str(r#"{"home":[{"section":"explore"},3,{"section":"artists","on":false},{"on":true}]}"#).unwrap();
+        let kept: Vec<(&str, bool)> = read.home.iter().map(|item| (item.section.as_str(), item.on)).collect();
+        assert_eq!(kept, [("explore", true), ("artists", false)], "what can be read is, shown unless it says not");
+        // The interface's size, written as someone might.
+        for (written, size) in [(r#""big""#, 100), (r#""90%""#, 90), ("80", 80), ("null", 100), ("-5", 100), ("90.0", 90), ("[80]", 100)] {
+            let read: Settings = serde_json::from_str(&format!(r#"{{"theme":"dark","interface_size":{written}}}"#))
+                .unwrap_or_else(|err| panic!("{written}: {err}"));
+            assert_eq!((read.theme, read.interface_size), (ThemeChoice::Dark, size), "{written}");
+        }
     }
 
     #[test]

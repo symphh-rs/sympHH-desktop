@@ -104,6 +104,19 @@ pub struct Saved {
     pub on: bool,
 }
 
+/// The saved sections as the settings file has them, for serde. Whatever in
+/// it is not a section with a name is passed over, and a section that does
+/// not say is shown: a list edited by hand, or written by a later version,
+/// must never cost the user their other settings.
+pub fn lenient<'de, D: serde::Deserializer<'de>>(from: D) -> Result<Vec<Saved>, D::Error> {
+    let serde_json::Value::Array(items) = serde_json::Value::deserialize(from)? else { return Ok(Vec::new()) };
+    let named = items.iter().filter_map(|item| {
+        let section = item.get("section")?.as_str()?.to_string();
+        Some(Saved { section, on: item.get("on").and_then(serde_json::Value::as_bool).unwrap_or(true) })
+    });
+    Ok(named.collect())
+}
+
 /// Every section once, in the user's order, each with whether it is shown.
 /// What was saved comes first, as far as it is known; sections it does not
 /// name follow in their usual order, switched on.
@@ -198,6 +211,28 @@ pub fn liked_lately(library: &Library, liked: &[TrackKey], most: usize) -> Vec<u
     found.filter(|&track| track < library.shown_tracks).take(most).collect()
 }
 
+/// What to play when a row of "Liked lately" is clicked: every liked song,
+/// the latest first, and the place of `track` among them. That is not the
+/// row's own number: the liked songs include those the row leaves out.
+pub fn liked_from(library: &Library, liked: &[TrackKey], track: usize) -> (Vec<usize>, usize) {
+    let queue: Vec<usize> = liked.iter().rev().filter_map(|key| library.by_key.get(key).copied()).collect();
+    match queue.iter().position(|found| *found == track) {
+        Some(at) => (queue, at),
+        None => (vec![track], 0),
+    }
+}
+
+/// Where each of `picked` is among `now`, in the order they were picked.
+/// `None` if any of them is gone, or nothing was picked: then others are
+/// to be picked.
+pub fn found_again<K: Eq + std::hash::Hash>(picked: &[K], now: impl Iterator<Item = K>) -> Option<Vec<usize>> {
+    if picked.is_empty() {
+        return None;
+    }
+    let places: std::collections::HashMap<K, usize> = now.enumerate().map(|(at, key)| (key, at)).collect();
+    picked.iter().map(|key| places.get(key).copied()).collect()
+}
+
 /// `most` different numbers below `count`, or all of them when there are
 /// fewer, in a random order. `random` gives a number below the one it gets.
 pub fn picks(count: usize, most: usize, mut random: impl FnMut(usize) -> usize) -> Vec<usize> {
@@ -213,7 +248,10 @@ pub fn picks(count: usize, most: usize, mut random: impl FnMut(usize) -> usize) 
 
 #[cfg(test)]
 mod tests {
-    use super::{Saved, Section, arranged, liked_lately, most_played, moved, picks, recent_albums, released, saved, switched};
+    use super::{
+        Saved, Section, arranged, found_again, liked_from, liked_lately, most_played, moved, picks, recent_albums, released,
+        saved, switched,
+    };
     use crate::history::History;
     use crate::library::{Library, Locator, Track, TrackKey};
 
@@ -318,6 +356,34 @@ mod tests {
         let liked = [key("a1"), key("gone"), key("c1"), key("b1")];
         assert_eq!(songs(&library, &liked_lately(&library, &liked, 2)), ["b1", "c1"]);
         assert_eq!(songs(&library, &liked_lately(&library, &liked, 9)), ["b1", "c1", "a1"]);
+    }
+
+    #[test]
+    fn a_liked_song_plays_from_its_own_place_among_the_liked() {
+        // "x" is liked but set aside (a server playlist brought it in from a
+        // library that is not shown): the Liked page has it, Home's row not.
+        let library = Library::build_with(vec![track("a", "a1", None), track("c", "c1", None)], vec![track("z", "x", None)]);
+        let liked = [key("a1"), key("x"), key("c1")];
+        let lately = liked_lately(&library, &liked, 4);
+        assert_eq!(songs(&library, &lately), ["c1", "a1"]);
+        // Clicking the second row plays "a1", which is third among the liked.
+        let (queue, at) = liked_from(&library, &liked, lately[1]);
+        assert_eq!(songs(&library, &queue), ["c1", "x", "a1"]);
+        assert_eq!(songs(&library, &[queue[at]]), ["a1"]);
+        // One that is not among them plays alone.
+        assert_eq!(liked_from(&library, &[], lately[0]), (vec![lately[0]], 0));
+        // What was played from a library that is not shown is not on Home.
+        let mut history = History::default();
+        history.record(&key("x"), 5);
+        assert!(recent_albums(&library, &history, 12).is_empty() && most_played(&library, &history, 5).is_empty());
+    }
+
+    #[test]
+    fn what_was_picked_is_found_again_after_the_library_is_read_anew() {
+        let now = ["a", "b", "c", "d"];
+        assert_eq!(found_again(&["d", "b"], now.iter().copied()), Some(vec![3, 1]));
+        assert_eq!(found_again(&["d", "gone"], now.iter().copied()), None, "one is gone: others are to be picked");
+        assert_eq!(found_again(&[] as &[&str], now.iter().copied()), None, "nothing was picked yet");
     }
 
     #[test]

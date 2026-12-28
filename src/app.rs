@@ -1976,9 +1976,37 @@ impl Shell {
         let of_enabled = |kept: &HashMap<String, Vec<Track>>| -> Vec<Track> {
             self.enabled_sources().filter_map(|s| kept.get(&s.id)).flatten().cloned().collect()
         };
+        // What Home picked at random is noted by name: its places in the
+        // library are about to change.
+        let named = |album: &crate::library::Album| (album.artist.clone(), album.title.clone());
+        let albums_of = |picks: &[usize]| -> Vec<(String, String)> {
+            picks.iter().filter_map(|&album| self.library.albums.get(album)).map(named).collect()
+        };
+        let (featured, explore) = (albums_of(&self.home_featured), albums_of(&self.home_explore));
+        let artists: Vec<String> =
+            self.home_artists.iter().filter_map(|&artist| self.library.artists.get(artist)).map(|a| a.name.clone()).collect();
         self.library = Library::build_with(of_enabled(&self.synced), of_enabled(&self.aside));
-        // Albums and artists have new places, so Home's picks are made again.
-        self.deal_home();
+        // Found again, it stays as it was, so that Home does not change under
+        // the user with every sync. Others are picked only for a row that
+        // has lost one of its own, or had none yet.
+        let albums_now = || self.library.albums[..self.library.shown_albums].iter().map(named);
+        let found = (
+            crate::home::found_again(&featured, albums_now()),
+            crate::home::found_again(&explore, albums_now()),
+            crate::home::found_again(&artists, self.library.artists.iter().map(|artist| artist.name.clone())),
+        );
+        match found.0 {
+            Some(featured) => self.home_featured = featured,
+            None => self.deal(crate::home::Section::Featured),
+        }
+        match found.1 {
+            Some(explore) => self.home_explore = explore,
+            None => self.deal(crate::home::Section::Explore),
+        }
+        match found.2 {
+            Some(artists) => self.home_artists = artists,
+            None => self.deal(crate::home::Section::Artists),
+        }
         self.show_artist_pictures(cx);
         if self.source_filter.as_ref().is_some_and(|id| !self.is_enabled(id)) {
             self.source_filter = None;
@@ -4532,23 +4560,21 @@ impl Shell {
         (on && album < self.library.shown_albums).then_some(album)
     }
 
-    /// Pick anew what Home's banner and its random rows show.
-    fn deal_home(&mut self) {
-        // The banner wants albums that have a cover, if there are any.
-        let albums = self.library.shown_albums;
-        let covered: Vec<usize> = (0..albums).filter(|&album| self.library.albums[album].cover.is_some()).collect();
-        let wanted = if covered.is_empty() { (0..albums).collect() } else { covered };
-        let picked = crate::home::picks(wanted.len(), 3, |below| self.random(below));
-        self.home_featured = picked.into_iter().map(|pick| wanted[pick]).collect();
-        self.home_at = 0;
-        self.deal(crate::home::Section::Explore);
-        self.deal(crate::home::Section::Artists);
-    }
-
-    /// Pick anew what one of Home's random rows shows.
+    /// Pick anew what Home's banner or one of its random rows shows. The
+    /// row starts again from its left end.
     fn deal(&mut self, section: crate::home::Section) {
         use crate::home::{Section, picks};
         match section {
+            Section::Featured => {
+                // The banner wants albums that have a cover, if there are any.
+                let albums = self.library.shown_albums;
+                let covered: Vec<usize> =
+                    (0..albums).filter(|&album| self.library.albums[album].cover.is_some()).collect();
+                let wanted = if covered.is_empty() { (0..albums).collect() } else { covered };
+                let picked = picks(wanted.len(), 3, |below| self.random(below));
+                self.home_featured = picked.into_iter().map(|pick| wanted[pick]).collect();
+                self.home_at = 0;
+            }
             Section::Explore => {
                 let albums = self.library.shown_albums;
                 self.home_explore = picks(albums, 12, |below| self.random(below));
@@ -4558,6 +4584,9 @@ impl Shell {
                 self.home_artists = picks(artists, 12, |below| self.random(below));
             }
             _ => {}
+        }
+        if let Some(row) = self.home_rows.get(&section) {
+            row.set_offset(point(px(0.), px(0.)));
         }
     }
 
@@ -4597,6 +4626,9 @@ impl Shell {
         self.naming_playlist = false;
         self.about_open = false;
         self.biographies.visit();
+        if self.view != View::Home {
+            self.home_editing = false;
+        }
         // The banner of the artist's page seen last is kept, so that coming
         // back to it from one of their albums finds it as it was.
         if let View::Artist(name) = self.view.clone() {
@@ -5010,9 +5042,10 @@ impl Shell {
         // part is for this pane is worked out in `now_playing`.
         let layout = self.settings.player_layout;
         let stacked = crate::now_playing::stacked(self.pane, panel == PlayerPanel::None);
+        let beside = crate::now_playing::beside(self.pane);
         let (art, tight) = match layout {
             PlayerLayout::Stacked => (stacked.art, stacked.tight),
-            PlayerLayout::Beside => (crate::now_playing::beside(self.pane).art, false),
+            PlayerLayout::Beside => (beside.art, false),
         };
         // Artist and album on one line, and a smaller play button: where
         // height is short, and beside the cover, where it would be wasted.
@@ -5367,14 +5400,21 @@ impl Shell {
                     .child(
                         v_flex().child(seek).child(h_flex().justify_between().child(elapsed).child(total)),
                     )
-                    .child(
+                    .child(if beside.pills_beside {
                         h_flex()
                             .justify_between()
                             .items_center()
                             .gap_2()
                             .child(transport)
-                            .child(h_flex().gap_1().child(volume_pill).child(speed_pill)),
-                    )
+                            .child(h_flex().gap_1().child(volume_pill).child(speed_pill))
+                    } else {
+                        // No room for them beside the transport, least of
+                        // all with a slider out: a row of their own, as
+                        // under the cover in the other layout.
+                        v_flex().gap_2().child(h_flex().child(transport)).child(
+                            h_flex().justify_between().items_center().child(volume_pill).child(speed_pill),
+                        )
+                    })
                     .children(panel_pane);
                 let player = h_flex()
                     .size_full()
@@ -7508,7 +7548,7 @@ impl Shell {
         );
         if self.home_editing {
             let bars: Vec<AnyElement> =
-                sections.iter().enumerate().map(|(n, (section, on))| self.home_bar(n, *section, *on, p, cx)).collect();
+                sections.iter().map(|(section, on)| self.home_bar(*section, *on, p, cx)).collect();
             return page.child(v_flex().gap_2().children(bars)).into_any_element();
         }
         // A section with nothing to show is left out.
@@ -7522,14 +7562,17 @@ impl Shell {
 
     /// One line of the list Home's sections are arranged in: its name, what
     /// it shows, arrows to move it, and a switch.
-    fn home_bar(&self, n: usize, section: crate::home::Section, on: bool, p: Palette, cx: &mut Context<Self>) -> AnyElement {
+    fn home_bar(&self, section: crate::home::Section, on: bool, p: Palette, cx: &mut Context<Self>) -> AnyElement {
         use crate::home;
         let arrow = |id: &'static str, icon: IconName, tip: &'static str, up: bool| {
-            Button::new((id, n)).ghost().rounded(ButtonRounded::Size(px(20.))).icon(Icon::new(icon)).tooltip(tip).on_click(
-                cx.listener(move |this, _, _, cx| {
+            Button::new((id, section as usize))
+                .ghost()
+                .rounded(ButtonRounded::Size(px(20.)))
+                .icon(Icon::new(icon))
+                .tooltip(tip)
+                .on_click(cx.listener(move |this, _, _, cx| {
                     this.arrange_home(|sections| home::moved(sections, section, up), cx)
-                }),
-            )
+                }))
         };
         // The banner stays at the top: it has a switch, and no arrows.
         let up = section.moves().then(|| arrow("home-up", IconName::ChevronUp, "Move up", true));
@@ -7556,7 +7599,7 @@ impl Shell {
             .child(div().flex_1().min_w_0().text_sm().text_color(p.on_surface_variant).truncate().child(section.what()))
             .children(up)
             .children(down)
-            .child(Switch::new(("home-on", n)).checked(on).accessibility_label(section.name()).on_click(cx.listener(
+            .child(Switch::new(("home-on", section as usize)).checked(on).accessibility_label(section.name()).on_click(cx.listener(
                 move |this, on: &bool, _, cx| {
                     let on = *on;
                     this.arrange_home(|sections| home::switched(sections, section, on), cx)
@@ -7760,9 +7803,13 @@ impl Shell {
                     .iter()
                     .enumerate()
                     .map(|(n, &track)| {
-                        // Played from here, it goes on through the liked songs.
+                        // Played from here, it goes on through the liked songs,
+                        // which may hold more than this row shows.
                         let row = self.track_row(("liked-lately", n), track, None, p).on_click(cx.listener(
-                            move |this, _, window, cx| this.play(this.liked_tracks(), n, window, cx),
+                            move |this, _, window, cx| {
+                                let (queue, at) = home::liked_from(&this.library, &this.collections.liked, track);
+                                this.play(queue, at, window, cx)
+                            },
                         ));
                         self.track_menu(row, track, cx)
                     })
@@ -10472,6 +10519,7 @@ fn choices<T: Copy + PartialEq + 'static>(
             }
         })
 }
+
 
 /// M3 filter chip.
 fn filter_chip(id: impl Into<ElementId>, label: String, selected: bool, p: Palette) -> Stateful<Div> {

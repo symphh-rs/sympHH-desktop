@@ -20,6 +20,9 @@ pub struct Beside {
     pub art: f32,
     /// How wide the side with the name, the controls and the panel is.
     pub column: f32,
+    /// Volume and speed fit beside the transport, also with one of their
+    /// sliders out. Otherwise they have a row of their own under it.
+    pub pills_beside: bool,
 }
 
 /// The stacked layout for a pane of `(width, height)`. `alone`: no panel
@@ -52,7 +55,11 @@ pub fn beside((width, height): (f32, f32)) -> Beside {
     /// The least the other side is left with.
     const REST: f32 = 360.;
     let art = (height - AROUND).min(width * 0.5).min(width - BETWEEN - REST).clamp(200., 720.);
-    Beside { art, column: width - BETWEEN - art }
+    /// The transport's 256, the two pills' 188 with 132 for a slider that is
+    /// out, and the gaps between them.
+    const IN_A_ROW: f32 = 588.;
+    let column = width - BETWEEN - art;
+    Beside { art, column, pills_beside: column >= IN_A_ROW }
 }
 
 #[cfg(test)]
@@ -88,12 +95,15 @@ mod tests {
 
     #[test]
     fn the_cover_on_the_left_leaves_room_for_the_rest() {
-        assert_eq!(beside((1180., 608.)), Beside { art: 512., column: 592. });
-        // A tall window: half the width at most.
-        assert_eq!(beside((1175., 1230.)), Beside { art: 587.5, column: 511.5 });
+        assert_eq!(beside((1180., 608.)), Beside { art: 512., column: 592., pills_beside: true });
+        // A tall window: half the width at most. The transport and the two
+        // pills with a slider out need 588, which is not there: the pills
+        // go under the transport.
+        assert_eq!(beside((1175., 1230.)), Beside { art: 587.5, column: 511.5, pills_beside: false });
         // The narrowest window: the other side keeps 360.
-        assert_eq!(beside((860., 508.)), Beside { art: 412., column: 372. });
-        assert_eq!(beside((700., 300.)), Beside { art: 204., column: 420. });
+        assert_eq!(beside((860., 508.)), Beside { art: 412., column: 372., pills_beside: false });
+        assert_eq!(beside((700., 300.)), Beside { art: 204., column: 420., pills_beside: false });
+        assert!(beside((1180., 600.)).pills_beside && !beside((1180., 620.)).pills_beside, "588 is the least");
         assert_eq!(beside((700., 200.)).art, 200.);
         assert_eq!(beside((3000., 2000.)).art, 720.);
     }

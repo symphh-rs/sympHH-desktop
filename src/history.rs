@@ -27,7 +27,7 @@ impl History {
     pub fn record(&mut self, track: &TrackKey, now: i64) {
         match self.played.iter_mut().find(|played| played.track == *track) {
             Some(played) => {
-                played.count += 1;
+                played.count = played.count.saturating_add(1);
                 // A clock that was set back does not make this the earlier play.
                 played.last = played.last.max(now);
             }
@@ -64,6 +64,12 @@ mod tests {
         // The clock set back does not make an older play the last one.
         history.record(&key("a"), 50);
         assert_eq!(history.played[0], Played { track: key("a"), count: 3, last: 200 });
+        // Counting does not run over.
+        history.played[0].count = u32::MAX;
+        history.record(&key("a"), 300);
+        assert_eq!(history.played[0].count, u32::MAX);
+        history.played[0].count = 3;
+        history.played[0].last = 200;
         // What is written is read back the same.
         assert_eq!(History::parse(&serde_json::to_string(&history).unwrap()), history);
     }
