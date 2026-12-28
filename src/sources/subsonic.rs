@@ -7,7 +7,7 @@ use std::time::Duration;
 
 use anyhow::{Context as _, Result, anyhow, bail};
 
-use super::parse_iso8601;
+use super::{PlayReport, parse_iso8601};
 use serde::Deserialize;
 
 use crate::library::{Locator, SourceArtist, Track};
@@ -270,6 +270,28 @@ impl Client {
     pub fn cover(&self, cover_id: &str) -> Result<Vec<u8>> {
         self.get_bytes("getCoverArt", &[("id", cover_id), ("size", "400")], 32 * 1024 * 1024)
     }
+
+    /// Tell the server how a song is playing here. Such a server has a place
+    /// for two things: that the song is on, which it shows and counts as
+    /// nothing, and that it was played, which it counts and may pass on to
+    /// Last.fm or ListenBrainz. It is told nothing else.
+    pub fn report(&self, song_id: &str, what: PlayReport) -> Result<()> {
+        let number;
+        let params = match what {
+            // `position`, seconds into the song, is Navidrome's own: with it
+            // the song is shown until it runs out. Other servers ignore it.
+            PlayReport::Started { at } | PlayReport::Paused { at, paused: false } => {
+                number = at.to_string();
+                [("id", song_id), ("submission", "false"), ("position", number.as_str())]
+            }
+            PlayReport::Played { started } => {
+                number = started.to_string();
+                [("id", song_id), ("time", number.as_str()), ("submission", "true")]
+            }
+            PlayReport::Paused { .. } | PlayReport::Still { .. } | PlayReport::Stopped { .. } => return Ok(()),
+        };
+        self.get_json("scrobble", &params).map(|_| ())
+    }
 }
 
 #[derive(Deserialize)]
@@ -493,6 +515,7 @@ fn parse_response(text: &str) -> Result<Response> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::sources::StandIn;
 
     #[test]
     fn token_matches_the_subsonic_spec_example() {
@@ -618,6 +641,34 @@ mod tests {
         // A proxy set on this machine must not come between the two.
         client.agent = ureq::Agent::config_builder().proxy(None).build().into();
         client
+    }
+
+    #[test]
+    fn tells_the_server_what_is_playing_and_what_was_played() {
+        let server = StandIn::start(StandIn::json(r#"{"subsonic-response":{"status":"ok"}}"#));
+        let client = client_of(&server.base);
+        client.report("s 1", PlayReport::Started { at: 0 }).unwrap();
+        client.report("s 1", PlayReport::Paused { at: 61, paused: true }).unwrap();
+        client.report("s 1", PlayReport::Paused { at: 61, paused: false }).unwrap();
+        client.report("s 1", PlayReport::Still { at: 90, paused: false }).unwrap();
+        client.report("s 1", PlayReport::Played { started: 1_766_900_000_000 }).unwrap();
+        client.report("s 1", PlayReport::Stopped { at: 200 }).unwrap();
+        // Only what such a server has a place for: the song is on, it is on
+        // again after a pause, and it counts as played.
+        let asked = server.asked_for();
+        assert_eq!(asked.len(), 3, "{asked:?}");
+        assert!(asked.iter().all(|line| line.starts_with("GET /rest/scrobble.view?u=me&")), "{asked:?}");
+        assert!(asked[0].contains("&id=s%201&submission=false&position=0 "), "{}", asked[0]);
+        assert!(asked[1].contains("&id=s%201&submission=false&position=61 "), "{}", asked[1]);
+        assert!(asked[2].contains("&id=s%201&time=1766900000000&submission=true "), "{}", asked[2]);
+    }
+
+    #[test]
+    fn a_report_the_server_refuses_is_an_error() {
+        let refusal = r#"{"subsonic-response":{"status":"failed","error":{"code":70,"message":"Song not found"}}}"#;
+        let server = StandIn::start(StandIn::json(refusal));
+        assert!(client_of(&server.base).report("gone", PlayReport::Started { at: 0 }).is_err());
+        assert!(client_of(&server.base).report("gone", PlayReport::Played { started: 1 }).is_err());
     }
 
     #[test]

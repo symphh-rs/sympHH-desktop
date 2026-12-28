@@ -13,6 +13,7 @@ mod material;
 mod media;
 mod player;
 mod romanize;
+mod scrobble;
 mod scroll;
 mod secrets;
 mod sources;

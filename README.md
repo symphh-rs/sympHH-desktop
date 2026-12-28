@@ -58,6 +58,12 @@ is untested and there is no macOS build yet.
   sympHH are kept on your computer; they are not synced to a server. Playlists
   kept on a Navidrome or other Subsonic server, smart playlists included, are
   listed as the server has them; they can be played but not changed.
+- **Scrobbling to your server.** A Navidrome, other Subsonic or Jellyfin
+  server is told which song is on and when it has been played, so its play
+  counts, smart playlists and its own scrobbling to Last.fm or ListenBrainz
+  follow what you play in sympHH. For a Subsonic server a song counts once
+  half of it, or four minutes, has been heard; a Jellyfin server judges that
+  itself from where the song stopped.
 - **Now-playing page** with the queue, lyrics, or the player alone.
 - **Lyrics** from files beside local tracks (`.lrc`, `.txt`), embedded tags,
   or your server. Timed lyrics follow the song, and clicking a line seeks to it.
