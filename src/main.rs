@@ -12,6 +12,7 @@ mod drawing;
 mod library;
 mod material;
 mod media;
+mod now_playing;
 mod player;
 mod romanize;
 mod scrobble;

@@ -206,6 +206,17 @@ pub enum PlayerPanel {
     None,
 }
 
+/// How the now-playing page is arranged.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum PlayerLayout {
+    /// The cover on top, the song's name and the controls under it.
+    #[default]
+    Stacked,
+    /// The cover on the left, as high as the page allows, the rest beside it.
+    Beside,
+}
+
 /// Evening out loudness between tracks, from ReplayGain data.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -279,6 +290,10 @@ pub struct Settings {
     pub palette: u32,
     pub color_style: ColorStyle,
     pub player_panel: PlayerPanel,
+    /// Where the cover is on the now-playing page.
+    pub player_layout: PlayerLayout,
+    /// Show the names of the now-playing page's panels beside their icons.
+    pub player_names: bool,
     /// Fetch lyrics and album covers online when a track's own source has none.
     pub auto_fetch: bool,
     /// Look for a newer release when symphh starts, and download it.
@@ -349,6 +364,8 @@ impl Default for Settings {
             palette: 0x6750A4,
             color_style: ColorStyle::Tonal,
             player_panel: PlayerPanel::Queue,
+            player_layout: PlayerLayout::Stacked,
+            player_names: false,
             auto_fetch: true,
             auto_update: true,
             song_cache: false,
@@ -569,6 +586,14 @@ mod tests {
         assert_eq!(s, Settings { theme: ThemeChoice::Dark, ..Settings::default() });
         let round: Settings = serde_json::from_str(&serde_json::to_string(&s).unwrap()).unwrap();
         assert_eq!(round, s);
+    }
+
+    #[test]
+    fn settings_from_before_have_the_cover_on_top() {
+        let before: Settings = serde_json::from_str(r#"{"player_panel":"lyrics"}"#).unwrap();
+        assert_eq!((before.player_layout, before.player_names), (PlayerLayout::Stacked, false));
+        let chosen: Settings = serde_json::from_str(r#"{"player_layout":"beside","player_names":true}"#).unwrap();
+        assert_eq!((chosen.player_layout, chosen.player_names), (PlayerLayout::Beside, true));
     }
 
     #[test]
