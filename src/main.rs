@@ -10,6 +10,7 @@ mod config;
 mod dictionary;
 mod drawing;
 mod history;
+mod home;
 mod library;
 mod material;
 mod media;

@@ -350,6 +350,9 @@ pub struct Settings {
     /// How large the interface is drawn, in percent of the screen's own
     /// scale. Read it with `interface_scale`.
     pub interface_size: u32,
+    /// Home's sections in the user's order, and which are shown. Read it
+    /// with `home::arranged`, which makes it whole.
+    pub home: Vec<crate::home::Saved>,
 }
 
 /// The sizes the interface can be drawn at, in percent.
@@ -391,6 +394,7 @@ impl Default for Settings {
             animate_progress: true,
             albums_grid: true,
             interface_size: 100,
+            home: Vec::new(),
         }
     }
 }
