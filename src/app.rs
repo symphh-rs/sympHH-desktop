@@ -120,42 +120,57 @@ const SHORTCUTS: [(&str, &str); 24] = [
 ];
 
 /// Free services sympHH asks for things, run by other people at their own cost.
-const ABOUT_SERVICES: [(&str, &str, &str); 6] = [
-    ("LRCLIB", "Lyrics, timed and plain, from a free and open database kept up by its community.", "https://lrclib.net"),
-    ("Apple Music catalogue", "Original titles of songs known by a translated one, to find their lyrics.", "https://music.apple.com"),
-    ("MusicBrainz", "The open music encyclopedia, used to find which release an album is.", "https://musicbrainz.org"),
-    ("Cover Art Archive", "Album covers, a joint project of MusicBrainz and the Internet Archive.", "https://coverartarchive.org"),
-    ("MyMemory", "Machine translation of lyrics, within its free daily allowance.", "https://mymemory.translated.net"),
-    ("GitHub", "Hosts the source code, builds the releases and serves the updates.", "https://github.com/symphh-rs/symphh-player"),
+/// Someone sympHH has to thank: what for in a word or two, who, what for in
+/// a sentence, where they live, and an icon for what they do.
+struct Credit {
+    role: &'static str,
+    name: &'static str,
+    what: &'static str,
+    url: &'static str,
+    /// What they do, as a symbol: drawn for those with no mark of their own.
+    icon: Lucide,
+    /// Their own mark, where one could be had from them: a picture kept in
+    /// `assets/credits`. Drawn in place of the icon.
+    picture: Option<&'static str>,
+}
+
+const ABOUT_SERVICES: [Credit; 6] = [
+    Credit { role: "Lyrics", name: "LRCLIB", what: "Lyrics, timed and plain, from a free and open database kept up by its community.", url: "https://lrclib.net", icon: Lucide::MicVocal, picture: Some("credits/lrclib.png") },
+    Credit { role: "Original titles", name: "Apple Music catalogue", what: "Original titles of songs known by a translated one, to find their lyrics.", url: "https://music.apple.com", icon: Lucide::Apple, picture: Some("credits/apple-music.png") },
+    Credit { role: "Which release", name: "MusicBrainz", what: "The open music encyclopedia, used to find which release an album is.", url: "https://musicbrainz.org", icon: Lucide::Brain, picture: Some("credits/musicbrainz.png") },
+    Credit { role: "Album covers", name: "Cover Art Archive", what: "Album covers, a joint project of MusicBrainz and the Internet Archive.", url: "https://coverartarchive.org", icon: Lucide::Images, picture: None },
+    Credit { role: "Translation", name: "MyMemory", what: "Machine translation of lyrics, within its free daily allowance.", url: "https://mymemory.translated.net", icon: Lucide::Languages, picture: Some("credits/mymemory.png") },
+    Credit { role: "Code, builds, updates", name: "GitHub", what: "Hosts the source code, builds the releases and serves the updates.", url: "https://github.com/symphh-rs/symphh-player", icon: Lucide::Github, picture: Some("credits/github.png") },
 ];
 
 /// The software, data and fonts inside sympHH.
-const ABOUT_BUILT_WITH: [(&str, &str, &str); 14] = [
-    ("GPUI", "The interface framework from the Zed editor.", "https://github.com/zed-industries/gpui"),
-    ("GPUI Kit", "Buttons, sliders, menus and the rest of the widgets, from Longbridge.", "https://github.com/longbridge/gpui-kit"),
-    ("Lucide", "The icons.", "https://lucide.dev"),
-    ("rodio and Symphonia", "Decoding and playing audio.", "https://github.com/RustAudio/rodio"),
-    ("Lofty", "Reading tags and embedded covers from music files.", "https://github.com/Serial-ATA/lofty-rs"),
-    ("Lindera and IPADIC", "Splitting Japanese into words and finding their readings, with the IPA dictionary.", "https://github.com/lindera/lindera"),
-    ("SudachiDict", "A larger dictionary for Japanese readings, from Works Applications.", "https://github.com/WorksApplications/SudachiDict"),
-    ("pinyin", "Readings for Chinese lyrics.", "https://github.com/mozillazg/rust-pinyin"),
-    ("material-colors", "Material You colour schemes from an album cover.", "https://github.com/Aiving/material-colors"),
-    ("souvlaki", "Media keys and desktop media controls.", "https://github.com/Sinono3/souvlaki"),
-    ("keepawake", "Keeping the screen on while the visualiser runs.", "https://github.com/segevfiner/keepawake-rs"),
-    ("ureq", "Talking to servers.", "https://github.com/algesten/ureq"),
-    ("Rubik", "The text typeface, by Hubert and Fischer, Meir Sadan and Cyreal.", "https://fonts.google.com/specimen/Rubik"),
-    ("Gabarito", "The display typeface, by Naipe Foundry.", "https://fonts.google.com/specimen/Gabarito"),
+const ABOUT_BUILT_WITH: [Credit; 15] = [
+    Credit { role: "Language", name: "Rust", what: "The language sympHH is written in.", url: "https://www.rust-lang.org", icon: Lucide::Cog, picture: Some("credits/rust.png") },
+    Credit { role: "Interface", name: "GPUI", what: "The interface framework from the Zed editor.", url: "https://github.com/zed-industries/gpui", icon: Lucide::AppWindow, picture: Some("credits/gpui.png") },
+    Credit { role: "Widgets", name: "GPUI Kit", what: "Buttons, sliders, menus and the rest of the widgets, from Longbridge.", url: "https://github.com/longbridge/gpui-kit", icon: Lucide::Blocks, picture: Some("credits/gpui-kit.png") },
+    Credit { role: "Icons", name: "Lucide", what: "The icons.", url: "https://lucide.dev", icon: Lucide::Shapes, picture: Some("credits/lucide.png") },
+    Credit { role: "Audio", name: "rodio and Symphonia", what: "Decoding and playing audio.", url: "https://github.com/RustAudio/rodio", icon: Lucide::AudioWaveform, picture: Some("credits/rodio.png") },
+    Credit { role: "Tags", name: "Lofty", what: "Reading tags and embedded covers from music files.", url: "https://github.com/Serial-ATA/lofty-rs", icon: Lucide::Tags, picture: None },
+    Credit { role: "Japanese words", name: "Lindera and IPADIC", what: "Splitting Japanese into words and finding their readings, with the IPA dictionary.", url: "https://github.com/lindera/lindera", icon: Lucide::Scissors, picture: Some("credits/lindera.png") },
+    Credit { role: "Japanese dictionary", name: "SudachiDict", what: "A larger dictionary for Japanese readings, from Works Applications.", url: "https://github.com/WorksApplications/SudachiDict", icon: Lucide::BookA, picture: Some("credits/sudachidict.png") },
+    Credit { role: "Chinese readings", name: "pinyin", what: "Readings for Chinese lyrics.", url: "https://github.com/mozillazg/rust-pinyin", icon: Lucide::WholeWord, picture: None },
+    Credit { role: "Colour", name: "material-colors", what: "Material You colour schemes from an album cover.", url: "https://github.com/Aiving/material-colors", icon: Lucide::Palette, picture: None },
+    Credit { role: "Media keys", name: "souvlaki", what: "Media keys and desktop media controls.", url: "https://github.com/Sinono3/souvlaki", icon: Lucide::KeyboardMusic, picture: None },
+    Credit { role: "Staying awake", name: "keepawake", what: "Keeping the screen on while the visualiser runs.", url: "https://github.com/segevfiner/keepawake-rs", icon: Lucide::Coffee, picture: None },
+    Credit { role: "Network", name: "ureq", what: "Talking to servers.", url: "https://github.com/algesten/ureq", icon: Lucide::Globe, picture: None },
+    Credit { role: "Text typeface", name: "Rubik", what: "The text typeface, by Hubert and Fischer, Meir Sadan and Cyreal.", url: "https://fonts.google.com/specimen/Rubik", icon: Lucide::Type, picture: Some("credits/google-fonts.png") },
+    Credit { role: "Display typeface", name: "Gabarito", what: "The display typeface, by Naipe Foundry.", url: "https://fonts.google.com/specimen/Gabarito", icon: Lucide::ALargeSmall, picture: Some("credits/google-fonts.png") },
 ];
 
 /// Where ideas came from, and what sympHH plays from.
-const ABOUT_INSPIRED_BY: [(&str, &str, &str); 7] = [
-    ("Navidrome", "A music server sympHH plays from, and the Subsonic API it speaks.", "https://www.navidrome.org"),
-    ("Jellyfin", "The free media server sympHH plays from.", "https://jellyfin.org"),
-    ("Symphonium", "The idea of one player for every source.", "https://symphonium.app"),
-    ("Feishin", "A desktop player for self-hosted music, and how it finds lyrics.", "https://github.com/jeffvli/feishin"),
-    ("cava", "How a good audio visualiser analyses sound.", "https://github.com/karlstav/cava"),
-    ("end-4 dots-hyprland and iNiR", "Material design on the Linux desktop.", "https://github.com/end-4/dots-hyprland"),
-    ("NoCopyrightSounds", "The music in the screenshots.", "https://ncs.io"),
+const ABOUT_INSPIRED_BY: [Credit; 7] = [
+    Credit { role: "Plays from", name: "Navidrome", what: "A music server sympHH plays from, and the Subsonic API it speaks.", url: "https://www.navidrome.org", icon: Lucide::Sailboat, picture: Some("credits/navidrome.png") },
+    Credit { role: "Plays from", name: "Jellyfin", what: "The free media server sympHH plays from.", url: "https://jellyfin.org", icon: Lucide::Fish, picture: Some("credits/jellyfin.png") },
+    Credit { role: "One player, every source", name: "Symfonium", what: "The idea of one player for every source.", url: "https://symfonium.app", icon: Lucide::Music4, picture: Some("credits/symfonium.png") },
+    Credit { role: "Finding lyrics", name: "Feishin", what: "A desktop player for self-hosted music, and how it finds lyrics.", url: "https://github.com/jeffvli/feishin", icon: Lucide::Disc3, picture: Some("credits/feishin.png") },
+    Credit { role: "Analysing sound", name: "cava", what: "How a good audio visualiser analyses sound.", url: "https://github.com/karlstav/cava", icon: Lucide::AudioLines, picture: None },
+    Credit { role: "Material on Linux", name: "end-4 dots-hyprland and iNiR", what: "Material design on the Linux desktop.", url: "https://github.com/end-4/dots-hyprland", icon: Lucide::LayoutDashboard, picture: None },
+    Credit { role: "Screenshot music", name: "NoCopyrightSounds", what: "The music in the screenshots.", url: "https://ncs.io", icon: Lucide::Headphones, picture: Some("credits/ncs.png") },
 ];
 
 /// Register the shortcuts. Plain keys are off while typing in a text field;
@@ -1006,12 +1021,14 @@ pub struct Shell {
     home_at: usize,
     home_explore: Vec<usize>,
     home_artists: Vec<usize>,
-    /// Home's sections are being arranged.
-    home_editing: bool,
     /// How far each of Home's rows of cards is scrolled sideways.
     home_rows: HashMap<crate::home::Section, ScrollHandle>,
     /// Which Settings tab is showing.
     settings_tab: usize,
+    /// How wide a card of the Albums grid is, so that `columns` of them fill a row.
+    card: f32,
+    /// How wide Home's column of sections is, from the window width.
+    home_room: f32,
     /// Smoothed loudness per frequency band, and the latest waveform, for the visualiser.
     levels: Vec<f32>,
     /// The Wave style's layers, one after another, eased from frame to frame.
@@ -1338,9 +1355,10 @@ impl Shell {
             home_at: 0,
             home_explore: Vec::new(),
             home_artists: Vec::new(),
-            home_editing: false,
             home_rows: crate::home::Section::ALL.iter().map(|section| (*section, ScrollHandle::new())).collect(),
             settings_tab: 0,
+            card: 184.,
+            home_room: crate::home::room(960.),
             levels: vec![0.; 48],
             wave: vec![0.; WAVE_POINTS * WAVE_LAYERS.len()],
             wave_peaks: [0.; WAVE_LAYERS.len()],
@@ -4658,9 +4676,6 @@ impl Shell {
         self.naming_playlist = false;
         self.about_open = false;
         self.biographies.visit();
-        if self.view != View::Home {
-            self.home_editing = false;
-        }
         // The banner of the artist's page seen last is kept, so that coming
         // back to it from one of their albums finds it as it was.
         if let View::Artist(name) = self.view.clone() {
@@ -6850,67 +6865,164 @@ impl Shell {
     }
 
     /// Settings > About: what this is, and thanks to everything it stands on.
+    /// The About tab: sympHH and everyone it has to thank, drawn like the
+    /// credits at the end of a film. What each is for stands on the left and
+    /// who on the right; a name opens their site, and resting the pointer on
+    /// it says the rest.
     fn about_tab(&self, p: Palette, _cx: &mut Context<Self>) -> AnyElement {
-        let card = |title: &'static str| {
-            v_flex()
-                .p_5()
-                .gap_4()
-                .rounded(px(16.))
-                .bg(p.surface_container_low)
-                .child(div().font_family(DISPLAY_FONT).text_lg().font_weight(FontWeight::MEDIUM).child(title))
-        };
-        // One thank-you: a name that opens its site, and what sympHH owes it.
-        let thanks = |n: usize, group: &'static str, (name, what, url): (&'static str, &'static str, &'static str)| {
+        /// How wide the column of credits is at most.
+        const WIDE: Pixels = px(760.);
+        /// How big a credit's mark is drawn.
+        const MARK: Pixels = px(22.);
+        // An act's name between two thin rules.
+        let act = |name: &'static str| {
+            let rule = || div().flex_1().h(px(1.)).bg(p.outline_variant);
             h_flex()
-                .gap_6()
-                .items_start()
+                .w_full()
+                .max_w(WIDE)
+                .pt(px(44.))
+                .pb(px(18.))
+                .gap_4()
+                .items_center()
+                .child(rule())
+                .child(div().flex_none().text_xs().font_weight(FontWeight::MEDIUM).text_color(p.primary).child(name))
+                .child(rule())
+        };
+        let line = |n: usize, group: &'static str, credit: &'static Credit| {
+            let &Credit { role, name, what, url, icon, picture } = credit;
+            // Their own mark on a white tile, which is what most are drawn
+            // for; or, for those with none, the symbol on a tile of the
+            // theme's, so every line starts with a tile of one size.
+            let tile = div().flex().flex_none().items_center().justify_center().size(MARK).rounded(px(6.)).overflow_hidden();
+            let mark = match picture {
+                Some(picture) => tile.bg(gpui::white()).child(img(picture).size(MARK).rounded(px(6.))),
+                None => tile.bg(p.surface_container_high).child(Icon::new(icon).xsmall().text_color(p.primary)),
+            };
+            h_flex()
+                .w_full()
+                .max_w(WIDE)
+                .gap(px(28.))
+                .items_center()
                 .child(
-                    div()
-                        .id((group, n))
-                        .w(px(200.))
-                        .flex_none()
-                        .text_color(p.primary)
-                        .cursor_pointer()
-                        .hover(|s| s.underline())
-                        .on_click(move |_, _, cx| cx.open_url(url))
-                        .child(name),
+                    div().flex_1().min_w_0().text_sm().text_right().text_color(p.on_surface_variant).truncate().child(role),
                 )
-                .child(div().flex_1().min_w_0().text_sm().text_color(p.on_surface_variant).child(what))
+                .child(
+                    h_flex().flex_1().min_w_0().child(
+                        h_flex()
+                            .id((group, n))
+                            .min_w_0()
+                            .gap(px(10.))
+                            .items_center()
+                            .cursor_pointer()
+                            .hover(|s| s.text_color(p.primary))
+                            .on_click(move |_, _, cx| cx.open_url(url))
+                            .tooltip(move |window, cx| {
+                                gpui_kit::component::tooltip::Tooltip::new(what).build(window, cx)
+                            })
+                            .child(mark)
+                            .child(
+                                div()
+                                    .min_w_0()
+                                    .font_family(DISPLAY_FONT)
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_size(px(17.))
+                                    .line_height(px(24.))
+                                    .truncate()
+                                    .child(name),
+                            ),
+                    ),
+                )
         };
-        let group = |title: &'static str, id: &'static str, rows: &[(&'static str, &'static str, &'static str)]| {
-            card(title).children(rows.iter().enumerate().map(|(n, row)| thanks(n, id, *row)))
+        let cast = |group: &'static str, credits: &'static [Credit]| {
+            v_flex()
+                .w_full()
+                .items_center()
+                .gap_3()
+                .children(credits.iter().enumerate().map(|(n, credit)| line(n, group, credit)))
         };
+        let pill = |id: &'static str| Button::new(id).rounded(ButtonRounded::Size(px(20.)));
         v_flex()
-            .gap_4()
+            .w_full()
+            .items_center()
+            .pb_6()
+            // The app itself, under a glow in the theme's colour.
             .child(
-                card("sympHH")
+                v_flex()
+                    .w_full()
+                    .items_center()
+                    .pt(px(48.))
+                    .pb_2()
+                    .rounded(px(24.))
+                    .bg(linear_gradient(
+                        180.,
+                        linear_color_stop(p.primary.opacity(0.16), 0.),
+                        linear_color_stop(p.primary.opacity(0.), 1.),
+                    ))
+                    .child(logo(px(112.), p))
+                    .child(
+                        div()
+                            .pt(px(22.))
+                            .font_family(DISPLAY_FONT)
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_size(px(64.))
+                            .line_height(px(64.))
+                            .child("sympHH"),
+                    )
+                    .child(
+                        div()
+                            .pt_2()
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(p.primary)
+                            .child(format!("Version {}", crate::update::CURRENT)),
+                    )
+                    .child(div().pt(px(10.)).pb_5().max_w(px(520.)).text_center().text_color(p.on_surface_variant).child(
+                        "A music player for local folders, Navidrome and other Subsonic servers, and Jellyfin.",
+                    ))
                     .child(
                         h_flex()
-                            .gap_4()
-                            .items_center()
-                            .child(logo(px(56.), p))
+                            .gap_2()
                             .child(
-                                v_flex()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .child(div().child(format!("Version {}", crate::update::CURRENT)))
-                                    .child(div().text_sm().text_color(p.on_surface_variant).child(
-                                        "A music player for local folders, Navidrome and other Subsonic servers, \
-                                         and Jellyfin. Free software under the GNU General Public License, version 3.",
-                                    )),
+                                pill("about-source")
+                                    .primary()
+                                    .icon(Icon::new(Lucide::Github))
+                                    .label("Source code")
+                                    .on_click(|_, _, cx| cx.open_url("https://github.com/symphh-rs/symphh-player")),
+                            )
+                            .child(
+                                pill("about-releases")
+                                    .outline()
+                                    .icon(Icon::new(Lucide::Download))
+                                    .label("Releases")
+                                    .on_click(|_, _, cx| cx.open_url(crate::update::RELEASES_PAGE)),
                             ),
-                    )
-                    .child(h_flex().child(
-                        Button::new("about-source")
-                            .outline()
-                            .rounded(ButtonRounded::Size(px(20.)))
-                            .label("Source code and releases")
-                            .on_click(|_, _, cx| cx.open_url("https://github.com/symphh-rs/symphh-player")),
-                    )),
+                    ),
             )
-            .child(group("Thanks to the free services", "thanks-service", &ABOUT_SERVICES))
-            .child(group("Built with", "thanks-built", &ABOUT_BUILT_WITH))
-            .child(group("Inspired by", "thanks-inspired", &ABOUT_INSPIRED_BY))
+            .child(act("MADE POSSIBLE BY"))
+            .child(cast("thanks-service", &ABOUT_SERVICES))
+            .child(act("BUILT WITH"))
+            .child(cast("thanks-built", &ABOUT_BUILT_WITH))
+            .child(act("INSPIRED BY"))
+            .child(cast("thanks-inspired", &ABOUT_INSPIRED_BY))
+            .child(
+                v_flex()
+                    .pt(px(46.))
+                    .items_center()
+                    .gap_1()
+                    .child(
+                        div()
+                            .font_family(DISPLAY_FONT)
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_size(px(22.))
+                            .line_height(px(30.))
+                            .child("Thank you for listening."),
+                    )
+                    .child(
+                        div()
+                            .text_sm()
+                            .text_color(p.on_surface_variant)
+                            .child("Free software under the GNU General Public License, version 3."),
+                    ),
+            )
             .into_any_element()
     }
 
@@ -7093,7 +7205,7 @@ impl Shell {
             .child(
                 v_flex().gap_4().child(headline("Settings")).child(h_flex().child(segmented(
                     "settings-tab",
-                    &["Appearance", "Playback", "Lyrics", "Library", "Shortcuts", "About"],
+                    &["Appearance", "Home", "Playback", "Lyrics", "Library", "Shortcuts", "About"],
                     tab,
                     cx.listener(|this, picked: &Vec<usize>, _, cx| {
                         this.settings_tab = picked.first().copied().unwrap_or(0);
@@ -7101,7 +7213,38 @@ impl Shell {
                     }),
                 ))),
             )
-            .children((tab == 1).then(|| self.playback_tab(p, cx)))
+            .children((tab == 2).then(|| self.playback_tab(p, cx)))
+            .children((tab == 1).then(|| {
+                let bars: Vec<AnyElement> = crate::home::arranged(&self.settings.home)
+                    .into_iter()
+                    .map(|(section, on)| self.home_bar(section, on, p, cx))
+                    .collect();
+                card("Home")
+                    .child(
+                        h_flex()
+                            .justify_between()
+                            .items_center()
+                            .gap_4()
+                            // Free to wrap: a line of words is otherwise as wide as
+                            // its words, and pushes Reset out of a narrow card.
+                            .child(div().flex_1().min_w_0().text_sm().text_color(p.on_surface_variant).child(
+                                "What the Home page shows, and in what order. A section with nothing to show yet \
+                                 is left out of the page until it has something.",
+                            ))
+                            .child(
+                                Button::new("home-reset")
+                                    .outline()
+                                    .rounded(ButtonRounded::Size(px(20.)))
+                                    .label("Reset")
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.settings.home.clear();
+                                        this.save_settings();
+                                        cx.notify();
+                                    })),
+                            ),
+                    )
+                    .child(v_flex().gap_2().children(bars))
+            }))
             .children((tab == 0).then(|| {
                 card("Appearance")
                     .child(setting_row(
@@ -7285,7 +7428,7 @@ impl Shell {
                         p,
                     ))
             }))
-            .children((tab == 2).then(|| {
+            .children((tab == 3).then(|| {
                 card("Lyrics")
                     .child(setting_row(
                         "Text size",
@@ -7356,8 +7499,8 @@ impl Shell {
                         p,
                     ))
             }))
-            .children((tab == 2).then(|| self.dictionary_rows(card("Japanese dictionary"), p, cx)))
-            .children((tab == 3).then(|| {
+            .children((tab == 3).then(|| self.dictionary_rows(card("Japanese dictionary"), p, cx)))
+            .children((tab == 4).then(|| {
                 card("Library")
                     .child(setting_row(
                         "Fetch missing lyrics and covers",
@@ -7518,8 +7661,8 @@ impl Shell {
                     p,
                 ))
             }))
-            .children((tab == 5).then(|| self.about_tab(p, cx)))
-            .children((tab == 4).then(|| {
+            .children((tab == 6).then(|| self.about_tab(p, cx)))
+            .children((tab == 5).then(|| {
                 card("Keyboard shortcuts").child(v_flex().gap_3().children(SHORTCUTS.iter().map(|(keys, what)| {
                     h_flex()
                         .justify_between()
@@ -7528,7 +7671,7 @@ impl Shell {
                         .children(Keystroke::parse(keys).ok().map(Kbd::new))
                 })))
             }))
-            .children((tab == 4).then(|| {
+            .children((tab == 5).then(|| {
                 div()
                     .text_sm()
                     .text_color(p.on_surface_variant)
@@ -7537,73 +7680,38 @@ impl Shell {
             .into_any_element()
     }
 
-    /// Home: its sections in the user's order, or, while they are being
-    /// arranged, the list of them.
+    /// Home: its sections in the user's order. Which there are and where
+    /// they stand is chosen in Settings.
     fn home_page(&self, p: Palette, cx: &mut Context<Self>) -> AnyElement {
-        use crate::home;
         let lib = &self.library;
-        let sections = home::arranged(&self.settings.home);
-        let pill = |id: &'static str| Button::new(id).rounded(ButtonRounded::Size(px(20.)));
-        let under = if self.home_editing {
-            "Choose what Home shows, and in what order".to_string()
-        } else {
-            format!(
-                "{} · {} · {}",
-                plural(self.enabled_sources().count(), "source"),
-                plural(lib.shown_albums, "album"),
-                plural(lib.shown_tracks, "track"),
-            )
-        };
-        let tools = if self.home_editing {
-            h_flex()
-                .gap_2()
-                .child(pill("home-reset").outline().label("Reset").on_click(cx.listener(|this, _, _, cx| {
-                    this.settings.home.clear();
-                    this.save_settings();
-                    cx.notify();
-                })))
-                .child(pill("home-done").primary().label("Done").on_click(cx.listener(|this, _, _, cx| {
-                    this.home_editing = false;
-                    cx.notify();
-                })))
-        } else {
-            h_flex().child(
-                pill("home-customise")
-                    .outline()
-                    .icon(Icon::new(Lucide::SlidersHorizontal))
-                    .label("Customise")
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.home_editing = true;
-                        this.page_scroll.set_offset(point(px(0.), px(0.)));
-                        cx.notify();
-                    })),
-            )
-        };
-        let page = scroll_page("home", &self.page_scroll).child(
-            h_flex()
-                .justify_between()
-                .items_end()
-                .gap_4()
-                .child(
-                    v_flex()
-                        .gap_1()
-                        .child(headline("Home"))
-                        .child(div().text_sm().text_color(p.on_surface_variant).child(under)),
-                )
-                .child(tools),
-        );
-        if self.home_editing {
-            let bars: Vec<AnyElement> =
-                sections.iter().map(|(section, on)| self.home_bar(*section, *on, p, cx)).collect();
-            return page.child(v_flex().gap_2().children(bars)).into_any_element();
-        }
         // A section with nothing to show is left out.
-        let parts: Vec<AnyElement> = sections
-            .iter()
+        let parts: Vec<AnyElement> = crate::home::arranged(&self.settings.home)
+            .into_iter()
             .filter(|(_, on)| *on)
-            .filter_map(|(section, _)| self.home_section(*section, p, cx))
+            .filter_map(|(section, _)| self.home_section(section, p, cx))
             .collect();
-        page.children(parts).into_any_element()
+        // A column no wider than `home::WIDEST`, in the middle of a page wider
+        // than that: stretched over it, the hero and the tiles are mostly empty.
+        scroll_page("home", &self.page_scroll)
+            .child(
+                v_flex()
+                    .w_full()
+                    .max_w(px(crate::home::WIDEST))
+                    .mx_auto()
+                    .gap_8()
+                    .child(
+                        v_flex().gap_1().child(headline("Home")).child(
+                            div().text_sm().text_color(p.on_surface_variant).child(format!(
+                                "{} · {} · {}",
+                                plural(self.enabled_sources().count(), "source"),
+                                plural(lib.shown_albums, "album"),
+                                plural(lib.shown_tracks, "track"),
+                            )),
+                        ),
+                    )
+                    .children(parts),
+            )
+            .into_any_element()
     }
 
     /// One line of the list Home's sections are arranged in: its name, what
@@ -7631,8 +7739,8 @@ impl Shell {
             .items_center()
             .rounded(px(16.))
             .border_1()
-            .border_color(if on { p.surface_container_low } else { p.outline_variant })
-            .when(on, |bar| bar.bg(p.surface_container_low))
+            .border_color(if on { p.surface_container } else { p.outline_variant })
+            .when(on, |bar| bar.bg(p.surface_container))
             .child(
                 div()
                     .w(px(200.))
@@ -7722,21 +7830,20 @@ impl Shell {
         Some(match section {
             Section::Featured => self.home_banner_part(self.featured()?, p, cx),
             Section::JumpBackIn => {
-                let albums = home::recent_albums(lib, &self.history, 6);
+                // As many tiles to a row as fit, each as wide as fills it, in
+                // whole rows: three stretched over a wide window were mostly
+                // empty, and tiles of one fixed width left a gap or one alone.
+                let (in_a_row, wide) = home::tiles_in_a_row(self.home_room);
+                let mut albums = home::recent_albums(lib, &self.history, 2 * in_a_row);
+                albums.truncate(home::whole_rows(albums.len(), in_a_row));
                 if albums.is_empty() {
                     return None;
                 }
-                // Three to a row; a row that is not full keeps its tiles' width.
-                let mut rows: Vec<Div> = Vec::new();
-                for (n, &album) in albums.iter().enumerate() {
-                    let row = if n % 3 == 0 { h_flex().gap_2() } else { rows.pop().unwrap_or_else(h_flex) };
-                    rows.push(row.child(self.album_tile(album, p, cx)));
-                }
-                let spare = (3 - albums.len() % 3) % 3;
-                if let Some(last) = rows.pop() {
-                    rows.push(last.children((0..spare).map(|_| div().flex_1())));
-                }
-                section_named(section.name(), v_flex().gap_2().children(rows)).into_any_element()
+                let rows: Vec<Div> = albums
+                    .chunks(in_a_row)
+                    .map(|row| h_flex().gap(px(home::TILE_GAP)).children(row.iter().map(|&album| self.album_tile(album, wide, p, cx))))
+                    .collect();
+                section_named(section.name(), v_flex().gap(px(home::TILE_GAP)).children(rows)).into_any_element()
             }
             Section::RecentlyAdded => {
                 let cards = lib.recent_albums.iter().take(12).map(|&album| self.album_card(album, p, cx)).collect();
@@ -8001,13 +8108,13 @@ impl Shell {
     }
 
     /// An album as a small tile: its cover and its name, to go on with.
-    fn album_tile(&self, index: usize, p: Palette, cx: &mut Context<Self>) -> AnyElement {
+    fn album_tile(&self, index: usize, wide: f32, p: Palette, cx: &mut Context<Self>) -> AnyElement {
         let album = &self.library.albums[index];
         let view = View::Album { artist: album.artist.clone(), title: album.title.clone() };
         let tile = h_flex()
             .id(("album-tile", index))
-            .flex_1()
-            .min_w_0()
+            .flex_none()
+            .w(px(wide))
             .h(px(56.))
             .pr_3()
             .gap_3()
@@ -8125,19 +8232,31 @@ impl Shell {
 
     /// An album's card with `detail` under its title.
     fn album_card_saying(&self, index: usize, detail: String, p: Palette, cx: &mut Context<Self>) -> Stateful<Div> {
+        self.album_card_sized(index, detail, 184., p, cx)
+    }
+
+    /// An album's card of this width; its cover fills it but for the padding.
+    fn album_card_sized(
+        &self,
+        index: usize,
+        detail: String,
+        width: f32,
+        p: Palette,
+        cx: &mut Context<Self>,
+    ) -> Stateful<Div> {
         let album = &self.library.albums[index];
         let view = View::Album { artist: album.artist.clone(), title: album.title.clone() };
         v_flex()
             .id(("album-card", index))
             .flex_none()
-            .w(px(184.))
+            .w(px(width))
             .p_2()
             .gap_2()
             .rounded(px(20.))
             .cursor_pointer()
             .hover(|s| s.bg(p.hover()))
             .on_click(cx.listener(move |this, _, window, cx| this.go(view.clone(), window, cx)))
-            .child(cover(album.cover.as_ref(), &album.title, px(168.), px(16.)))
+            .child(cover(album.cover.as_ref(), &album.title, px(width - 16.), px(16.)))
             .child(
                 v_flex()
                     .px_1()
@@ -8769,13 +8888,18 @@ impl Shell {
                 count.div_ceil(columns),
                 cx.processor(move |this, range: Range<usize>, _, cx| {
                     let p = cx.m3();
-                    let columns = this.columns.max(1);
+                    let (columns, card) = (this.columns.max(1), this.card);
                     range
                         .map(|row| {
                             let cards: Vec<_> = (row * columns..((row + 1) * columns).min(this.album_view.len()))
-                                .map(|n| this.album_card(this.album_view[n], p, cx))
+                                .map(|n| {
+                                    let album = this.album_view[n];
+                                    let said = this.library.albums[album].artist.clone();
+                                    this.album_menu(this.album_card_sized(album, said, card, p, cx), album, cx)
+                                })
                                 .collect();
-                            h_flex().h(px(244.)).w_full().gap_2().items_start().children(cards)
+                            // A card is its cover, 16 narrower than itself, and 76 of words and padding.
+                            h_flex().h(px(card + 60.)).w_full().gap_2().items_start().children(cards)
                         })
                         .collect::<Vec<_>>()
                 }),
@@ -9785,9 +9909,10 @@ impl Render for Shell {
         let me = cx.entity_id();
         self.covers.update(cx, |covers, _| covers.redrawn(me));
         let p = cx.m3();
-        // Rail 88 + pane margin 12 + list padding 44; each card is 184 wide with an 8 gap.
-        let room = f32::from(window.viewport_size().width) - 88. - 12. - 44.;
-        self.columns = (((room + 8.) / 192.).floor() as usize).max(1);
+        let wide = f32::from(window.viewport_size().width);
+        // Rail 88 + pane margin 12 + the page's padding 4 + the list's 44 leave this for the grid of albums.
+        (self.columns, self.card) = album_grid(wide - 88. - 12. - 4. - 44.);
+        self.home_room = crate::home::room(wide);
         // The now-playing page has its own controls, so the bottom bar steps aside for it.
         let immersive = self.view == View::Player
             && self.current().is_some()
@@ -10131,6 +10256,17 @@ impl RenderOnce for ScrollPage {
 /// look at the row.
 fn interface_size_offered() -> bool {
     cfg!(windows) || (cfg!(debug_assertions) && std::env::var_os("SYMPHH_SHOW_INTERFACE_SIZE").is_some())
+}
+
+/// How the grid of albums fills a list `room` wide: how many cards go in a
+/// row, and how wide each is. As many as fit at their usual width of 184
+/// with 8 between them; what would be left over at the right is shared
+/// among them, so that a row ends where the list does.
+fn album_grid(room: f32) -> (usize, f32) {
+    const CARD: f32 = 184.;
+    const GAP: f32 = 8.;
+    let columns = (((room + GAP) / (CARD + GAP)).floor() as usize).max(1);
+    (columns, (room + GAP) / columns as f32 - GAP)
 }
 
 /// How round the corners of the page's panel are.
@@ -10925,7 +11061,7 @@ mod tests {
     // Not `super::*`: GPUI has a `test` attribute of its own.
     use super::{
         Arc, Asked, AtomicU64, Dictionary, DictionaryChoice, DictionaryDownload, DictionaryRow, Duration, HashMap, HashSet, Library, Locator, LyricFit, LyricLine, PathBuf,
-        Biographies, Place, PlaylistInfo, QUIET_ENERGY, ServerPlaylists, SourceArtist, Trail, View, point, px,
+        ABOUT_BUILT_WITH, ABOUT_INSPIRED_BY, ABOUT_SERVICES, Biographies, Credit, Place, PlaylistInfo, album_grid, QUIET_ENERGY, ServerPlaylists, SourceArtist, Trail, View, point, px,
         SourceConfig, Status, Thinned, Track, TrackKey, album_tracks, all_read, covers_in_use, dictionary_actions, dictionary_row,
         lyric_block,
         readings_of,
@@ -10933,6 +11069,63 @@ mod tests {
         artist_tracks, colour_pieces, drifted, held_tracks, mixed, no_rows_text, seek_redraw, server_playlist_detail, thin_out,
         unknown_tracks, wanted_pictures,
     };
+
+    #[test]
+    fn every_credit_says_what_for_and_where() {
+        assert_eq!((ABOUT_SERVICES.len(), ABOUT_BUILT_WITH.len(), ABOUT_INSPIRED_BY.len()), (6, 15, 7));
+        let all: Vec<&Credit> = ABOUT_SERVICES.iter().chain(&ABOUT_BUILT_WITH).chain(&ABOUT_INSPIRED_BY).collect();
+        for credit in &all {
+            let name = credit.name;
+            assert!(!name.is_empty() && credit.what.ends_with('.'), "{name}: a name and a sentence");
+            let words = credit.role.split_whitespace().count();
+            assert!((1..=4).contains(&words), "{name}: a role of a few words, not {:?}", credit.role);
+            assert!(credit.url.starts_with("https://"), "{name}: {}", credit.url);
+            assert_eq!(all.iter().filter(|other| other.name == name).count(), 1, "{name} twice");
+        }
+        // A mark that is named is there to be drawn, and is a PNG.
+        use gpui_kit::AssetSource as _;
+        for credit in &all {
+            if let Some(picture) = credit.picture {
+                let bytes = crate::assets::AppAssets.load(picture).unwrap().unwrap_or_else(|| panic!("{picture} is not bundled"));
+                assert!(bytes.starts_with(b"\x89PNG"), "{picture}");
+            }
+        }
+        let marked = |name: &str| all.iter().find(|credit| credit.name == name).is_some_and(|credit| credit.picture.is_some());
+        // The language comes first among what sympHH is built with.
+        assert_eq!(ABOUT_BUILT_WITH[0].name, "Rust");
+        let with_marks = [
+            "LRCLIB", "GitHub", "MusicBrainz", "Rust", "GPUI", "Lucide", "Rubik", "Gabarito", "Navidrome", "Jellyfin", "Symfonium",
+            "Feishin",
+        ];
+        for name in with_marks {
+            assert!(marked(name), "{name} has a mark of its own");
+        }
+        assert_eq!(all.iter().filter(|credit| credit.picture.is_some()).count(), 19);
+        // A symbol is bundled too: one that is not draws as nothing.
+        for credit in &all {
+            let symbol = credit.icon.path();
+            let bundled = crate::assets::AppAssets.load(&symbol).ok().flatten().is_some();
+            assert!(bundled, "{}: {symbol} is not bundled", credit.name);
+        }
+        // Each is told apart by its icon within its act, as far as that goes.
+        let icons = |act: &[Credit]| act.iter().map(|credit| format!("{:?}", credit.icon)).collect::<HashSet<_>>().len();
+        assert_eq!((icons(&ABOUT_SERVICES), icons(&ABOUT_BUILT_WITH), icons(&ABOUT_INSPIRED_BY)), (6, 15, 7));
+    }
+
+    #[test]
+    fn a_row_of_albums_ends_where_the_list_does() {
+        for room in [816., 951., 1136., 1856., 1857., 2416.] {
+            let (columns, card) = album_grid(room);
+            let row = columns as f32 * card + (columns - 1) as f32 * 8.;
+            assert!((row - room).abs() < 0.01, "a list {room} wide: {columns} cards of {card} make {row}");
+            assert!((184. ..232.).contains(&card), "a list {room} wide: cards of {card}");
+        }
+        // The window of the report, 2000 wide: nine to a row as before, and
+        // no 136 left over at the right.
+        assert_eq!(album_grid(1856.).0, 9);
+        // Where they fit exactly, they are as they were.
+        assert_eq!(album_grid(1144.), (6, 184.));
+    }
 
     #[test]
     fn a_biography_is_kept_under_its_own_artist() {

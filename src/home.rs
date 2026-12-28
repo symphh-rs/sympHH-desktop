@@ -60,7 +60,7 @@ impl Section {
     pub fn what(self) -> &'static str {
         match self {
             Section::Featured => "One album at a time on its own colours, with Play and Add to queue.",
-            Section::JumpBackIn => "Six tiles of the albums you played last.",
+            Section::JumpBackIn => "Tiles of the albums you played last.",
             Section::RecentlyAdded => "Albums, newest in your library first.",
             Section::RecentlyPlayed => "Albums in the order you last listened to them.",
             Section::MostPlayed => "Your five most played songs, with how often.",
@@ -162,6 +162,37 @@ pub fn switched(sections: &[(Section, bool)], section: Section, on: bool) -> Vec
     sections.iter().map(|(found, was)| (*found, if *found == section { on } else { *was })).collect()
 }
 
+/// The widest Home's column of sections gets. Stretched further, the hero
+/// and the tiles under it are mostly empty; past this the column stays as it
+/// is, in the middle of the page.
+pub const WIDEST: f32 = 1320.;
+
+/// How wide Home's column is in a window `viewport` wide: what the rail (88),
+/// the pane's margin (12) and the page's own padding (64) leave, up to
+/// `WIDEST`.
+pub fn room(viewport: f32) -> f32 {
+    (viewport - 88. - 12. - 64.).clamp(0., WIDEST)
+}
+
+/// The gap between two tiles of Jump back in.
+pub const TILE_GAP: f32 = 8.;
+
+/// Jump back in's tiles in `room`: how many to a row, and how wide each, so
+/// that a row ends where the page does. A tile is at least 240 wide, and
+/// another fits before one gets much wider.
+pub fn tiles_in_a_row(room: f32) -> (usize, f32) {
+    const NARROWEST: f32 = 240.;
+    let in_a_row = (((room + TILE_GAP) / (NARROWEST + TILE_GAP)).floor() as usize).max(1);
+    (in_a_row, ((room + TILE_GAP) / in_a_row as f32 - TILE_GAP).max(0.))
+}
+
+/// How many of the `have` tiles there are to show, `in_a_row` to a row: two
+/// whole rows, or one, or the few there are. Never one alone under a row.
+pub fn whole_rows(have: usize, in_a_row: usize) -> usize {
+    let in_a_row = in_a_row.max(1);
+    if have < in_a_row { have } else { (have / in_a_row).min(2) * in_a_row }
+}
+
 /// The albums played last, the latest first: an album counts as played
 /// when any of its songs was. At most `most` of them.
 pub fn recent_albums(library: &Library, history: &History, most: usize) -> Vec<usize> {
@@ -248,9 +279,54 @@ pub fn picks(count: usize, most: usize, mut random: impl FnMut(usize) -> usize) 
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn home_stops_growing_at_its_widest() {
+        // The smallest window leaves 796 beside the rail and inside the page's padding.
+        assert_eq!(room(960.), 796.);
+        assert_eq!(room(1484.), WIDEST);
+        assert_eq!(room(2560.), WIDEST);
+        assert_eq!(room(100.), 0.);
+    }
+
+    #[test]
+    fn a_row_of_jump_back_in_ends_where_the_page_does() {
+        let (in_a_row, wide) = tiles_in_a_row(796.);
+        assert_eq!(in_a_row, 3);
+        assert!((3. * wide + 2. * TILE_GAP - 796.).abs() < 0.01, "{wide}");
+        assert_eq!(tiles_in_a_row(WIDEST).0, 5);
+        // Whatever the window, the tiles fill the row and none is stretched:
+        // another fits before one gets much wider than it need be.
+        for room in 796..=WIDEST as usize {
+            let (in_a_row, wide) = tiles_in_a_row(room as f32);
+            assert!((240.0..323.).contains(&wide), "{room}: {wide}");
+            assert!((in_a_row as f32 * (wide + TILE_GAP) - TILE_GAP - room as f32).abs() < 0.01, "{room}");
+        }
+        // No room at all is still one tile, not a division by nothing.
+        assert_eq!(tiles_in_a_row(0.).0, 1);
+    }
+
+    #[test]
+    fn jump_back_in_never_leaves_a_tile_alone_under_a_row() {
+        // Two whole rows when there are albums enough, else one, else the few there are.
+        assert_eq!(whole_rows(12, 5), 10);
+        assert_eq!(whole_rows(10, 5), 10);
+        assert_eq!(whole_rows(6, 5), 5);
+        assert_eq!(whole_rows(7, 4), 4);
+        assert_eq!(whole_rows(6, 3), 6);
+        assert_eq!(whole_rows(2, 3), 2);
+        assert_eq!(whole_rows(0, 3), 0);
+        for have in 0..=20 {
+            for in_a_row in 1..=6 {
+                let shown = whole_rows(have, in_a_row);
+                assert!(shown <= have && shown <= 2 * in_a_row);
+                assert!(shown % in_a_row == 0 || shown == have, "{have} tiles, {in_a_row} to a row: {shown}");
+            }
+        }
+    }
+
     use super::{
-        Saved, Section, arranged, found_again, liked_from, liked_lately, most_played, moved, picks, recent_albums, released,
-        saved, switched,
+        Saved, Section, TILE_GAP, WIDEST, arranged, found_again, liked_from, liked_lately, most_played, moved, picks,
+        recent_albums, released, room, saved, switched, tiles_in_a_row, whole_rows,
     };
     use crate::history::History;
     use crate::library::{Library, Locator, Track, TrackKey};
