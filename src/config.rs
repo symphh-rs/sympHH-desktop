@@ -332,7 +332,13 @@ pub struct Settings {
     pub animate_progress: bool,
     /// Show albums as a grid (otherwise a list).
     pub albums_grid: bool,
+    /// How large the interface is drawn, in percent of the screen's own
+    /// scale. Read it with `interface_scale`.
+    pub interface_size: u32,
 }
+
+/// The sizes the interface can be drawn at, in percent.
+pub const INTERFACE_SIZES: [u32; 5] = [80, 90, 100, 110, 125];
 
 impl Default for Settings {
     fn default() -> Self {
@@ -367,6 +373,7 @@ impl Default for Settings {
             wavy_seek: true,
             animate_progress: true,
             albums_grid: true,
+            interface_size: 100,
         }
     }
 }
@@ -383,6 +390,13 @@ impl Settings {
     /// chosen, it does, but not in the true-black theme, which is for black.
     pub fn backdrop(&self) -> bool {
         self.visual_backdrop.unwrap_or(self.theme != ThemeChoice::Black)
+    }
+
+    /// What to multiply the screen's scale by, or `None` to leave it alone:
+    /// at full size, and for a size that is not one of the choices.
+    pub fn interface_scale(&self) -> Option<f32> {
+        let chosen = self.interface_size != 100 && INTERFACE_SIZES.contains(&self.interface_size);
+        chosen.then(|| self.interface_size as f32 / 100.)
     }
 
     pub fn visual_layout_is_default(&self) -> bool {
@@ -555,6 +569,19 @@ mod tests {
         assert_eq!(s, Settings { theme: ThemeChoice::Dark, ..Settings::default() });
         let round: Settings = serde_json::from_str(&serde_json::to_string(&s).unwrap()).unwrap();
         assert_eq!(round, s);
+    }
+
+    #[test]
+    fn the_interface_is_full_size_unless_a_known_size_is_chosen() {
+        let size = |percent: u32| Settings { interface_size: percent, ..Settings::default() }.interface_scale();
+        assert_eq!(Settings::default().interface_size, 100);
+        assert_eq!(size(100), None);
+        assert_eq!((size(80), size(90), size(110), size(125)), (Some(0.8), Some(0.9), Some(1.1), Some(1.25)));
+        // A file edited by hand, or damaged.
+        assert_eq!((size(0), size(37), size(200)), (None, None, None));
+        let before: Settings = serde_json::from_str(r#"{"theme":"dark"}"#).unwrap();
+        assert_eq!(before.interface_size, 100, "settings saved before this choice existed");
+        assert_eq!(INTERFACE_SIZES, [80, 90, 100, 110, 125]);
     }
 
     #[test]

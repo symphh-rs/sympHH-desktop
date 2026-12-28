@@ -29,7 +29,19 @@ use gpui_kit::*;
 /// menu shortcut that carries the same one. macOS has it in `Info.plist`.
 const APP_IDENTITY: &str = "io.github.symphh-rs.symphh";
 
+/// Where the copy of GPUI's Windows part kept in `vendor` reads how much
+/// smaller or larger than the screen's own scale to draw.
+const INTERFACE_SCALE: &str = "SYMPHH_INTERFACE_SCALE";
+
 fn main() {
+    // Only Windows has a way to be told, and it reads this once, when the
+    // first window is made.
+    if cfg!(windows) {
+        if let Some(scale) = config::load_settings().interface_scale() {
+            // SAFETY: nothing else runs yet, so nobody reads the environment meanwhile.
+            unsafe { std::env::set_var(INTERFACE_SCALE, scale.to_string()) };
+        }
+    }
     // An update downloaded last time is swapped in before anything opens.
     update::clean_up();
     if config::load_settings().auto_update {

@@ -6826,6 +6826,25 @@ impl Shell {
                         ),
                         p,
                     ))
+                    .children(interface_size_offered().then(|| {
+                        let sizes = config::INTERFACE_SIZES;
+                        setting_row(
+                            "Interface size",
+                            "How large everything is drawn. Takes effect the next time sympHH starts.",
+                            segmented(
+                                "interface-size",
+                                &["80%", "90%", "100%", "110%", "125%"],
+                                sizes.iter().position(|size| *size == self.settings.interface_size).unwrap_or(2),
+                                cx.listener(move |this, picked: &Vec<usize>, _, cx| {
+                                    let chosen = picked.first().and_then(|&choice| sizes.get(choice));
+                                    this.settings.interface_size = chosen.copied().unwrap_or(100);
+                                    this.save_settings();
+                                    cx.notify();
+                                }),
+                            ),
+                            p,
+                        )
+                    }))
                     .child(setting_row(
                         "Colour from cover art",
                         "Tint the app to match the playing album. Off uses the palette below.",
@@ -9229,6 +9248,13 @@ impl RenderOnce for ScrollPage {
             .child(ScrollBounce::new((ElementId::from(self.id), "bounce"), &self.scroll, area))
             .child(Scrollbar::vertical(&self.scroll))
     }
+}
+
+/// Whether the choice of interface size is shown: where it does something,
+/// which is Windows. A development build shows it anywhere when asked, to
+/// look at the row.
+fn interface_size_offered() -> bool {
+    cfg!(windows) || (cfg!(debug_assertions) && std::env::var_os("SYMPHH_SHOW_INTERFACE_SIZE").is_some())
 }
 
 /// How round the corners of the page's panel are.
