@@ -37,7 +37,34 @@ const APP_IDENTITY: &str = "io.github.symphh-rs.symphh";
 /// smaller or larger than the screen's own scale to draw.
 const INTERFACE_SCALE: &str = "SYMPHH_INTERFACE_SCALE";
 
+/// Have the system's allocator give large blocks of memory back when they
+/// are freed.
+///
+/// glibc hands out a block above a threshold as memory of its own, which
+/// goes back to the system when it is freed. But each time such a block is
+/// freed it raises that threshold, up to 32 MB, and blocks below it come out
+/// of pools that it keeps for good, one for every thread. A song from a
+/// server is downloaded into one block by whichever thread is free, so after
+/// a few songs each thread's pool held a song's worth of memory that nothing
+/// used: hundreds of megabytes together. A threshold that has been set stays
+/// where it is. At this one a song and an unpacked cover are each a block of
+/// their own.
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+fn give_large_blocks_back() {
+    use std::ffi::c_int;
+    const M_MMAP_THRESHOLD: c_int = -3;
+    unsafe extern "C" {
+        fn mallopt(param: c_int, value: c_int) -> c_int;
+    }
+    // SAFETY: it sets one number inside the allocator, before any other thread exists.
+    unsafe {
+        mallopt(M_MMAP_THRESHOLD, 256 * 1024);
+    }
+}
+
 fn main() {
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    give_large_blocks_back();
     // Only Windows has a way to be told, and it reads this once, when the
     // first window is made.
     if cfg!(windows) {
