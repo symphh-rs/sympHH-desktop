@@ -201,7 +201,7 @@ pub fn report(facts: &Facts) -> Report {
     if let Some(frames) = output.buffer_frames.filter(|_| output.rate > 0) {
         let millis = (f64::from(frames) * 1000. / f64::from(output.rate)).round();
         let value = format!("{} frames{DOT}{millis} ms", thousands(frames));
-        lines.push(Line { name: "Buffer", value, dim: false });
+        lines.push(Line { name: "Buffer asked for", value, dim: false });
     }
     // Neither word changes the sound: nothing is dithered.
     let dither = if output.float { NOT_NEEDED } else { "None" };
@@ -401,7 +401,7 @@ mod tests {
             lines(output),
             [
                 ("Format", "32-bit float · 48 kHz · stereo", false),
-                ("Buffer", "2,048 frames · 43 ms", false),
+                ("Buffer asked for", "2,048 frames · 43 ms", false),
                 ("Dither", "Not needed", true),
             ]
         );

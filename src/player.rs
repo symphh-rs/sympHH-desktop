@@ -519,7 +519,8 @@ pub struct Output {
     pub bits: u32,
     pub rate: u32,
     pub channels: u16,
-    /// The buffer's size, where it is a fixed one.
+    /// The buffer size asked for, where a fixed one was. The system need not
+    /// have granted it.
     pub buffer_frames: Option<u32>,
 }
 
