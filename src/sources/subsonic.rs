@@ -246,6 +246,15 @@ impl Client {
         Ok(artists)
     }
 
+    /// What the server writes about the artist with this id, as plain text.
+    /// `None` when it has nothing to say.
+    pub fn biography(&self, artist_id: &str) -> Result<Option<String>> {
+        // No similar artists: only the text is wanted.
+        let response = self.get_json("getArtistInfo2", &[("id", artist_id), ("count", "0")])?;
+        let sent = response.artist_info2.and_then(|info| info.biography);
+        Ok(sent.as_deref().and_then(super::biography::clean))
+    }
+
     fn get_bytes(&self, endpoint: &str, params: &[(&str, &str)], limit: u64) -> Result<Vec<u8>> {
         let mut response = self
             .agent
@@ -342,6 +351,15 @@ struct Response {
     artists: Option<Artists>,
     #[serde(rename = "musicFolders")]
     music_folders: Option<MusicFolders>,
+    #[serde(rename = "artistInfo2")]
+    artist_info2: Option<ArtistInfo>,
+}
+
+/// What the server knows about an artist from elsewhere (Navidrome asks Last.fm).
+#[derive(Deserialize)]
+struct ArtistInfo {
+    /// As a web page would have it: tags, entities, a link to read on.
+    biography: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -375,6 +393,8 @@ struct ArtistIndex {
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct ArtistReply {
+    #[serde(default, deserialize_with = "crate::sources::loose_id")]
+    id: Option<String>,
     #[serde(default)]
     name: String,
     /// Only sent when the server has a picture of the artist.
@@ -472,6 +492,9 @@ struct Song {
     bit_depth: Option<u8>,
     sampling_rate: Option<u32>,
     replay_gain: Option<ReplayGain>,
+    /// Servers that do not know it send 0, or leave it out.
+    #[serde(default, deserialize_with = "crate::sources::loose_year")]
+    year: Option<u32>,
 }
 
 #[derive(Deserialize)]
@@ -510,6 +533,7 @@ impl Song {
             sample_rate: self.sampling_rate.filter(|r| *r > 0),
             gain_track: self.replay_gain.as_ref().and_then(|g| g.track_gain),
             gain_album: self.replay_gain.as_ref().and_then(|g| g.album_gain),
+            year: self.year,
         }
     }
 }
@@ -523,7 +547,7 @@ impl ArtistReply {
         let picture = picture_id
             .as_ref()
             .and_then(|id| crate::sources::cover_path(&format!("subsonic\n{source_id}\n{id}")).ok());
-        (!name.is_empty()).then(|| SourceArtist { name: name.to_string(), picture_id, picture })
+        (!name.is_empty()).then(|| SourceArtist { name: name.to_string(), id: self.id, picture_id, picture })
     }
 }
 
@@ -598,8 +622,8 @@ mod tests {
             {"id":"42","title":"Song","artist":"Art","album":"Alb","track":3,"discNumber":2,
              "duration":215,"created":"2024-03-01T12:00:00.000Z","coverArt":"al-7","isDir":false,
              "bitRate":1411,"suffix":"flac","bitDepth":16,"samplingRate":44100,
-             "replayGain":{"trackGain":-7.2,"albumGain":-6.1,"trackPeak":0.98}},
-            {"id":"43","title":""}
+             "replayGain":{"trackGain":-7.2,"albumGain":-6.1,"trackPeak":0.98},"year":2024},
+            {"id":"43","title":"","year":0}
         ]}}}"#;
         let songs = parse_response(json).unwrap().search_result3.unwrap().song;
         assert_eq!(songs.len(), 2);
@@ -614,8 +638,24 @@ mod tests {
         assert_eq!((t.bitrate, t.format.as_deref()), (Some(1411), Some("FLAC")));
         assert_eq!(t.quality(None).as_deref(), Some("FLAC / 16 bit / 1411 kbps / 44.1 kHz"));
         assert_eq!((t.gain_track, t.gain_album), (Some(-7.2), Some(-6.1)));
+        assert_eq!(t.year, Some(2024));
         let bare = it.next().unwrap().into_track("src");
         assert_eq!((bare.title.as_str(), bare.artist.as_str()), ("Untitled", "Unknown artist"));
+        assert_eq!(bare.year, None, "a year of 0 is no year");
+        // A year that is not a number as it should be never costs the songs.
+        let loose = r#"{"subsonic-response":{"status":"ok","searchResult3":{"song":[
+            {"id":"1","title":"a","year":"2024"},{"id":"2","title":"b","year":"n/a"},
+            {"id":"3","title":"c","year":null},{"id":"4","title":"d","year":2024.5},{"id":"5","title":"e","year":-3}
+        ]}}}"#;
+        let years: Vec<Option<u32>> = parse_response(loose)
+            .unwrap()
+            .search_result3
+            .unwrap()
+            .song
+            .into_iter()
+            .map(|song| song.into_track("src").year)
+            .collect();
+        assert_eq!(years, [Some(2024), None, None, None, None]);
     }
 
     #[test]
@@ -662,11 +702,18 @@ mod tests {
         let names: Vec<_> = artists.iter().map(|a| a.name.as_str()).collect();
         assert_eq!(names, ["Ado", "Aimer", "7!!"], "one without a name is left out");
         assert_eq!(artists[0].picture_id.as_deref(), Some("ar-a1_0"));
+        let ids: Vec<_> = artists.iter().map(|a| a.id.as_deref()).collect();
+        assert_eq!(ids, [Some("a1"), Some("a2"), Some("a3")], "also of those without a picture");
         // Kept where a track's cover with that id would be.
         assert_eq!(artists[0].picture, crate::sources::cover_path("subsonic\nsrc\nar-a1_0").ok());
         assert!(artists[1..].iter().all(|a| a.picture_id.is_none() && a.picture.is_none()));
         let absent = r#"{"subsonic-response":{"status":"ok"}}"#;
         assert!(artists_from(parse_response(absent).unwrap(), "src").is_empty());
+        // An id sent as a number is an id all the same.
+        let numbered = r#"{"subsonic-response":{"status":"ok","artists":{"index":[{"name":"A","artist":[
+            {"id":17,"name":"Ado"},{"id":null,"name":"Eve"}]}]}}}"#;
+        let ids: Vec<_> = artists_from(parse_response(numbered).unwrap(), "src").into_iter().map(|a| a.id).collect();
+        assert_eq!(ids, [Some("17".to_string()), None]);
     }
 
     /// A stand-in server on this machine: it answers each request with the
@@ -699,6 +746,22 @@ mod tests {
         // A proxy set on this machine must not come between the two.
         client.agent = ureq::Agent::config_builder().proxy(None).build().into();
         client
+    }
+
+    #[test]
+    fn the_server_is_asked_for_a_biography() {
+        let server = StandIn::start(StandIn::json(
+            r#"{"subsonic-response":{"status":"ok","artistInfo2":{"biography":"A <b>singer</b>. <a href=\"https://www.last.fm/music/x\">Read more on Last.fm</a>","lastFmUrl":"https://www.last.fm/music/x"}}}"#,
+        ));
+        assert_eq!(client_of(&server.base).biography("ar-1").unwrap().as_deref(), Some("A singer."));
+        let asked = server.asked_for();
+        assert_eq!(asked.len(), 1);
+        assert!(asked[0].starts_with("GET /rest/getArtistInfo2.view?") && asked[0].contains("&id=ar-1"), "{asked:?}");
+        // A server that knows nothing of them says so with an empty answer.
+        let none = StandIn::start(StandIn::json(r#"{"subsonic-response":{"status":"ok","artistInfo2":{}}}"#));
+        assert_eq!(client_of(&none.base).biography("ar-1").unwrap(), None);
+        let absent = StandIn::start(StandIn::json(r#"{"subsonic-response":{"status":"ok"}}"#));
+        assert_eq!(client_of(&absent.base).biography("ar-1").unwrap(), None);
     }
 
     #[test]

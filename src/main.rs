@@ -3,14 +3,18 @@
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
 mod app;
+mod artist;
 mod assets;
 mod backdrop;
 mod config;
 mod dictionary;
 mod drawing;
+mod history;
+mod home;
 mod library;
 mod material;
 mod media;
+mod now_playing;
 mod player;
 mod romanize;
 mod scrobble;
@@ -28,7 +32,16 @@ use gpui_kit::*;
 /// menu shortcut that carries the same one. macOS has it in `Info.plist`.
 const APP_IDENTITY: &str = "io.github.symphh-rs.symphh";
 
+/// Where the copy of GPUI's Windows part kept in `vendor` reads how much
+/// smaller or larger than the screen's own scale to draw.
+const INTERFACE_SCALE: &str = "SYMPHH_INTERFACE_SCALE";
+
 fn main() {
+    // Only Windows has a way to be told, and it reads this once, when the
+    // first window is made.
+    if cfg!(windows) {
+        say_interface_scale(config::load_settings().interface_scale());
+    }
     // An update downloaded last time is swapped in before anything opens.
     update::clean_up();
     if config::load_settings().auto_update {
@@ -77,6 +90,20 @@ fn main() {
         });
 }
 
+/// Put the chosen interface size where the window will read it, or take
+/// away what is there: a copy started by this one, as after an update,
+/// would otherwise go on drawing at the size this one was started with.
+fn say_interface_scale(scale: Option<f32>) {
+    // SAFETY: called first thing in `main`, when nothing else runs yet, so
+    // nobody reads the environment meanwhile.
+    unsafe {
+        match scale {
+            Some(scale) => std::env::set_var(INTERFACE_SCALE, scale.to_string()),
+            None => std::env::remove_var(INTERFACE_SCALE),
+        }
+    }
+}
+
 /// The size the window opens at. Development builds can set another with
 /// `SYMPHH_WINDOW=1920x1080`, for taking screenshots.
 fn window_size() -> Size<Pixels> {
@@ -92,7 +119,16 @@ fn window_size() -> Size<Pixels> {
 #[cfg(test)]
 mod tests {
     // Not everything: GPUI has a `test` attribute of its own.
-    use super::{APP_IDENTITY, update};
+    use super::{APP_IDENTITY, INTERFACE_SCALE, say_interface_scale, update};
+
+    #[test]
+    fn full_size_takes_an_earlier_size_out_of_the_environment() {
+        say_interface_scale(Some(0.8));
+        assert_eq!(std::env::var(INTERFACE_SCALE).as_deref(), Ok("0.8"));
+        // Set back to 100%, then restarted by the running copy.
+        say_interface_scale(None);
+        assert!(std::env::var_os(INTERFACE_SCALE).is_none());
+    }
 
     /// The installer and the app name the same things in two places.
     #[test]

@@ -12,7 +12,7 @@ use std::time::Duration;
 
 use gpui_kit::assets::IconName as Lucide;
 use gpui_kit::base::ScrollBounce;
-use gpui_kit::component::button::{Button, ButtonGroup, ButtonRounded, ButtonVariants as _};
+use gpui_kit::component::button::{Button, ButtonRounded, ButtonVariants as _};
 use gpui_kit::component::checkbox::Checkbox;
 use gpui_kit::component::radio::Radio;
 use gpui_kit::component::scroll::{ScrollableElement as _, Scrollbar, ScrollbarMode};
@@ -30,7 +30,7 @@ use gpui_kit::*;
 use crate::backdrop::{self, Mood};
 use crate::dictionary::{self, Dictionary};
 use crate::drawing::{self, Motion};
-use crate::config::{self, Across, Collections, LyricPlace, Levelling, LyricsChoice, Playlist, Repeat, ColorStyle, LyricsSize, PlayerPanel, VisualLayout, Visualizer, Settings, SourceConfig, SourceKind, ThemeChoice};
+use crate::config::{self, Across, Collections, LyricPlace, Levelling, LyricsChoice, Playlist, Repeat, ColorStyle, LyricsSize, PlayerLayout, PlayerPanel, VisualLayout, Visualizer, Settings, SourceConfig, SourceKind, ThemeChoice};
 use crate::library::{Library, LyricLine, Locator, SourceArtist, Track, TrackKey, current_lyric, format_time, hue_of, lyric_move, next_lyric_at, parse_lyrics};
 use crate::media::{self, Media};
 use crate::material::{self, DISPLAY_FONT, Material as _, Palette, art};
@@ -266,7 +266,7 @@ fn menu_item(shell: &WeakEntity<Shell>, label: impl Into<SharedString>, action: 
     })
 }
 
-#[derive(Clone, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 enum View {
     Home,
     Albums,
@@ -360,6 +360,88 @@ impl View {
             View::Sources => Some(Tab::Sources),
             View::Player | View::Settings => None,
         }
+    }
+
+    /// The page this one belongs under: where Back leads when the way here
+    /// is not known.
+    fn parent(&self) -> Option<View> {
+        match self {
+            View::Album { .. } => Some(View::Albums),
+            View::Artist(_) => Some(View::Artists),
+            View::Liked | View::Playlist(_) | View::ServerPlaylist { .. } => Some(View::Playlists),
+            View::Player | View::Settings => Some(View::Home),
+            _ => None,
+        }
+    }
+}
+
+/// Somewhere the user was: a page, what the search box said over it, and how
+/// far things were scrolled there.
+#[derive(Clone, Debug, PartialEq)]
+struct Place {
+    view: View,
+    /// What the search box said. With something in it, the results covered
+    /// the page.
+    query: String,
+    /// How far the page, the Home page's row of albums and the search
+    /// results were scrolled.
+    page: Point<Pixels>,
+    recent: Point<Pixels>,
+    results: Point<Pixels>,
+}
+
+impl Place {
+    /// A page opened anew: nothing searched for, and at its top.
+    fn top_of(view: View) -> Self {
+        Self { view, query: String::new(), page: Point::default(), recent: Point::default(), results: Point::default() }
+    }
+
+    fn searching(&self) -> bool {
+        !self.query.trim().is_empty()
+    }
+}
+
+/// The places Back leads through, the one left last at the end.
+#[derive(Default)]
+struct Trail(Vec<Place>);
+
+impl Trail {
+    /// How many places are remembered.
+    const MOST: usize = 50;
+
+    /// The user leaves `from` for the page `to`. Returns the place to show.
+    fn leave(&mut self, from: Place, to: View) -> Place {
+        // A tab is a new start.
+        if Tab::ALL.iter().any(|tab| tab.view() == to) {
+            self.0.clear();
+            return Place::top_of(to);
+        }
+        // Going to where one just came from is a step back: an album's
+        // artist, from the album that was opened on the artist's page. Not
+        // from the results of a search, though: those are a place to come
+        // back to, and Back must not pass them by.
+        if !from.searching() && self.0.last().is_some_and(|last| last.view == to && !last.searching()) {
+            return self.0.pop().unwrap_or_else(|| Place::top_of(to));
+        }
+        // The page that is open already, asked for again, is no step.
+        if from.view != to || from.searching() {
+            self.0.push(from);
+            if self.0.len() > Self::MOST {
+                self.0.remove(0);
+            }
+        }
+        Place::top_of(to)
+    }
+
+    /// One step back from the page `from`: the place left last, or the page
+    /// `from` belongs under when the way to it is not known.
+    fn back(&mut self, from: &View) -> Option<Place> {
+        self.0.pop().or_else(|| from.parent().map(Place::top_of))
+    }
+
+    /// Where `back` would lead, without going there.
+    fn before(&self, from: &View) -> Option<Place> {
+        self.0.last().cloned().or_else(|| from.parent().map(Place::top_of))
     }
 }
 
@@ -723,10 +805,92 @@ impl ServerPlaylists {
     }
 }
 
+/// The picture behind a page's banner, in the colours of a cover or of an
+/// artist's picture, and what it was made from.
+struct PageBackdrop {
+    picture: Option<Arc<RenderImage>>,
+    key: Option<(PathBuf, Mood)>,
+    /// Counts the pictures, so that each one fades in on its own.
+    made: usize,
+    since: std::time::Instant,
+}
+
+impl PageBackdrop {
+    fn new() -> Self {
+        Self { picture: None, key: None, made: 0, since: std::time::Instant::now() }
+    }
+
+    /// The picture, filling the place it is put in, its corners rounded by
+    /// `top` and `bottom`. New, it fades in; on coming back to the page it is
+    /// simply there. `None` while there is no picture.
+    fn drawn(&self, id: &'static str, top: Pixels, bottom: Pixels) -> Option<AnyElement> {
+        const FADE: Duration = Duration::from_millis(260);
+        let shown = img(ImageSource::Render(self.picture.clone()?))
+            .absolute()
+            .top_0()
+            .left_0()
+            .size_full()
+            .rounded_t(top)
+            .rounded_b(bottom)
+            .object_fit(ObjectFit::Cover);
+        Some(if self.since.elapsed() < FADE {
+            shown.with_animation((id, self.made), Animation::new(FADE), |picture, t| picture.opacity(t)).into_any_element()
+        } else {
+            shown.into_any_element()
+        })
+    }
+}
+
+/// What the servers have said about artists. Kept until the app closes, by
+/// the artist's name in the library, so an answer that comes late is still
+/// its own artist's.
+#[derive(Default)]
+struct Biographies {
+    /// `None`: the server has nothing to say about them.
+    known: HashMap<String, Option<String>>,
+    /// Asked, and not answered yet.
+    asking: HashSet<String>,
+    /// Asked in vain. Tried again when a page is next opened.
+    failed: HashSet<String>,
+}
+
+impl Biographies {
+    /// Whether a server should be asked about this artist now.
+    fn wanted(&self, name: &str) -> bool {
+        !self.known.contains_key(name) && !self.asking.contains(name) && !self.failed.contains(name)
+    }
+
+    fn asked(&mut self, name: &str) {
+        self.asking.insert(name.to_string());
+    }
+
+    fn answered(&mut self, name: &str, answer: Result<Option<String>, String>) {
+        self.asking.remove(name);
+        match answer {
+            Ok(biography) => {
+                self.known.insert(name.to_string(), biography);
+            }
+            Err(_) => {
+                self.failed.insert(name.to_string());
+            }
+        }
+    }
+
+    /// The artist's biography, if a server gave one.
+    fn of(&self, name: &str) -> Option<&str> {
+        self.known.get(name)?.as_deref()
+    }
+
+    /// A page was opened: what failed before may be asked again.
+    fn visit(&mut self) {
+        self.failed.clear();
+    }
+}
+
 pub struct Shell {
     view: View,
-    /// Where to return to when the now-playing page is closed.
-    before_player: View,
+    /// The way back from the page that is open.
+    trail: Trail,
     sources: Vec<SourceConfig>,
     status: HashMap<String, Status>,
     /// Tracks per source id, as last synced, and the songs a server playlist
@@ -771,6 +935,8 @@ pub struct Shell {
     settings: Settings,
     /// Liked songs and playlists.
     collections: Collections,
+    /// What was played on this computer, for Home.
+    history: crate::history::History,
     track_sort: TrackSort,
     /// Track indices in the order the Tracks page shows them.
     track_view: Vec<usize>,
@@ -823,6 +989,26 @@ pub struct Shell {
     backdrop_before: Option<std::sync::Arc<RenderImage>>,
     backdrop_since: std::time::Instant,
     backdrop_key: Option<(PathBuf, Mood)>,
+    /// The panel that Focus hides on the now-playing page, to bring it back.
+    last_panel: PlayerPanel,
+    /// What the servers have said about artists.
+    biographies: Biographies,
+    /// The open artist's biography is shown whole.
+    about_open: bool,
+    /// The picture behind the banner of the artist's page seen last.
+    artist_banner: PageBackdrop,
+    /// The same behind the album that Home features.
+    home_banner: PageBackdrop,
+    /// Home: the albums its banner goes through and which of them shows,
+    /// and the albums and artists of its random rows, until dealt again.
+    home_featured: Vec<usize>,
+    home_at: usize,
+    home_explore: Vec<usize>,
+    home_artists: Vec<usize>,
+    /// Home's sections are being arranged.
+    home_editing: bool,
+    /// How far each of Home's rows of cards is scrolled sideways.
+    home_rows: HashMap<crate::home::Section, ScrollHandle>,
     /// Which Settings tab is showing.
     settings_tab: usize,
     /// Smoothed loudness per frequency band, and the latest waveform, for the visualiser.
@@ -1081,9 +1267,11 @@ impl Shell {
             }
         };
 
+        let last_panel =
+            if settings.player_panel == PlayerPanel::Lyrics { PlayerPanel::Lyrics } else { PlayerPanel::Queue };
         let mut this = Self {
             view: View::Home,
-            before_player: View::Home,
+            trail: Trail::default(),
             sources,
             status: HashMap::new(),
             synced: HashMap::new(),
@@ -1106,6 +1294,7 @@ impl Shell {
             notice,
             settings,
             collections,
+            history: config::load_history(),
             track_sort: TrackSort::Title,
             track_view: Vec::new(),
             tracks_scroll: UniformListScrollHandle::new(),
@@ -1137,6 +1326,17 @@ impl Shell {
             backdrop_before: None,
             backdrop_since: std::time::Instant::now(),
             backdrop_key: None,
+            last_panel,
+            biographies: Biographies::default(),
+            about_open: false,
+            artist_banner: PageBackdrop::new(),
+            home_banner: PageBackdrop::new(),
+            home_featured: Vec::new(),
+            home_at: 0,
+            home_explore: Vec::new(),
+            home_artists: Vec::new(),
+            home_editing: false,
+            home_rows: crate::home::Section::ALL.iter().map(|section| (*section, ScrollHandle::new())).collect(),
             settings_tab: 0,
             levels: vec![0.; 48],
             wave: vec![0.; WAVE_POINTS * WAVE_LAYERS.len()],
@@ -1622,6 +1822,10 @@ impl Shell {
                     Ok(artists) => {
                         this.artist_pictures.insert(source.id.clone(), artists);
                         this.show_artist_pictures(cx);
+                        // Their page may be open already, still without its biography.
+                        if let View::Artist(name) = this.view.clone() {
+                            this.ask_biography(&name, cx);
+                        }
                         cx.notify();
                         this.fetch_covers(source, cx);
                         this.tidy_covers(cx);
@@ -1772,7 +1976,37 @@ impl Shell {
         let of_enabled = |kept: &HashMap<String, Vec<Track>>| -> Vec<Track> {
             self.enabled_sources().filter_map(|s| kept.get(&s.id)).flatten().cloned().collect()
         };
+        // What Home picked at random is noted by name: its places in the
+        // library are about to change.
+        let named = |album: &crate::library::Album| (album.artist.clone(), album.title.clone());
+        let albums_of = |picks: &[usize]| -> Vec<(String, String)> {
+            picks.iter().filter_map(|&album| self.library.albums.get(album)).map(named).collect()
+        };
+        let (featured, explore) = (albums_of(&self.home_featured), albums_of(&self.home_explore));
+        let artists: Vec<String> =
+            self.home_artists.iter().filter_map(|&artist| self.library.artists.get(artist)).map(|a| a.name.clone()).collect();
         self.library = Library::build_with(of_enabled(&self.synced), of_enabled(&self.aside));
+        // Found again, it stays as it was, so that Home does not change under
+        // the user with every sync. Others are picked only for a row that
+        // has lost one of its own, or had none yet.
+        let albums_now = || self.library.albums[..self.library.shown_albums].iter().map(named);
+        let found = (
+            crate::home::found_again(&featured, albums_now()),
+            crate::home::found_again(&explore, albums_now()),
+            crate::home::found_again(&artists, self.library.artists.iter().map(|artist| artist.name.clone())),
+        );
+        match found.0 {
+            Some(featured) => self.home_featured = featured,
+            None => self.deal(crate::home::Section::Featured),
+        }
+        match found.1 {
+            Some(explore) => self.home_explore = explore,
+            None => self.deal(crate::home::Section::Explore),
+        }
+        match found.2 {
+            Some(artists) => self.home_artists = artists,
+            None => self.deal(crate::home::Section::Artists),
+        }
         self.show_artist_pictures(cx);
         if self.source_filter.as_ref().is_some_and(|id| !self.is_enabled(id)) {
             self.source_filter = None;
@@ -2868,9 +3102,10 @@ impl Shell {
         cx.notify();
     }
 
-    /// Tell the server of the track that sounds something about it.
+    /// Tell the server of the track that sounds something about it. A file
+    /// on this computer has no server.
     fn tell(&mut self, what: sources::PlayReport) {
-        let Some(listening) = &self.listening else { return };
+        let Some(listening) = self.listening.as_ref().filter(|listening| listening.for_server()) else { return };
         let Some(source) = self.source(&listening.track.source_id) else { return };
         self.reporter.tell(source, &listening.track.locator, what);
         self.told = std::time::Instant::now();
@@ -2880,7 +3115,7 @@ impl Shell {
     fn track_started(&mut self) {
         let at = Duration::from_secs(self.elapsed as u64);
         let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default();
-        self.listening = self.current().and_then(|track| Listening::begin(track, at, now.as_millis() as u64));
+        self.listening = self.current().map(|track| Listening::begin(track, at, now.as_millis() as u64));
         if let Some(what) = self.listening.as_ref().map(Listening::started) {
             self.tell(what);
         }
@@ -2889,7 +3124,19 @@ impl Shell {
     /// The track that sounded ran to its end, or faded into the next.
     fn track_ended(&mut self) {
         if let Some(what) = self.listening.as_mut().and_then(Listening::ended) {
+            self.note_play();
             self.tell(what);
+        }
+    }
+
+    /// The track that sounds has been heard for long enough to count as
+    /// played: it goes into the record kept on this computer.
+    fn note_play(&mut self) {
+        let Some(listening) = &self.listening else { return };
+        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default();
+        self.history.record(&listening.track, now.as_secs() as i64);
+        if let Err(err) = config::save_history(&self.history) {
+            log::warn!("the record of what was played was not saved: {err:#}");
         }
     }
 
@@ -3170,6 +3417,7 @@ impl Shell {
         // How much of the track has been heard, and so whether it counts as played.
         let position = player.position();
         if let Some(what) = self.listening.as_mut().and_then(|listening| listening.reached(position)) {
+            self.note_play();
             self.tell(what);
         }
         let Some(player) = &self.player else { return };
@@ -3850,11 +4098,21 @@ impl Shell {
     }
 
     fn toggle_now_playing(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let target = if self.view == View::Player { self.before_player.clone() } else { View::Player };
-        if target == View::Player {
-            self.before_player = self.view.clone();
+        if self.view == View::Player {
+            self.step_back(window, cx);
+        } else {
+            self.go(View::Player, window, cx);
         }
-        self.go(target, window, cx);
+    }
+
+    /// Put this beside the player on the now-playing page, or nothing.
+    fn show_panel(&mut self, panel: PlayerPanel, cx: &mut Context<Self>) {
+        if matches!(panel, PlayerPanel::Queue | PlayerPanel::Lyrics) {
+            self.last_panel = panel;
+        }
+        self.settings.player_panel = panel;
+        self.save_settings();
+        cx.notify();
     }
 
     /// Open the visualiser over the whole window, and go fullscreen.
@@ -3907,7 +4165,7 @@ impl Shell {
         cx.notify();
     }
 
-    /// Escape: leave the now-playing, album or artist page.
+    /// Escape: close what lies over the page, or else go back a page.
     fn go_back(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.show_shortcuts {
             self.show_shortcuts = false;
@@ -3939,15 +4197,56 @@ impl Shell {
             cx.notify();
             return;
         }
-        let target = match &self.view {
-            View::Player => self.before_player.clone(),
-            View::Album { .. } => View::Albums,
-            View::Artist(_) => View::Artists,
-            View::Liked | View::Playlist(_) | View::ServerPlaylist { .. } => View::Playlists,
-            View::Settings => View::Home,
-            _ => return,
+        self.step_back(window, cx);
+    }
+
+    /// Back to where the open page was reached from: that page, with what
+    /// was searched for there, scrolled as it was.
+    fn step_back(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(place) = self.trail.back(&self.view) {
+            self.show(place, window, cx);
+        }
+    }
+
+    /// Where the user is now, for the way back to it.
+    fn place(&self, cx: &App) -> Place {
+        Place {
+            view: self.view.clone(),
+            query: self.search.read(cx).value().to_string(),
+            page: self.page_scroll.offset(),
+            recent: self.recent_scroll.offset(),
+            results: self.results_scroll.0.borrow().base_handle.offset(),
+        }
+    }
+
+    /// What the button that leads back says: where it leads.
+    fn back_label(&self) -> SharedString {
+        let Some(place) = self.trail.before(&self.view) else { return "Back".into() };
+        if place.searching() {
+            return "Search".into();
+        }
+        let name = match &place.view {
+            View::Home => "Home".to_string(),
+            View::Tracks => "Tracks".to_string(),
+            View::Albums => "Albums".to_string(),
+            View::Artists => "Artists".to_string(),
+            View::Playlists => "Playlists".to_string(),
+            View::Sources => "Sources".to_string(),
+            View::Settings => "Settings".to_string(),
+            View::Player => "Now playing".to_string(),
+            View::Liked => "Liked songs".to_string(),
+            View::Album { title, .. } => title.clone(),
+            View::Artist(name) => name.clone(),
+            View::Playlist(id) => {
+                let list = self.collections.playlists.iter().find(|list| list.id == *id);
+                list.map_or_else(|| "Playlist".to_string(), |list| list.name.clone())
+            }
+            View::ServerPlaylist { source, id } => {
+                let list = self.server_playlists.get(source).and_then(|kept| kept.lists.iter().find(|l| l.id == *id));
+                list.map_or_else(|| "Playlist".to_string(), |list| list.name.clone())
+            }
         };
-        self.go(target, window, cx);
+        shortened(&name, 32).into()
     }
 
     /// Right-click menu for a library track. In a playlist's own page
@@ -4167,24 +4466,178 @@ impl Shell {
 
     // ---- Chrome --------------------------------------------------------
 
+    /// Ask the artist's server what it knows about them, unless that was done.
+    /// The first enabled source that lists them under this name is asked; an
+    /// artist that none lists, as one from a folder, is never asked about.
+    fn ask_biography(&mut self, name: &str, cx: &mut Context<Self>) {
+        if !self.biographies.wanted(name) {
+            return;
+        }
+        let lists_them = self.enabled_sources().find_map(|source| {
+            let listed = self.artist_pictures.get(&source.id)?;
+            Some((source.clone(), sources::biography::listed_id(listed, name)?.to_string()))
+        });
+        let Some((source, id)) = lists_them else { return };
+        self.biographies.asked(name);
+        let name = name.to_string();
+        let asking = cx.background_executor().spawn(async move { sources::biography(&source, &id) });
+        cx.spawn(async move |this, cx| {
+            let answer = asking.await;
+            this.update(cx, |this, cx| {
+                if let Err(err) = &answer {
+                    log::warn!("biography of {name}: {err:#}");
+                }
+                this.biographies.answered(&name, answer.map_err(|err| format!("{err:#}")));
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    /// See to it that the banner of the page that is open is made from its
+    /// picture as it is now, in the theme as it is now: an artist's own
+    /// picture on their page, the featured album's cover on Home.
+    fn tend_banners(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let (of_artist, picture) = match &self.view {
+            View::Artist(name) => {
+                (true, self.library.artists.iter().find(|artist| artist.name == *name).and_then(|a| a.picture.clone()))
+            }
+            View::Home => (false, self.featured().and_then(|album| self.library.albums[album].cover.clone())),
+            _ => return,
+        };
+        let mood = Mood { dark: Theme::global(cx).is_dark(), grey: self.settings.color_style == ColorStyle::Mono };
+        let wanted = picture.filter(|_| crate::artist::banner_in_colour(self.settings.theme)).map(|path| (path, mood));
+        let slot: fn(&mut Self) -> &mut PageBackdrop =
+            if of_artist { |shell| &mut shell.artist_banner } else { |shell| &mut shell.home_banner };
+        if slot(self).key == wanted {
+            return;
+        }
+        slot(self).key = wanted.clone();
+        self.set_backdrop(slot, None, window, cx);
+        let Some((path, mood)) = wanted.clone() else { return };
+        let made = cx
+            .background_executor()
+            .spawn(async move { backdrop::make_lit(&path, mood, backdrop::BANNER_BRIGHTEST) });
+        cx.spawn_in(window, async move |this, cx| {
+            let made = made.await;
+            this.update_in(cx, |this, window, cx| {
+                // Skip if the page has gone on to another picture meanwhile.
+                if slot(this).key == wanted {
+                    this.set_backdrop(slot, made, window, cx);
+                }
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    fn set_backdrop(
+        &mut self,
+        slot: fn(&mut Self) -> &mut PageBackdrop,
+        picture: Option<Arc<RenderImage>>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let backdrop = slot(self);
+        if backdrop.picture.is_none() && picture.is_none() {
+            return;
+        }
+        let before = std::mem::replace(&mut backdrop.picture, picture);
+        backdrop.made += 1;
+        backdrop.since = std::time::Instant::now();
+        if let Some(before) = before {
+            cx.drop_image(before, Some(window));
+        }
+        cx.notify();
+    }
+
+    /// The album Home's banner shows, if the banner is on and there is one.
+    fn featured(&self) -> Option<usize> {
+        use crate::home::{Section, arranged};
+        let on = arranged(&self.settings.home).iter().any(|(section, on)| *section == Section::Featured && *on);
+        let album = *self.home_featured.get(self.home_at % self.home_featured.len().max(1))?;
+        (on && album < self.library.shown_albums).then_some(album)
+    }
+
+    /// Pick anew what Home's banner or one of its random rows shows. The
+    /// row starts again from its left end.
+    fn deal(&mut self, section: crate::home::Section) {
+        use crate::home::{Section, picks};
+        match section {
+            Section::Featured => {
+                // The banner wants albums that have a cover, if there are any.
+                let albums = self.library.shown_albums;
+                let covered: Vec<usize> =
+                    (0..albums).filter(|&album| self.library.albums[album].cover.is_some()).collect();
+                let wanted = if covered.is_empty() { (0..albums).collect() } else { covered };
+                let picked = picks(wanted.len(), 3, |below| self.random(below));
+                self.home_featured = picked.into_iter().map(|pick| wanted[pick]).collect();
+                self.home_at = 0;
+            }
+            Section::Explore => {
+                let albums = self.library.shown_albums;
+                self.home_explore = picks(albums, 12, |below| self.random(below));
+            }
+            Section::Artists => {
+                let artists = self.library.artists.len();
+                self.home_artists = picks(artists, 12, |below| self.random(below));
+            }
+            _ => {}
+        }
+        if let Some(row) = self.home_rows.get(&section) {
+            row.set_offset(point(px(0.), px(0.)));
+        }
+    }
+
+    /// Change the order of Home's sections, or which are shown, and keep it.
+    fn arrange_home(
+        &mut self,
+        change: impl FnOnce(&[(crate::home::Section, bool)]) -> Vec<(crate::home::Section, bool)>,
+        cx: &mut Context<Self>,
+    ) {
+        let sections = crate::home::arranged(&self.settings.home);
+        self.settings.home = crate::home::saved(&change(&sections));
+        self.save_settings();
+        cx.notify();
+    }
+
+    /// Open a page. Where the user was is kept, so Back leads there again.
     fn go(&mut self, view: View, window: &mut Window, cx: &mut Context<Self>) {
+        let place = self.trail.leave(self.place(cx), view);
+        self.show(place, window, cx);
+    }
+
+    fn show(&mut self, place: Place, window: &mut Window, cx: &mut Context<Self>) {
         // One position serves every list of this kind, so one that is opened
         // anew starts at its top. Back from the now-playing page it stays.
         if self.view == View::Playlists
-            && matches!(view, View::Liked | View::Playlist(_) | View::ServerPlaylist { .. })
+            && matches!(place.view, View::Liked | View::Playlist(_) | View::ServerPlaylist { .. })
         {
             self.playlist_scroll.scroll_to_item(0, ScrollStrategy::Top);
         }
-        self.view = view;
+        self.view = place.view;
         self.momentum.stop();
-        self.page_scroll.set_offset(point(px(0.), px(0.)));
-        self.recent_scroll.set_offset(point(px(0.), px(0.)));
+        self.page_scroll.set_offset(place.page);
+        self.recent_scroll.set_offset(place.recent);
+        self.results_scroll.0.borrow().base_handle.set_offset(place.results);
         self.confirm_remove = None;
         self.confirm_delete = None;
         self.naming_playlist = false;
-        // Leaving search shows the page that was asked for.
-        self.search.update(cx, |input, cx| input.set_value("", window, cx));
-        self.results.clear();
+        self.about_open = false;
+        self.biographies.visit();
+        if self.view != View::Home {
+            self.home_editing = false;
+        }
+        // The banner of the artist's page seen last is kept, so that coming
+        // back to it from one of their albums finds it as it was.
+        if let View::Artist(name) = self.view.clone() {
+            self.ask_biography(&name, cx);
+        }
+        // A page that is opened shows itself, not what was searched for over
+        // the one before. A place gone back to has its search again.
+        self.search.update(cx, |input, cx| input.set_value(place.query, window, cx));
+        self.refresh_results(cx);
         // A server's playlists can change at any time, so look again.
         match self.view.clone() {
             View::Playlists => {
@@ -4201,14 +4654,21 @@ impl Shell {
     /// The whole bar moves the window. On Windows the system takes every press
     /// on such an area for itself and the click never arrives, so whatever can
     /// be clicked here must `occlude` the bar behind it.
+    ///
+    /// The window's own buttons come after all this, and what does not fit
+    /// pushes them out of the window. So the two sides have no width they
+    /// insist on: they share what the search box leaves, which is enough
+    /// for both down to the narrowest the window can be made.
     fn title_bar(&self, p: Palette, cx: &mut Context<Self>) -> impl IntoElement {
         TitleBar::new().h(px(52.)).child(
             h_flex()
                 .w_full()
+                .min_w_0()
                 .items_center()
+                .gap_2()
                 .child(
                     h_flex()
-                        .w(px(240.))
+                        .flex_1()
                         .gap_2()
                         .items_center()
                         .font_family(DISPLAY_FONT)
@@ -4217,24 +4677,25 @@ impl Shell {
                         .child("sympHH"),
                 )
                 .child(
-                    h_flex().flex_1().justify_center().child(
-                        h_flex()
-                            .occlude()
-                            .w(px(440.))
-                            .h(px(36.))
-                            .px_3()
-                            .rounded_full()
-                            .bg(p.surface_container_high)
-                            .child(
-                                Input::new(&self.search)
-                                    .appearance(false)
-                                    .cleanable(true)
-                                    .prefix(Icon::new(IconName::Search).small().text_color(p.on_surface_variant)),
-                            ),
-                    ),
+                    h_flex()
+                        .occlude()
+                        .w(px(440.))
+                        .h(px(36.))
+                        .px_3()
+                        .rounded_full()
+                        .bg(p.surface_container_high)
+                        .child(
+                            Input::new(&self.search)
+                                .appearance(false)
+                                .cleanable(true)
+                                .prefix(Icon::new(IconName::Search).small().text_color(p.on_surface_variant)),
+                        ),
                 )
                 .child(
-                    h_flex().w(px(240.)).justify_end().gap_2().pr_2().children(match &self.update {
+                    // The padding is on what is inside: on the side itself it
+                    // would make it wider than the other, and the search box
+                    // would no longer be in the middle.
+                    h_flex().flex_1().justify_end().child(h_flex().gap_2().pr_2().children(match &self.update {
                         UpdateState::Ready(version) => Some(
                             Button::new("restart-to-update")
                                 .occlude()
@@ -4261,7 +4722,7 @@ impl Shell {
                             .occlude()
                             .selected(self.view == View::Settings)
                             .on_click(cx.listener(|this, _, window, cx| this.go(View::Settings, window, cx))),
-                    ),
+                    )),
                 ),
         )
     }
@@ -4577,18 +5038,29 @@ impl Shell {
         let album = View::Album { artist: track.album_artist.clone(), title: track.album.clone() };
         let artist = View::Artist(track.album_artist.clone());
         let secs = track.secs;
-        // The player side grows with the window: about 42% of the pane beside a
-        // panel, all of it in Focus mode. The cover is as large as fits with the
-        // header above it and the text and controls below.
-        let (pane_w, pane_h) = self.pane;
-        let side = if panel == PlayerPanel::None { pane_w } else { (pane_w * 0.42).clamp(384., 760.) };
-        // Below the cover: text 84, seek 44, controls 56, volume and speed 40,
-        // four 16 gaps, 24 padding = 312. Reserving 360 keeps a clear margin
-        // under the controls in every mode.
-        let art = (side - 64.).min(pane_h - 72. - 360.).clamp(200., 640.);
-        let source = self.source(&track.source_id).map(|s| s.label());
-        let back = self.before_player.clone();
+        // The cover on top or on the left, as the user chose; how large each
+        // part is for this pane is worked out in `now_playing`.
+        let layout = self.settings.player_layout;
+        let stacked = crate::now_playing::stacked(self.pane, panel == PlayerPanel::None);
+        let beside = crate::now_playing::beside(self.pane);
+        let (art, tight) = match layout {
+            PlayerLayout::Stacked => (stacked.art, stacked.tight),
+            PlayerLayout::Beside => (beside.art, false),
+        };
+        // Artist and album on one line, and a smaller play button: where
+        // height is short, and beside the cover, where it would be wasted.
+        let compact = tight || layout == PlayerLayout::Beside;
+        let source =
+            self.source(&track.source_id).map(|s| (s.label(), matches!(s.kind, SourceKind::Local { .. })));
         let epoch = self.mode_epoch;
+        // A button of the panel switcher: an icon, with its name beside it
+        // when names are on, and as a tooltip when they are not.
+        let names = self.settings.player_names;
+        let switch = |id: &'static str, icon: Lucide, name: &'static str, chosen: bool| {
+            let button = Button::new(id).rounded(ButtonRounded::Size(px(18.))).h(px(36.)).icon(Icon::new(icon));
+            let button = if chosen { button.primary() } else { button.ghost() };
+            if names { button.px_3().label(name) } else { button.w(px(44.)).tooltip(name) }
+        };
         let tonal = |id: &'static str, icon: Lucide, tip: &'static str| {
             Button::new(id)
                 .rounded(ButtonRounded::Size(px(22.)))
@@ -4612,37 +5084,62 @@ impl Shell {
                     .rounded(ButtonRounded::Size(px(20.)))
                     .icon(Icon::new(IconName::ArrowLeft))
                     .label("Back")
-                    .on_click(cx.listener(move |this, _, window, cx| this.go(back.clone(), window, cx))),
+                    .on_click(cx.listener(|this, _, window, cx| this.step_back(window, cx))),
             )
             .child(
                 h_flex()
-                    .gap_4()
+                    .gap_3()
                     .items_center()
-                    .child(segmented(
-                        "player-panel",
-                        &["Queue", "Lyrics", "Visualiser", "Focus"],
-                        match panel {
-                            PlayerPanel::Queue => 0,
-                            PlayerPanel::Lyrics => 1,
-                            // Visualiser is a full view, never the selected panel.
-                            PlayerPanel::Visual => 0,
-                            PlayerPanel::None => 3,
-                        },
-                        cx.listener(|this, picked: &Vec<usize>, window, cx| {
-                            if picked.first() == Some(&2) {
-                                this.open_visualizer(window, cx);
-                                return;
-                            }
-                            this.settings.player_panel = match picked.first() {
-                                Some(1) => PlayerPanel::Lyrics,
-                                Some(3) => PlayerPanel::None,
-                                _ => PlayerPanel::Queue,
+                    .when_some(source, |d, (label, local)| {
+                        d.child(
+                            h_flex()
+                                .gap_1p5()
+                                .items_center()
+                                .text_xs()
+                                .text_color(p.on_surface_variant)
+                                .child(Icon::new(if local { Lucide::HardDrive } else { Lucide::Server }).small())
+                                .child(label),
+                        )
+                    })
+                    // One track for what can sit beside the player. The one
+                    // that does is filled; the visualiser is a view of its
+                    // own, so it never is.
+                    .child(
+                        h_flex()
+                            .p_1()
+                            .gap_0p5()
+                            .rounded(px(22.))
+                            .bg(p.surface_container_high)
+                            .child(switch("panel-queue", Lucide::ListMusic, "Queue", panel == PlayerPanel::Queue).on_click(
+                                cx.listener(|this, _, _, cx| this.show_panel(PlayerPanel::Queue, cx)),
+                            ))
+                            .child(
+                                switch("panel-lyrics", Lucide::TextQuote, "Lyrics", panel == PlayerPanel::Lyrics).on_click(
+                                    cx.listener(|this, _, _, cx| this.show_panel(PlayerPanel::Lyrics, cx)),
+                                ),
+                            )
+                            .child(switch("panel-visualiser", Lucide::AudioLines, "Visualiser", false).on_click(
+                                cx.listener(|this, _, window, cx| this.open_visualizer(window, cx)),
+                            )),
+                    )
+                    // Focus is no fourth panel: it hides the one there is,
+                    // and pressing it again brings that one back.
+                    .child(
+                        tonal(
+                            "panel-focus",
+                            if panel == PlayerPanel::None { Lucide::Minimize2 } else { Lucide::Maximize2 },
+                            if panel == PlayerPanel::None { "Leave Focus" } else { "Focus" },
+                        )
+                        .selected(panel == PlayerPanel::None)
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            let to = if this.settings.player_panel == PlayerPanel::None {
+                                this.last_panel
+                            } else {
+                                PlayerPanel::None
                             };
-                            this.save_settings();
-                            cx.notify();
-                        }),
-                    ))
-                    .when_some(source, |d, label| d.child(chip(label, p))),
+                            this.show_panel(to, cx);
+                        })),
+                    ),
             );
 
         // Volume and speed sit under the transport as two small pills. Each
@@ -4688,177 +5185,143 @@ impl Shell {
         let reveal = |group: &'static str, slider: Slider| {
             (open == Some(group)).then(|| div().w(px(120.)).mx(px(6.)).child(slider))
         };
-        let extras = h_flex()
-            .w(px(art))
-            .justify_between()
-            .items_center()
+        let volume_pill = pill("page-volume")
             .child(
-                pill("page-volume")
-                    .child(
-                        icon_button(
-                            "page-mute",
-                            if volume <= 0. { Lucide::VolumeX } else { Lucide::Volume2 },
-                            if self.muted.is_some() { "Unmute" } else { "Mute" },
-                        )
-                        .on_click(cx.listener(|this, _, window, cx| this.toggle_mute(window, cx))),
-                    )
-                    .child(value(if self.muted.is_some() {
-                        "Muted".to_string()
-                    } else {
-                        format!("{:.0}%", volume * 100.)
-                    }))
-                    .children(reveal("page-volume", Slider::new(&self.volume).accessibility_label("Volume"))),
+                icon_button(
+                    "page-mute",
+                    if volume <= 0. { Lucide::VolumeX } else { Lucide::Volume2 },
+                    if self.muted.is_some() { "Unmute" } else { "Mute" },
+                )
+                .on_click(cx.listener(|this, _, window, cx| this.toggle_mute(window, cx))),
             )
+            .child(value(if self.muted.is_some() { "Muted".to_string() } else { format!("{:.0}%", volume * 100.) }))
+            .children(reveal("page-volume", Slider::new(&self.volume).accessibility_label("Volume")));
+        // Mirrored, so this one opens towards the middle too.
+        let speed_pill = pill("page-speed")
+            .children(reveal("page-speed", Slider::new(&self.speed_slider).accessibility_label("Speed")))
+            .child(value(format!("{speed:.2}×")))
             .child(
-                // Mirrored, so this one opens towards the middle too.
-                pill("page-speed")
-                    .children(reveal("page-speed", Slider::new(&self.speed_slider).accessibility_label("Speed")))
-                    .child(value(format!("{speed:.2}×")))
-                    .child(
-                        icon_button("page-speed-step", Lucide::Gauge, "Next speed preset")
-                            .selected((speed - 1.).abs() > 0.001)
-                            .on_click(cx.listener(|this, _, window, cx| this.step_speed(window, cx))),
-                    ),
+                icon_button("page-speed-step", Lucide::Gauge, "Next speed preset")
+                    .selected((speed - 1.).abs() > 0.001)
+                    .on_click(cx.listener(|this, _, window, cx| this.step_speed(window, cx))),
             );
 
-        let player = v_flex()
-            .w(px(side))
-            .flex_none()
-            .h_full()
-            .px_8()
-            .pb_6()
-            .gap_4()
+        let title = h_flex()
+            .gap_3()
             .items_center()
-            .justify_center()
-            .child(cover(track.cover.as_ref(), &track.album, px(art), px(28.)))
             .child(
-                v_flex()
-                    .w(px(art))
-                    .gap_1()
-                    .child(
-                        h_flex()
-                            .gap_3()
-                            .items_center()
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .font_family(DISPLAY_FONT)
-                                    .text_size(px(26.))
-                                    .line_height(px(32.))
-                                    .truncate()
-                                    .child(track.title.clone()),
-                            )
-                            .child({
-                                let (key, liked) = (track.key(), self.is_liked(&track.key()));
-                                icon_button("page-like", IconName::Heart, if liked { "Unlike" } else { "Like" })
-                                    .selected(liked)
-                                    .on_click(cx.listener(move |this, _, _, cx| this.toggle_like(key.clone(), cx)))
-                            }),
-                    )
-                    .child(
-                        div()
-                            .id("player-artist")
-                            .text_color(p.primary)
-                            .truncate()
-                            .cursor_pointer()
-                            .hover(|s| s.underline())
-                            .on_click(cx.listener(move |this, _, window, cx| this.go(artist.clone(), window, cx)))
-                            .child(track.artist.clone()),
-                    )
-                    .child(
-                        div()
-                            .id("player-album")
-                            .text_sm()
-                            .text_color(p.on_surface_variant)
-                            .truncate()
-                            .cursor_pointer()
-                            .hover(|s| s.underline())
-                            .on_click(cx.listener(move |this, _, window, cx| this.go(album.clone(), window, cx)))
-                            .child(track.album.clone()),
-                    ),
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .font_family(DISPLAY_FONT)
+                    .text_size(px(26.))
+                    .line_height(px(32.))
+                    .truncate()
+                    .child(track.title.clone()),
+            )
+            .child({
+                let (key, liked) = (track.key(), self.is_liked(&track.key()));
+                icon_button("page-like", IconName::Heart, if liked { "Unlike" } else { "Like" })
+                    .selected(liked)
+                    .on_click(cx.listener(move |this, _, _, cx| this.toggle_like(key.clone(), cx)))
+            });
+        let by = div()
+            .id("player-artist")
+            .min_w_0()
+            .text_color(p.primary)
+            .truncate()
+            .cursor_pointer()
+            .hover(|s| s.underline())
+            .on_click(cx.listener(move |this, _, window, cx| this.go(artist.clone(), window, cx)))
+            .child(track.artist.clone());
+        let on = div()
+            .id("player-album")
+            .min_w_0()
+            .text_sm()
+            .text_color(p.on_surface_variant)
+            .truncate()
+            .cursor_pointer()
+            .hover(|s| s.underline())
+            .on_click(cx.listener(move |this, _, window, cx| this.go(album.clone(), window, cx)))
+            .child(track.album.clone());
+        let names = if compact {
+            // One line: each is cut where it must be, the album first.
+            h_flex()
+                .w_full()
+                .min_w_0()
+                .gap_2()
+                .items_center()
+                .child(by.flex_shrink_0().max_w(relative(0.6)))
+                .child(div().flex_none().text_sm().text_color(p.on_surface_variant).child("·"))
+                .child(on.flex_1())
+        } else {
+            v_flex().gap_1().child(by).child(on)
+        };
+        let time = |text: String| div().flex_none().text_xs().text_color(p.on_surface_variant).child(text);
+        let elapsed = time(if self.loading { "Loading…".to_string() } else { format_time(self.elapsed) });
+        let total = time(if secs == 0 { "–".to_string() } else { format_time(secs) });
+        // The play button: a fixed slot, a rounded square when paused, a wide
+        // pill while playing. Smaller where the page is compact.
+        let (slot, tall, paused) = if compact { (72., 48., 52.) } else { (88., 56., 60.) };
+        let transport = h_flex()
+            .flex_none()
+            .justify_center()
+            .items_center()
+            .gap_2()
+            .child(
+                icon_button("page-shuffle", Lucide::Shuffle, "Shuffle").selected(self.shuffle).on_click(cx.listener(
+                    |this, _, _, cx| {
+                        this.toggle_shuffle(cx);
+                    },
+                )),
             )
             .child(
-                v_flex().w(px(art)).child(seek).child(
-                    h_flex()
-                        .justify_between()
-                        .text_xs()
-                        .text_color(p.on_surface_variant)
-                        .child(if self.loading { "Loading…".to_string() } else { format_time(self.elapsed) })
-                        .child(if secs == 0 { "–".to_string() } else { format_time(secs) }),
+                tonal("page-previous", Lucide::SkipBack, "Previous")
+                    .on_click(cx.listener(|this, _, window, cx| this.previous(window, cx))),
+            )
+            .child(
+                h_flex().w(px(slot)).flex_none().justify_center().child(
+                    Button::new("page-play")
+                        .primary()
+                        .large()
+                        .rounded(ButtonRounded::Size(if self.playing { px(tall / 2.) } else { px(18.) }))
+                        .w(if self.playing { px(slot) } else { px(paused) })
+                        .h(px(tall))
+                        .icon(Icon::new(if self.playing { IconName::Pause } else { IconName::Play }))
+                        .tooltip(if self.playing { "Pause" } else { "Play" })
+                        .disabled(self.loading)
+                        .on_click(cx.listener(|this, _, window, cx| this.toggle_play(window, cx))),
                 ),
             )
             .child(
-                h_flex()
-                    .w(px(art))
-                    .justify_center()
-                    .items_center()
-                    .gap_2()
-                    .child(
-                        icon_button("page-shuffle", Lucide::Shuffle, "Shuffle")
-                            .selected(self.shuffle)
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.toggle_shuffle(cx);
-                            })),
-                    )
-                    .child(
-                        tonal("page-previous", Lucide::SkipBack, "Previous")
-                            .on_click(cx.listener(|this, _, window, cx| this.previous(window, cx))),
-                    )
-                    .child(
-                        // A fixed slot: rounded square when paused, a wide pill while playing.
-                        h_flex().w(px(88.)).flex_none().justify_center().child(
-                            Button::new("page-play")
-                                .primary()
-                                .large()
-                                .rounded(ButtonRounded::Size(if self.playing { px(28.) } else { px(18.) }))
-                                .w(if self.playing { px(88.) } else { px(60.) })
-                                .h(px(56.))
-                                .icon(Icon::new(if self.playing { IconName::Pause } else { IconName::Play }))
-                                .tooltip(if self.playing { "Pause" } else { "Play" })
-                                .disabled(self.loading)
-                                .on_click(cx.listener(|this, _, window, cx| this.toggle_play(window, cx))),
-                        ),
-                    )
-                    .child(
-                        tonal("page-next", Lucide::SkipForward, "Next")
-                            .on_click(cx.listener(|this, _, window, cx| this.next(false, window, cx))),
-                    )
-                    .child(
-                        icon_button(
-                            "page-repeat",
-                            if self.settings.playback.repeat == Repeat::One { Lucide::Repeat1 } else { Lucide::Repeat },
-                            match self.settings.playback.repeat {
-                                Repeat::Off => "Repeat is off",
-                                Repeat::All => "Repeating the queue",
-                                Repeat::One => "Repeating this track",
-                            },
-                        )
-                            .selected(self.settings.playback.repeat != Repeat::Off)
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.cycle_repeat(cx);
-                            })),
-                    ),
+                tonal("page-next", Lucide::SkipForward, "Next")
+                    .on_click(cx.listener(|this, _, window, cx| this.next(false, window, cx))),
             )
-            .child(extras);
-        // Entering the page, the player rises from where the bottom bar was.
-        let player = if self.mode_animates {
-            player
-                .with_animation(
-                    ("player-rise", epoch),
-                    Animation::new(Duration::from_millis(320)).with_easing(ease_out_quint()),
-                    |player, t| player.opacity(t).pt(px((1. - t) * 120.)),
+            .child(
+                icon_button(
+                    "page-repeat",
+                    if self.settings.playback.repeat == Repeat::One { Lucide::Repeat1 } else { Lucide::Repeat },
+                    match self.settings.playback.repeat {
+                        Repeat::Off => "Repeat is off",
+                        Repeat::All => "Repeating the queue",
+                        Repeat::One => "Repeating this track",
+                    },
                 )
-                .into_any_element()
-        } else {
-            player.into_any_element()
-        };
-        let beside = matches!(panel, PlayerPanel::Queue | PlayerPanel::Lyrics).then(|| {
-            let side = div()
-                .flex_1()
-                .min_w_0()
-                .h_full()
-                .child(self.side_pane.clone().cached(StyleRefinement::default().size_full()));
+                .selected(self.settings.playback.repeat != Repeat::Off)
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.cycle_repeat(cx);
+                })),
+            );
+        // The queue or the lyrics, which fade in as the page opens.
+        let panel_pane = matches!(panel, PlayerPanel::Queue | PlayerPanel::Lyrics).then(|| {
+            let side = div().flex_1().child(self.side_pane.clone().cached(StyleRefinement::default().size_full()));
+            // Beside the player it has the height, under the controls the width.
+            let side = match layout {
+                PlayerLayout::Stacked => side.min_w_0().h_full(),
+                // Its own padding is taken back, so that its heading and rows
+                // line up with the name and the controls above them.
+                PlayerLayout::Beside => side.min_h_0().ml(px(-32.)).mr(px(-20.)),
+            };
             if self.mode_animates {
                 side.with_animation(
                     ("panel-fade", epoch),
@@ -4870,15 +5333,102 @@ impl Shell {
                 side.into_any_element()
             }
         });
+        // Entering the page, the player rises from where the bottom bar was.
+        let rising = |player: Div| {
+            if self.mode_animates {
+                player
+                    .with_animation(
+                        ("player-rise", epoch),
+                        Animation::new(Duration::from_millis(320)).with_easing(ease_out_quint()),
+                        |player, t| player.opacity(t).pt(px((1. - t) * 120.)),
+                    )
+                    .into_any_element()
+            } else {
+                player.into_any_element()
+            }
+        };
 
-        v_flex()
-            .flex_1()
-            .min_h_0()
-            .w_full()
-            .min_w_0()
-            .child(header)
-            .child(h_flex().flex_1().min_h_0().w_full().min_w_0().child(player).children(beside))
-            .into_any_element()
+        let body = match layout {
+            PlayerLayout::Stacked => {
+                // Roomy: the times under the seek bar, and volume and speed
+                // in a row of their own at the bottom. Tight: volume and
+                // speed between the times, and no such row. The rows may be
+                // wider than a small cover; they stay centred under it.
+                let (under_seek, last_row) = if tight {
+                    let row = h_flex()
+                        .min_w(px(art))
+                        .items_center()
+                        .gap_1()
+                        .child(elapsed)
+                        .child(volume_pill)
+                        .child(div().flex_1())
+                        .child(speed_pill)
+                        .child(total);
+                    (row, None)
+                } else {
+                    let pills =
+                        h_flex().w(px(art)).justify_between().items_center().child(volume_pill).child(speed_pill);
+                    (h_flex().w(px(art)).justify_between().child(elapsed).child(total), Some(pills))
+                };
+                let player = v_flex()
+                    .w(px(stacked.side))
+                    .flex_none()
+                    .h_full()
+                    .px_8()
+                    .pb_6()
+                    .gap(if tight { px(12.) } else { px(16.) })
+                    .items_center()
+                    .justify_center()
+                    .child(cover(track.cover.as_ref(), &track.album, px(art), px(28.)))
+                    .child(v_flex().w(px(art)).gap_1().child(title).child(names))
+                    .child(v_flex().items_center().child(div().w(px(art)).child(seek)).child(under_seek))
+                    .child(transport.w(px(art)))
+                    .children(last_row);
+                h_flex().flex_1().min_h_0().w_full().min_w_0().child(rising(player)).children(panel_pane)
+            }
+            PlayerLayout::Beside => {
+                // With no panel under them, the name and the controls stand
+                // in the middle of the cover's height.
+                let alone = panel_pane.is_none();
+                let rest = v_flex()
+                    .flex_1()
+                    .min_w_0()
+                    .h_full()
+                    .gap_3()
+                    .when(alone, |rest| rest.justify_center())
+                    .child(v_flex().gap_1().child(title).child(names))
+                    .child(
+                        v_flex().child(seek).child(h_flex().justify_between().child(elapsed).child(total)),
+                    )
+                    .child(if beside.pills_beside {
+                        h_flex()
+                            .justify_between()
+                            .items_center()
+                            .gap_2()
+                            .child(transport)
+                            .child(h_flex().gap_1().child(volume_pill).child(speed_pill))
+                    } else {
+                        // No room for them beside the transport, least of
+                        // all with a slider out: a row of their own, as
+                        // under the cover in the other layout.
+                        v_flex().gap_2().child(h_flex().child(transport)).child(
+                            h_flex().justify_between().items_center().child(volume_pill).child(speed_pill),
+                        )
+                    })
+                    .children(panel_pane);
+                let player = h_flex()
+                    .size_full()
+                    .px_6()
+                    .pb_6()
+                    .gap(px(28.))
+                    .items_center()
+                    .child(cover(track.cover.as_ref(), &track.album, px(art), px(28.)))
+                    .child(rest);
+                h_flex().flex_1().min_h_0().w_full().min_w_0().child(rising(player))
+            }
+        };
+
+        v_flex().flex_1().min_h_0().w_full().min_w_0().child(header).child(body).into_any_element()
     }
 
     /// The queue or the lyrics, beside the player on the now-playing page.
@@ -5731,7 +6281,7 @@ impl Shell {
                 .gap_2()
                 .child(div().font_family(DISPLAY_FONT).font_weight(FontWeight::MEDIUM).text_color(p.primary).child(title))
         };
-        let named = |label: &'static str, control: ButtonGroup| {
+        let named = |label: &'static str, control: Choice| {
             v_flex()
                 .gap_1p5()
                 .child(div().text_sm().text_color(p.on_surface_variant).child(label))
@@ -6545,6 +7095,53 @@ impl Shell {
                         ),
                         p,
                     ))
+                    .children(interface_size_offered().then(|| {
+                        let sizes = config::INTERFACE_SIZES;
+                        setting_row(
+                            "Interface size",
+                            "How large everything is drawn. Takes effect the next time sympHH starts.",
+                            segmented(
+                                "interface-size",
+                                &["80%", "90%", "100%", "110%", "125%"],
+                                sizes.iter().position(|size| *size == self.settings.interface_size).unwrap_or(2),
+                                cx.listener(move |this, picked: &Vec<usize>, _, cx| {
+                                    let chosen = picked.first().and_then(|&choice| sizes.get(choice));
+                                    this.settings.interface_size = chosen.copied().unwrap_or(100);
+                                    this.save_settings();
+                                    cx.notify();
+                                }),
+                            ),
+                            p,
+                        )
+                    }))
+                    .child(setting_row(
+                        "Now-playing layout",
+                        "Where the cover is on the page of the playing song.",
+                        segmented(
+                            "player-layout",
+                            &["Cover on top", "Cover on the left"],
+                            if self.settings.player_layout == PlayerLayout::Beside { 1 } else { 0 },
+                            cx.listener(|this, picked: &Vec<usize>, _, cx| {
+                                this.settings.player_layout =
+                                    if picked.first() == Some(&1) { PlayerLayout::Beside } else { PlayerLayout::Stacked };
+                                this.save_settings();
+                                cx.notify();
+                            }),
+                        ),
+                        p,
+                    ))
+                    .child(setting_row(
+                        "Names on the now-playing buttons",
+                        "Show Queue, Lyrics and Visualiser as words beside their icons.",
+                        Switch::new("player-names").checked(self.settings.player_names).on_click(cx.listener(
+                            |this, on: &bool, _, cx| {
+                                this.settings.player_names = *on;
+                                this.save_settings();
+                                cx.notify();
+                            },
+                        )),
+                        p,
+                    ))
                     .child(setting_row(
                         "Colour from cover art",
                         "Tint the app to match the playing album. Off uses the palette below.",
@@ -6894,44 +7491,580 @@ impl Shell {
             .into_any_element()
     }
 
+    /// Home: its sections in the user's order, or, while they are being
+    /// arranged, the list of them.
     fn home_page(&self, p: Palette, cx: &mut Context<Self>) -> AnyElement {
+        use crate::home;
         let lib = &self.library;
-        let recent_albums: Vec<usize> = lib.recent_albums.iter().copied().take(12).collect();
-        let recent_tracks: Vec<usize> = lib.recent_tracks.iter().copied().take(30).collect();
-        let album_cards: Vec<_> = recent_albums.into_iter().map(|i| self.album_card(i, p, cx)).collect();
-        let track_rows: Vec<_> = recent_tracks
-            .iter()
-            .enumerate()
-            .map(|(n, &i)| {
-                let queue = recent_tracks.clone();
-                let row = self
-                    .track_row(("new", n), i, None, p)
-                    .on_click(cx.listener(move |this, _, window, cx| this.play(queue.clone(), n, window, cx)));
-                self.track_menu(row, i, cx)
-            })
-            .collect();
-        scroll_page("home", &self.page_scroll)
-            .child(
-                v_flex().gap_1().child(headline("Home")).child(
-                    div().text_sm().text_color(p.on_surface_variant).child(format!(
-                        "{} · {} · {}",
-                        plural(self.enabled_sources().count(), "source"),
-                        plural(lib.shown_albums, "album"),
-                        plural(lib.shown_tracks, "track"),
-                    )),
-                ),
+        let sections = home::arranged(&self.settings.home);
+        let pill = |id: &'static str| Button::new(id).rounded(ButtonRounded::Size(px(20.)));
+        let under = if self.home_editing {
+            "Choose what Home shows, and in what order".to_string()
+        } else {
+            format!(
+                "{} · {} · {}",
+                plural(self.enabled_sources().count(), "source"),
+                plural(lib.shown_albums, "album"),
+                plural(lib.shown_tracks, "track"),
             )
-            .child(section(
-                "Recently added",
+        };
+        let tools = if self.home_editing {
+            h_flex()
+                .gap_2()
+                .child(pill("home-reset").outline().label("Reset").on_click(cx.listener(|this, _, _, cx| {
+                    this.settings.home.clear();
+                    this.save_settings();
+                    cx.notify();
+                })))
+                .child(pill("home-done").primary().label("Done").on_click(cx.listener(|this, _, _, cx| {
+                    this.home_editing = false;
+                    cx.notify();
+                })))
+        } else {
+            h_flex().child(
+                pill("home-customise")
+                    .outline()
+                    .icon(Icon::new(Lucide::SlidersHorizontal))
+                    .label("Customise")
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.home_editing = true;
+                        this.page_scroll.set_offset(point(px(0.), px(0.)));
+                        cx.notify();
+                    })),
+            )
+        };
+        let page = scroll_page("home", &self.page_scroll).child(
+            h_flex()
+                .justify_between()
+                .items_end()
+                .gap_4()
+                .child(
+                    v_flex()
+                        .gap_1()
+                        .child(headline("Home"))
+                        .child(div().text_sm().text_color(p.on_surface_variant).child(under)),
+                )
+                .child(tools),
+        );
+        if self.home_editing {
+            let bars: Vec<AnyElement> =
+                sections.iter().map(|(section, on)| self.home_bar(*section, *on, p, cx)).collect();
+            return page.child(v_flex().gap_2().children(bars)).into_any_element();
+        }
+        // A section with nothing to show is left out.
+        let parts: Vec<AnyElement> = sections
+            .iter()
+            .filter(|(_, on)| *on)
+            .filter_map(|(section, _)| self.home_section(*section, p, cx))
+            .collect();
+        page.children(parts).into_any_element()
+    }
+
+    /// One line of the list Home's sections are arranged in: its name, what
+    /// it shows, arrows to move it, and a switch.
+    fn home_bar(&self, section: crate::home::Section, on: bool, p: Palette, cx: &mut Context<Self>) -> AnyElement {
+        use crate::home;
+        let arrow = |id: &'static str, icon: IconName, tip: &'static str, up: bool| {
+            Button::new((id, section as usize))
+                .ghost()
+                .rounded(ButtonRounded::Size(px(20.)))
+                .icon(Icon::new(icon))
+                .tooltip(tip)
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.arrange_home(|sections| home::moved(sections, section, up), cx)
+                }))
+        };
+        // The banner stays at the top: it has a switch, and no arrows.
+        let up = section.moves().then(|| arrow("home-up", IconName::ChevronUp, "Move up", true));
+        let down = section.moves().then(|| arrow("home-down", IconName::ChevronDown, "Move down", false));
+        h_flex()
+            .h(px(56.))
+            .pl_4()
+            .pr_3()
+            .gap_3()
+            .items_center()
+            .rounded(px(16.))
+            .border_1()
+            .border_color(if on { p.surface_container_low } else { p.outline_variant })
+            .when(on, |bar| bar.bg(p.surface_container_low))
+            .child(
+                div()
+                    .w(px(200.))
+                    .flex_none()
+                    .font_family(DISPLAY_FONT)
+                    .font_weight(FontWeight::MEDIUM)
+                    .when(!on, |name| name.text_color(p.on_surface_variant))
+                    .child(section.name()),
+            )
+            .child(div().flex_1().min_w_0().text_sm().text_color(p.on_surface_variant).truncate().child(section.what()))
+            .children(up)
+            .children(down)
+            .child(Switch::new(("home-on", section as usize)).checked(on).accessibility_label(section.name()).on_click(cx.listener(
+                move |this, on: &bool, _, cx| {
+                    let on = *on;
+                    this.arrange_home(|sections| home::switched(sections, section, on), cx)
+                },
+            )))
+            .into_any_element()
+    }
+
+    /// A row of cards under its section's name. It scrolls sideways; the
+    /// arrows move it for those with a mouse. `dealt`: a button picks anew.
+    fn home_row(
+        &self,
+        section: crate::home::Section,
+        cards: Vec<AnyElement>,
+        dealt: bool,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        use crate::home::Section;
+        // The row Home always had keeps its handle, which the way back restores.
+        let handle =
+            if section == Section::RecentlyAdded { self.recent_scroll.clone() } else { self.home_rows[&section].clone() };
+        let at = section as usize;
+        let step = |id: &'static str, icon: IconName, tip: &'static str, by: f32| {
+            let handle = handle.clone();
+            Button::new((id, at)).ghost().rounded(ButtonRounded::Size(px(20.))).icon(Icon::new(icon)).tooltip(tip).on_click(
+                cx.listener(move |_, _, _, cx| {
+                    // Three cards at a time, and not past either end.
+                    let (now, far) = (handle.offset(), handle.max_offset().x);
+                    handle.set_offset(point((now.x + px(by)).clamp(-far, px(0.)), now.y));
+                    cx.notify();
+                }),
+            )
+        };
+        let back = step("home-back", IconName::ChevronLeft, "Back", 576.);
+        let on = step("home-on-row", IconName::ChevronRight, "On", -576.);
+        let again = dealt.then(|| {
+            Button::new(("home-deal", at))
+                .ghost()
+                .rounded(ButtonRounded::Size(px(20.)))
+                .icon(Icon::new(Lucide::Shuffle))
+                .tooltip("Pick others")
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.deal(section);
+                    cx.notify();
+                }))
+        });
+        v_flex()
+            .w_full()
+            .min_w_0()
+            .gap_3()
+            .child(
                 h_flex()
-                    .id("recent-albums")
+                    .justify_between()
+                    .items_center()
+                    .child(div().font_family(DISPLAY_FONT).text_lg().font_weight(FontWeight::MEDIUM).child(section.name()))
+                    .child(h_flex().gap_1().children(again).child(back).child(on)),
+            )
+            .child(
+                h_flex()
+                    .id(("home-row", at))
                     .w_full()
                     .gap_2()
-                    .track_scroll(&self.recent_scroll)
+                    .track_scroll(&handle)
                     .overflow_x_scroll()
-                    .children(album_cards),
-            ))
-            .child(section("New tracks", v_flex().children(track_rows)))
+                    .children(cards),
+            )
+            .into_any_element()
+    }
+
+    /// One of Home's sections, or `None` when it has nothing to show.
+    fn home_section(&self, section: crate::home::Section, p: Palette, cx: &mut Context<Self>) -> Option<AnyElement> {
+        use crate::home::{self, Section};
+        let lib = &self.library;
+        Some(match section {
+            Section::Featured => self.home_banner_part(self.featured()?, p, cx),
+            Section::JumpBackIn => {
+                let albums = home::recent_albums(lib, &self.history, 6);
+                if albums.is_empty() {
+                    return None;
+                }
+                // Three to a row; a row that is not full keeps its tiles' width.
+                let mut rows: Vec<Div> = Vec::new();
+                for (n, &album) in albums.iter().enumerate() {
+                    let row = if n % 3 == 0 { h_flex().gap_2() } else { rows.pop().unwrap_or_else(h_flex) };
+                    rows.push(row.child(self.album_tile(album, p, cx)));
+                }
+                let spare = (3 - albums.len() % 3) % 3;
+                if let Some(last) = rows.pop() {
+                    rows.push(last.children((0..spare).map(|_| div().flex_1())));
+                }
+                section_named(section.name(), v_flex().gap_2().children(rows)).into_any_element()
+            }
+            Section::RecentlyAdded => {
+                let cards = lib.recent_albums.iter().take(12).map(|&album| self.album_card(album, p, cx)).collect();
+                self.home_row(section, cards, false, cx)
+            }
+            Section::RecentlyPlayed => {
+                let albums = home::recent_albums(lib, &self.history, 12);
+                if albums.is_empty() {
+                    return None;
+                }
+                let cards = albums.into_iter().map(|album| self.album_card(album, p, cx)).collect();
+                self.home_row(section, cards, false, cx)
+            }
+            Section::MostPlayed => {
+                let most = home::most_played(lib, &self.history, 5);
+                if most.is_empty() {
+                    return None;
+                }
+                let queue: Vec<usize> = most.iter().map(|(track, _)| *track).collect();
+                let rows: Vec<AnyElement> = most
+                    .iter()
+                    .enumerate()
+                    .map(|(n, &(track, count))| {
+                        let queue = queue.clone();
+                        let row = self
+                            .track_row_saying(("most-played", n), track, None, Some(plural(count as usize, "play")), p)
+                            .on_click(cx.listener(move |this, _, window, cx| this.play(queue.clone(), n, window, cx)));
+                        h_flex()
+                            .items_center()
+                            .child(
+                                div()
+                                    .w(px(24.))
+                                    .flex_none()
+                                    .text_sm()
+                                    .text_center()
+                                    .text_color(p.on_surface_variant)
+                                    .child((n + 1).to_string()),
+                            )
+                            .child(div().flex_1().min_w_0().child(self.track_menu(row, track, cx)))
+                            .into_any_element()
+                    })
+                    .collect();
+                section_named(section.name(), v_flex().children(rows)).into_any_element()
+            }
+            Section::RecentlyReleased => {
+                let albums = home::released(lib, 12);
+                if albums.is_empty() {
+                    return None;
+                }
+                let cards = albums
+                    .into_iter()
+                    .map(|album| {
+                        let said = match lib.albums[album].year {
+                            Some(year) => format!("{year} · {}", lib.albums[album].artist),
+                            None => lib.albums[album].artist.clone(),
+                        };
+                        let card = self.album_card_saying(album, said, p, cx);
+                        self.album_menu(card, album, cx)
+                    })
+                    .collect();
+                self.home_row(section, cards, false, cx)
+            }
+            Section::Explore => {
+                let albums: Vec<usize> = self.home_explore.iter().copied().filter(|album| *album < lib.shown_albums).collect();
+                if albums.is_empty() {
+                    return None;
+                }
+                let cards = albums.into_iter().map(|album| self.album_card(album, p, cx)).collect();
+                self.home_row(section, cards, true, cx)
+            }
+            Section::Artists => {
+                let artists: Vec<usize> = self.home_artists.iter().copied().filter(|artist| *artist < lib.artists.len()).collect();
+                if artists.is_empty() {
+                    return None;
+                }
+                let cards = artists.into_iter().map(|artist| self.artist_card(artist, p, cx)).collect();
+                self.home_row(section, cards, true, cx)
+            }
+            Section::Playlists => {
+                let mut cards: Vec<AnyElement> = Vec::new();
+                if !self.collections.liked.is_empty() {
+                    let said = plural(self.collections.liked.len(), "song");
+                    cards.push(self.playlist_card(cards.len(), "Liked songs", said, &self.liked_tracks(), View::Liked, p, cx));
+                }
+                for list in &self.collections.playlists {
+                    let tracks = self.playlist_tracks(&list.id);
+                    let said = plural(list.tracks.len(), "song");
+                    cards.push(self.playlist_card(cards.len(), &list.name, said, &tracks, View::Playlist(list.id.clone()), p, cx));
+                }
+                for source in self.enabled_sources() {
+                    for list in self.server_playlists.get(&source.id).into_iter().flat_map(|kept| &kept.lists) {
+                        let tracks = self.server_playlist_tracks(&source.id, &list.id).unwrap_or_default();
+                        let said = plural(list.songs, "song");
+                        let said = if list.smart { format!("Smart · {said}") } else { said };
+                        let view = View::ServerPlaylist { source: source.id.clone(), id: list.id.clone() };
+                        cards.push(self.playlist_card(cards.len(), &list.name, said, &tracks, view, p, cx));
+                    }
+                }
+                if cards.is_empty() {
+                    return None;
+                }
+                self.home_row(section, cards, false, cx)
+            }
+            Section::LikedLately => {
+                let liked = home::liked_lately(lib, &self.collections.liked, 4);
+                if liked.is_empty() {
+                    return None;
+                }
+                let rows: Vec<AnyElement> = liked
+                    .iter()
+                    .enumerate()
+                    .map(|(n, &track)| {
+                        // Played from here, it goes on through the liked songs,
+                        // which may hold more than this row shows.
+                        let row = self.track_row(("liked-lately", n), track, None, p).on_click(cx.listener(
+                            move |this, _, window, cx| {
+                                let (queue, at) = home::liked_from(&this.library, &this.collections.liked, track);
+                                this.play(queue, at, window, cx)
+                            },
+                        ));
+                        self.track_menu(row, track, cx)
+                    })
+                    .collect();
+                section_named(section.name(), v_flex().children(rows)).into_any_element()
+            }
+            Section::NewTracks => {
+                let recent: Vec<usize> = lib.recent_tracks.iter().copied().take(30).collect();
+                let rows: Vec<AnyElement> = recent
+                    .iter()
+                    .enumerate()
+                    .map(|(n, &track)| {
+                        let queue = recent.clone();
+                        let row = self
+                            .track_row(("new", n), track, None, p)
+                            .on_click(cx.listener(move |this, _, window, cx| this.play(queue.clone(), n, window, cx)));
+                        self.track_menu(row, track, cx)
+                    })
+                    .collect();
+                section_named(section.name(), v_flex().children(rows)).into_any_element()
+            }
+        })
+    }
+
+    /// Home's banner: one album on its own colours, with ways to play it and
+    /// arrows to the others it was dealt.
+    fn home_banner_part(&self, at: usize, p: Palette, cx: &mut Context<Self>) -> AnyElement {
+        let album = &self.library.albums[at];
+        let view = View::Album { artist: album.artist.clone(), title: album.title.clone() };
+        let (play, queue) = (album.tracks.clone(), album.tracks.clone());
+        let mut line = vec![album.artist.clone()];
+        line.extend(album.year.map(|year| year.to_string()));
+        line.push(plural(album.tracks.len(), "song"));
+        let pill = |id: &'static str| Button::new(id).rounded(ButtonRounded::Size(px(20.)));
+        let many = self.home_featured.len();
+        let shown = self.home_at % many.max(1);
+        let behind = self.home_banner.drawn("home-banner", px(24.), px(24.));
+        let lit = behind.is_some();
+        let turn = |id: &'static str, icon: IconName, tip: &'static str, by: usize| {
+            Button::new(id)
+                .rounded(ButtonRounded::Size(px(18.)))
+                .w(px(36.))
+                .h(px(36.))
+                .icon(Icon::new(icon))
+                .tooltip(tip)
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    let many = this.home_featured.len().max(1);
+                    this.home_at = (this.home_at + by) % many;
+                    cx.notify();
+                }))
+        };
+        let others = (many > 1).then(|| {
+            let back = turn("featured-back", IconName::ChevronLeft, "The one before", many - 1);
+            let on = turn("featured-on", IconName::ChevronRight, "The next one", 1);
+            let dots = (0..many).map(|n| {
+                div().size(px(6.)).rounded_full().bg(if n == shown { p.on_surface } else { p.on_surface.opacity(0.35) })
+            });
+            h_flex()
+                .absolute()
+                .right(px(20.))
+                .bottom(px(18.))
+                .gap_1()
+                .items_center()
+                .child(h_flex().gap_1p5().mr_2().children(dots))
+                .child(back)
+                .child(on)
+        });
+        let open = view.clone();
+        div()
+            .relative()
+            .flex_none()
+            .w_full()
+            .h(px(252.))
+            .rounded(px(24.))
+            .bg(p.surface_container_low)
+            .children(behind)
+            // Darker (or lighter) where the words are, so that they stand out.
+            .when(lit, |banner| {
+                banner.child(div().absolute().inset_0().rounded(px(24.)).bg(linear_gradient(
+                    90.,
+                    linear_color_stop(p.surface.opacity(0.55), 0.),
+                    linear_color_stop(p.surface.opacity(0.), 1.),
+                )))
+            })
+            .child(
+                h_flex()
+                    .absolute()
+                    .inset_0()
+                    .p_8()
+                    .gap(px(28.))
+                    .items_center()
+                    .child(
+                        div()
+                            .id("featured-cover")
+                            .flex_none()
+                            .cursor_pointer()
+                            .on_click(cx.listener(move |this, _, window, cx| this.go(open.clone(), window, cx)))
+                            .child(cover(album.cover.as_ref(), &album.title, px(188.), px(20.))),
+                    )
+                    .child(
+                        v_flex()
+                            .flex_1()
+                            .min_w_0()
+                            .gap_1()
+                            .child(div().text_xs().font_weight(FontWeight::MEDIUM).child("FROM YOUR LIBRARY"))
+                            .child(
+                                div()
+                                    .id("featured-title")
+                                    .font_family(DISPLAY_FONT)
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_size(px(44.))
+                                    .line_height(px(48.))
+                                    .truncate()
+                                    .cursor_pointer()
+                                    .on_click(cx.listener(move |this, _, window, cx| this.go(view.clone(), window, cx)))
+                                    .child(album.title.clone()),
+                            )
+                            .child(div().text_sm().truncate().child(line.join(" · ")))
+                            .child(
+                                h_flex()
+                                    .pt_3()
+                                    .gap_2()
+                                    .child(pill("featured-play").primary().icon(Icon::new(IconName::Play)).label("Play").on_click(
+                                        cx.listener(move |this, _, window, cx| {
+                                            this.shuffle = false;
+                                            this.play(play.clone(), 0, window, cx)
+                                        }),
+                                    ))
+                                    .child(
+                                        pill("featured-queue")
+                                            .outline()
+                                            .icon(Icon::new(Lucide::ListPlus))
+                                            .label("Add to queue")
+                                            .on_click(cx.listener(move |this, _, window, cx| {
+                                                this.enqueue(queue.clone(), false, window, cx)
+                                            })),
+                                    ),
+                            ),
+                    ),
+            )
+            .children(others)
+            .into_any_element()
+    }
+
+    /// An album as a small tile: its cover and its name, to go on with.
+    fn album_tile(&self, index: usize, p: Palette, cx: &mut Context<Self>) -> AnyElement {
+        let album = &self.library.albums[index];
+        let view = View::Album { artist: album.artist.clone(), title: album.title.clone() };
+        let tile = h_flex()
+            .id(("album-tile", index))
+            .flex_1()
+            .min_w_0()
+            .h(px(56.))
+            .pr_3()
+            .gap_3()
+            .items_center()
+            .rounded(px(12.))
+            .bg(p.surface_container_low)
+            .cursor_pointer()
+            .hover(|s| s.bg(p.surface_container_high))
+            .on_click(cx.listener(move |this, _, window, cx| this.go(view.clone(), window, cx)))
+            .child(cover(album.cover.as_ref(), &album.title, px(56.), px(12.)))
+            .child(
+                div().flex_1().min_w_0().text_sm().font_weight(FontWeight::MEDIUM).truncate().child(album.title.clone()),
+            );
+        self.album_menu(tile, index, cx)
+    }
+
+    /// An artist as a card: their picture, round, and their name.
+    fn artist_card(&self, index: usize, p: Palette, cx: &mut Context<Self>) -> AnyElement {
+        let artist = &self.library.artists[index];
+        let view = View::Artist(artist.name.clone());
+        let card = v_flex()
+            .id(("artist-card", index))
+            .flex_none()
+            .w(px(152.))
+            .p_2()
+            .gap_2()
+            .items_center()
+            .rounded(px(20.))
+            .cursor_pointer()
+            .hover(|s| s.bg(p.hover()))
+            .on_click(cx.listener(move |this, _, window, cx| this.go(view.clone(), window, cx)))
+            .child(cover(artist.picture.as_ref(), &artist.name, px(136.), px(68.)))
+            .child(
+                div()
+                    .w_full()
+                    .text_sm()
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_center()
+                    .truncate()
+                    .child(artist.name.clone()),
+            );
+        self.artist_menu(card, index, cx)
+    }
+
+    /// A playlist as a card: the covers of its first songs, its name, and
+    /// `said` under it.
+    #[allow(clippy::too_many_arguments)]
+    fn playlist_card(
+        &self,
+        n: usize,
+        name: &str,
+        said: String,
+        tracks: &[usize],
+        view: View,
+        p: Palette,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        // Four different covers make a square of four; fewer, the first alone.
+        let mut covers: Vec<&PathBuf> = Vec::new();
+        for path in tracks.iter().filter_map(|&track| self.library.cover_of(track)) {
+            if !covers.contains(&path) {
+                covers.push(path);
+            }
+            if covers.len() == 4 {
+                break;
+            }
+        }
+        let picture = if covers.len() == 4 {
+            let quarter = |path: &PathBuf| img(path.clone()).flex_none().size(px(84.)).object_fit(ObjectFit::Cover);
+            v_flex()
+                .flex_none()
+                .size(px(168.))
+                .child(
+                    h_flex()
+                        .child(quarter(covers[0]).rounded_tl(px(16.)))
+                        .child(quarter(covers[1]).rounded_tr(px(16.))),
+                )
+                .child(
+                    h_flex()
+                        .child(quarter(covers[2]).rounded_bl(px(16.)))
+                        .child(quarter(covers[3]).rounded_br(px(16.))),
+                )
+                .into_any_element()
+        } else {
+            cover(covers.first().copied(), name, px(168.), px(16.))
+        };
+        v_flex()
+            .id(("playlist-card", n))
+            .flex_none()
+            .w(px(184.))
+            .p_2()
+            .gap_2()
+            .rounded(px(20.))
+            .cursor_pointer()
+            .hover(|s| s.bg(p.hover()))
+            .on_click(cx.listener(move |this, _, window, cx| this.go(view.clone(), window, cx)))
+            .child(picture)
+            .child(
+                v_flex()
+                    .px_1()
+                    .child(div().text_sm().font_weight(FontWeight::MEDIUM).truncate().child(name.to_string()))
+                    .child(div().text_xs().text_color(p.on_surface_variant).truncate().child(said)),
+            )
             .into_any_element()
     }
 
@@ -6941,6 +8074,11 @@ impl Shell {
     }
 
     fn album_card_plain(&self, index: usize, p: Palette, cx: &mut Context<Self>) -> Stateful<Div> {
+        self.album_card_saying(index, self.library.albums[index].artist.clone(), p, cx)
+    }
+
+    /// An album's card with `detail` under its title.
+    fn album_card_saying(&self, index: usize, detail: String, p: Palette, cx: &mut Context<Self>) -> Stateful<Div> {
         let album = &self.library.albums[index];
         let view = View::Album { artist: album.artist.clone(), title: album.title.clone() };
         v_flex()
@@ -6958,12 +8096,24 @@ impl Shell {
                 v_flex()
                     .px_1()
                     .child(div().text_sm().font_weight(FontWeight::MEDIUM).truncate().child(album.title.clone()))
-                    .child(div().text_xs().text_color(p.on_surface_variant).truncate().child(album.artist.clone())),
+                    .child(div().text_xs().text_color(p.on_surface_variant).truncate().child(detail)),
             )
     }
 
     /// One track line. `number` replaces the cover with a track number.
     fn track_row(&self, id: impl Into<ElementId>, index: usize, number: Option<u32>, p: Palette) -> Stateful<Div> {
+        self.track_row_saying(id, index, number, None, p)
+    }
+
+    /// A track line that ends in `saying` instead of the track's length.
+    fn track_row_saying(
+        &self,
+        id: impl Into<ElementId>,
+        index: usize,
+        number: Option<u32>,
+        saying: Option<String>,
+        p: Palette,
+    ) -> Stateful<Div> {
         let track = &self.library.tracks[index];
         let current = self.is_current(track);
         let source = self.source(&track.source_id).map(|s| s.label()).unwrap_or("");
@@ -7023,12 +8173,14 @@ impl Shell {
             .child(h_flex().w(px(88.)).flex_none().child(chip(source, p)))
             .child(
                 div()
-                    .w(px(52.))
+                    .w(if saying.is_some() { px(76.) } else { px(52.) })
                     .flex_none()
                     .text_sm()
                     .text_right()
                     .text_color(p.on_surface_variant)
-                    .child(if track.secs == 0 { "–".to_string() } else { format_time(track.secs) }),
+                    .child(saying.unwrap_or_else(|| {
+                        if track.secs == 0 { "–".to_string() } else { format_time(track.secs) }
+                    })),
             )
     }
 
@@ -7372,8 +8524,8 @@ impl Shell {
                     .pb_4()
                     .gap_3()
                     .child(back_button(
-                        "Playlists",
-                        cx.listener(|this, _, window, cx| this.go(View::Playlists, window, cx)),
+                        self.back_label(),
+                        cx.listener(|this, _, window, cx| this.step_back(window, cx)),
                     ))
                     .child(
                         h_flex()
@@ -7450,8 +8602,8 @@ impl Shell {
                     .pb_4()
                     .gap_3()
                     .child(back_button(
-                        "Playlists",
-                        cx.listener(|this, _, window, cx| this.go(View::Playlists, window, cx)),
+                        self.back_label(),
+                        cx.listener(|this, _, window, cx| this.step_back(window, cx)),
                     ))
                     .child(
                         h_flex()
@@ -7627,25 +8779,16 @@ impl Shell {
                                 }),
                             ))
                             .child(
-                                ButtonGroup::new("album-layout")
-                                    .outline()
-                                    .child(
-                                        Button::new("as-grid")
-                                            .icon(Icon::new(Lucide::LayoutGrid))
-                                            .tooltip("Grid")
-                                            .selected(grid),
-                                    )
-                                    .child(
-                                        Button::new("as-list")
-                                            .icon(Icon::new(Lucide::List))
-                                            .tooltip("List")
-                                            .selected(!grid),
-                                    )
-                                    .on_click(cx.listener(|this, picked: &Vec<usize>, _, cx| {
+                                icon_choice(
+                                    "album-layout",
+                                    &[(Lucide::LayoutGrid, "Grid"), (Lucide::List, "List")],
+                                    if grid { 0 } else { 1 },
+                                    cx.listener(|this, picked: &Vec<usize>, _, cx| {
                                         this.settings.albums_grid = picked.first() != Some(&1);
                                         this.save_settings();
                                         cx.notify();
-                                    })),
+                                    }),
+                                ),
                             ),
                     ),
             )
@@ -7758,34 +8901,199 @@ impl Shell {
             )
     }
 
+    /// An artist's page: a banner in the colours of their picture with the
+    /// ways to play them, what their server says about them, their albums
+    /// with the newest first, and their songs.
     fn artist_page(&self, name: &str, p: Palette, cx: &mut Context<Self>) -> AnyElement {
+        use crate::artist::{self, MOST_ALBUMS, MOST_SONGS};
         let Some(artist) = self.library.artists.iter().find(|a| a.name == name) else {
             return empty_state(Lucide::MicVocal, "Artist not found", "It may have been removed from its source.", p)
                 .into_any_element();
         };
-        let cards: Vec<_> = artist.albums.iter().map(|&i| self.album_card(i, p, cx)).collect();
-        scroll_page("artist", &self.page_scroll)
-            .child(back_button("Artists", cx.listener(|this, _, window, cx| this.go(View::Artists, window, cx))))
+        let albums = artist::albums_newest_first(&self.library, artist);
+        let songs = artist::songs(&self.library, &albums);
+        let secs: u32 = songs.iter().map(|&song| self.library.tracks[song].secs).sum();
+        let sizes = artist::banner(self.pane.1);
+        let pill = |id: &'static str| Button::new(id).rounded(ButtonRounded::Size(px(20.)));
+        let (play, shuffle, queue) = (songs.clone(), songs.clone(), songs.clone());
+        let buttons = h_flex()
+            .gap_2()
+            .child(pill("artist-play").primary().icon(Icon::new(IconName::Play)).label("Play").on_click(cx.listener(
+                move |this, _, window, cx| {
+                    this.shuffle = false;
+                    this.play(play.clone(), 0, window, cx)
+                },
+            )))
+            .child(pill("artist-shuffle").icon(Icon::new(Lucide::Shuffle)).label("Shuffle").on_click(cx.listener(
+                move |this, _, window, cx| this.shuffle_all(shuffle.clone(), window, cx),
+            )))
+            .child(pill("artist-queue").outline().icon(Icon::new(Lucide::ListPlus)).label("Add to queue").on_click(
+                cx.listener(move |this, _, window, cx| this.enqueue(queue.clone(), false, window, cx)),
+            ));
+
+        // Behind the banner: the artist's picture, blurred to its colours, or
+        // until there is one the two colours of their placeholder.
+        let dark = Theme::global(cx).is_dark();
+        // Under the panel's rounded corners, unless a notice sits above the page.
+        let corner = if self.notice.is_some() { px(0.) } else { PANEL_CORNER };
+        let behind = match self.artist_banner.drawn("banner", corner, px(0.)) {
+            Some(picture) => picture,
+            // One is being made, or the theme is the black one, which has
+            // no colour here even where there is no picture.
+            None if artist.picture.is_some() || !artist::banner_in_colour(self.settings.theme) => {
+                div().into_any_element()
+            }
+            None => {
+                let hue = hue_of(&artist.name);
+                let (near, far) = if dark { (0.30, 0.16) } else { (0.84, 0.72) };
+                div()
+                    .absolute()
+                    .inset_0()
+                    .rounded_t(corner)
+                    .bg(linear_gradient(
+                        120.,
+                        linear_color_stop(hsla(hue, 0.45, near, 1.), 0.),
+                        linear_color_stop(hsla((hue + 0.08) % 1., 0.50, far, 1.), 1.),
+                    ))
+                    .into_any_element()
+            }
+        };
+        let banner = div()
+            .relative()
+            .flex_none()
+            .w_full()
+            .h(px(sizes.height))
+            .child(behind)
+            // The lower part goes over into the page.
+            .child(div().absolute().left_0().right_0().bottom_0().h(px(sizes.height * 0.7)).bg(linear_gradient(
+                180.,
+                linear_color_stop(p.surface.opacity(0.), 0.),
+                linear_color_stop(p.surface, 1.),
+            )))
+            .child(
+                div().absolute().top(px(24.)).left(px(24.)).rounded(px(20.)).bg(p.surface.opacity(0.35)).child(
+                    back_button(self.back_label(), cx.listener(|this, _, window, cx| this.step_back(window, cx))),
+                ),
+            )
             .child(
                 h_flex()
-                    .gap_6()
-                    .items_center()
-                    .child(cover(artist.picture.as_ref(), &artist.name, px(120.), px(60.)))
+                    .absolute()
+                    .left(px(32.))
+                    .right(px(32.))
+                    .bottom(px(20.))
+                    .gap(px(28.))
+                    .items_end()
+                    .child(cover(artist.picture.as_ref(), &artist.name, px(sizes.picture), px(sizes.picture / 2.)))
                     .child(
                         v_flex()
                             .flex_1()
                             .min_w_0()
-                            .gap_1()
-                            .child(headline_text(artist.name.clone()))
+                            .gap(px(10.))
+                            .pb(px(6.))
                             .child(
                                 div()
-                                    .text_sm()
-                                    .text_color(p.on_surface_variant)
-                                    .child(plural(artist.albums.len(), "album")),
-                            ),
+                                    .font_family(DISPLAY_FONT)
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_size(px(sizes.name))
+                                    .line_height(px(sizes.name + 4.))
+                                    .truncate()
+                                    .child(artist.name.clone()),
+                            )
+                            // The page's own text colour: the fainter one is too faint on a picture.
+                            .child(div().text_sm().child(artist::counts(albums.len(), songs.len(), secs)))
+                            .child(buttons),
                     ),
+            );
+
+        let about = self.biographies.of(name).map(|text| {
+            let open = self.about_open;
+            // The card is the pane less the page's padding and its own.
+            let more = artist::runs_over(text, self.pane.0 - 108., 3).then(|| {
+                div()
+                    .id("about-more")
+                    .text_sm()
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(p.primary)
+                    .cursor_pointer()
+                    .hover(|s| s.underline())
+                    .child(if open { "Less" } else { "More" })
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.about_open = !this.about_open;
+                        cx.notify();
+                    }))
+            });
+            v_flex()
+                .w_full()
+                .px(px(22.))
+                .py(px(18.))
+                .gap_1()
+                .rounded(px(20.))
+                .bg(p.surface_container_low)
+                .child(div().font_family(DISPLAY_FONT).text_lg().font_weight(FontWeight::MEDIUM).child("About"))
+                .child(
+                    div()
+                        .text_sm()
+                        .text_color(p.on_surface_variant)
+                        .when(!open, |text| text.line_clamp(3).text_ellipsis())
+                        .child(text.to_string()),
+                )
+                .children(more.map(|more| h_flex().child(more)))
+        });
+
+        let cards: Vec<_> = albums
+            .iter()
+            .take(MOST_ALBUMS)
+            .map(|&album| {
+                let (year, held) = (self.library.albums[album].year, self.library.albums[album].tracks.len());
+                let card = self.album_card_saying(album, artist::album_line(year, held), p, cx);
+                self.album_menu(card, album, cx)
+            })
+            .collect();
+        let rows: Vec<_> = songs
+            .iter()
+            .take(MOST_SONGS)
+            .enumerate()
+            .map(|(n, &song)| {
+                let queue = songs.clone();
+                let row = self
+                    .track_row(("artist-song", n), song, None, p)
+                    .on_click(cx.listener(move |this, _, window, cx| this.play(queue.clone(), n, window, cx)));
+                self.track_menu(row, song, cx)
+            })
+            .collect();
+        let note = |text: Option<String>| text.map(|text| div().px_1().text_sm().text_color(p.on_surface_variant).child(text));
+        let more_albums = note(artist::cut_note(cards.len(), albums.len(), "album", "The others are on the Albums page."));
+        let more_songs =
+            note(artist::cut_note(rows.len(), songs.len(), "song", "Play, Shuffle and Add to queue take all of them."));
+
+        ScrollPage { id: "artist", scroll: self.page_scroll.clone(), content: v_flex() }
+            .child(banner)
+            .child(
+                v_flex()
+                    .px_8()
+                    .pt_6()
+                    .pb_8()
+                    .gap_8()
+                    .children(about)
+                    .child(section(
+                        "Albums",
+                        v_flex()
+                            .w_full()
+                            .min_w_0()
+                            .gap_2()
+                            .child(
+                                h_flex()
+                                    .id("artist-albums")
+                                    .w_full()
+                                    .gap_2()
+                                    .track_scroll(&self.recent_scroll)
+                                    .overflow_x_scroll()
+                                    .children(cards),
+                            )
+                            .children(more_albums),
+                    ))
+                    .child(section("Songs", v_flex().children(rows).children(more_songs))),
             )
-            .child(h_flex().flex_wrap().gap_2().children(cards))
             .into_any_element()
     }
 
@@ -7809,7 +9117,7 @@ impl Shell {
             })
             .collect();
         scroll_page("album", &self.page_scroll)
-            .child(back_button("Albums", cx.listener(|this, _, window, cx| this.go(View::Albums, window, cx))))
+            .child(back_button(self.back_label(), cx.listener(|this, _, window, cx| this.step_back(window, cx))))
             .child(
                 h_flex()
                     .gap_6()
@@ -8270,11 +9578,14 @@ impl Shell {
                 .min_w_0()
                 .h_full()
                 .mr_3()
-                .rounded(px(24.))
+                .relative()
+                .rounded(PANEL_CORNER)
                 .bg(p.surface)
                 .overflow_hidden()
                 .children(self.notice_bar(p, cx))
-                .child(page),
+                .child(page)
+                .child(corner_cover(false, PANEL_CORNER, p.surface_container))
+                .child(corner_cover(true, PANEL_CORNER, p.surface_container)),
         )
     }
 
@@ -8432,6 +9743,9 @@ impl Render for Shell {
         let viewport = window.viewport_size();
         let below = if immersive { 12. } else { 96. };
         self.pane = (f32::from(viewport.width) - 100., f32::from(viewport.height) - 52. - below);
+        if !self.visualizer_open {
+            self.tend_banners(window, cx);
+        }
         if immersive != self.was_immersive {
             self.was_immersive = immersive;
             self.mode_epoch += 1;
@@ -8662,7 +9976,16 @@ fn thousands(n: usize) -> String {
     digits
 }
 
-fn plural(n: usize, noun: &str) -> String {
+/// `text`, cut to `most` characters at most, the last of them an ellipsis.
+fn shortened(text: &str, most: usize) -> String {
+    if text.chars().count() <= most {
+        return text.to_string();
+    }
+    let kept: String = text.chars().take(most.saturating_sub(1)).collect();
+    format!("{}…", kept.trim_end())
+}
+
+pub(crate) fn plural(n: usize, noun: &str) -> String {
     let digits = thousands(n);
     if n == 1 { format!("{digits} {noun}") } else { format!("{digits} {noun}s") }
 }
@@ -8746,6 +10069,44 @@ impl RenderOnce for ScrollPage {
             .child(ScrollBounce::new((ElementId::from(self.id), "bounce"), &self.scroll, area))
             .child(Scrollbar::vertical(&self.scroll))
     }
+}
+
+/// Whether the choice of interface size is shown: where it does something,
+/// which is Windows. A development build shows it anywhere when asked, to
+/// look at the row.
+fn interface_size_offered() -> bool {
+    cfg!(windows) || (cfg!(debug_assertions) && std::env::var_os("SYMPHH_SHOW_INTERFACE_SIZE").is_some())
+}
+
+/// How round the corners of the page's panel are.
+const PANEL_CORNER: Pixels = px(24.);
+
+/// What lies outside a rounded top corner of the page's panel, painted over
+/// the page. The panel clips what scrolls in it to a rectangle, not to its
+/// rounding, so a picture that reaches its edges, as an artist's banner
+/// does, would fill the corner square once it has scrolled past it.
+fn corner_cover(right: bool, radius: Pixels, colour: Hsla) -> impl IntoElement {
+    let cover = canvas(
+        |_, _, _| (),
+        move |bounds, _, window, _| {
+            let top = bounds.top();
+            let (edge, inward) = if right { (bounds.right(), -radius) } else { (bounds.left(), radius) };
+            // The corner's square, less the quarter circle the panel fills.
+            let mut shape = PathBuilder::fill();
+            shape.move_to(point(edge, top + radius));
+            shape.line_to(point(edge, top));
+            shape.line_to(point(edge + inward, top));
+            shape.arc_to(point(radius, radius), px(0.), false, right, point(edge, top + radius));
+            shape.close();
+            if let Ok(path) = shape.build() {
+                window.paint_path(path, colour);
+            }
+        },
+    )
+    .absolute()
+    .top_0()
+    .size(radius);
+    if right { cover.right_0() } else { cover.left_0() }
 }
 
 /// A page whose body is a virtual list that does its own scrolling.
@@ -9112,42 +10473,107 @@ fn scrolling_list(list: UniformList, handle: &UniformListScrollHandle) -> Div {
         .child(Scrollbar::vertical(handle))
 }
 
-/// M3 segmented buttons: one choice out of a few.
+/// One choice out of a few, as a rounded track with a pill for each: the
+/// chosen one filled, the others plain. The same look as the switcher of the
+/// now-playing page, with words where that one has icons.
+#[derive(IntoElement)]
+struct Choice {
+    id: &'static str,
+    labels: Vec<&'static str>,
+    /// An icon for each, to show in place of its name, which is then the
+    /// tooltip. Empty: the names are shown.
+    icons: Vec<Lucide>,
+    chosen: Option<usize>,
+    usable: bool,
+    /// The pills share the track's width evenly, where it is given more
+    /// than it needs.
+    even: bool,
+    on_pick: Rc<dyn Fn(&Vec<usize>, &mut Window, &mut App)>,
+    style: StyleRefinement,
+}
+
+impl Styled for Choice {
+    fn style(&mut self) -> &mut StyleRefinement {
+        &mut self.style
+    }
+}
+
+impl RenderOnce for Choice {
+    fn render(self, _: &mut Window, cx: &mut App) -> impl IntoElement {
+        let p = cx.m3();
+        let pills = self.labels.iter().enumerate().map(|(n, label)| {
+            let pill = Button::new((self.id, n)).rounded(ButtonRounded::Size(px(18.))).h(px(36.)).disabled(!self.usable);
+            let pill = match self.icons.get(n) {
+                Some(icon) => pill.w(px(44.)).icon(Icon::new(*icon)).tooltip(*label),
+                None => pill.px_3().label(*label),
+            };
+            let pill = if self.chosen == Some(n) { pill.primary() } else { pill.ghost() };
+            let on_pick = self.on_pick.clone();
+            pill.when(self.even, |pill| pill.flex_1()).on_click(move |_, window, cx| on_pick(&vec![n], window, cx))
+        });
+        let mut track = h_flex().flex_none().p_1().gap_0p5().rounded(px(22.)).bg(p.surface_container_high).children(pills);
+        track.style().refine(&self.style);
+        track
+    }
+}
+
+/// One choice out of a few, by its place among `labels`.
 fn segmented(
     id: &'static str,
     labels: &[&'static str],
     selected: usize,
     on_pick: impl Fn(&Vec<usize>, &mut Window, &mut App) + 'static,
-) -> ButtonGroup {
-    ButtonGroup::new(id)
-        .outline()
-        .children(
-            labels.iter().enumerate().map(|(i, label)| Button::new(*label).label(*label).selected(i == selected)),
-        )
-        .on_click(on_pick)
+) -> Choice {
+    Choice {
+        id,
+        labels: labels.to_vec(),
+        icons: Vec::new(),
+        chosen: Some(selected),
+        usable: true,
+        even: false,
+        on_pick: Rc::new(on_pick),
+        style: StyleRefinement::default(),
+    }
 }
 
-/// Segmented buttons that pick one of `options`, each a value and its name.
+/// One choice out of a few that are told apart by an icon, by its place
+/// among `options`. Each has its name as a tooltip.
+fn icon_choice(
+    id: &'static str,
+    options: &[(Lucide, &'static str)],
+    selected: usize,
+    on_pick: impl Fn(&Vec<usize>, &mut Window, &mut App) + 'static,
+) -> Choice {
+    Choice {
+        icons: options.iter().map(|(icon, _)| *icon).collect(),
+        ..segmented(id, &options.iter().map(|(_, name)| *name).collect::<Vec<_>>(), selected, on_pick)
+    }
+}
+
+/// One of `options`, each a value and its name.
 fn choices<T: Copy + PartialEq + 'static>(
     id: &'static str,
     options: &[(T, &'static str)],
     selected: T,
     usable: bool,
     on_pick: impl Fn(&T, &mut Window, &mut App) + 'static,
-) -> ButtonGroup {
+) -> Choice {
     let values: Vec<T> = options.iter().map(|(value, _)| *value).collect();
-    ButtonGroup::new(id)
-        .outline()
-        .disabled(!usable)
-        // Of equal width where the group is given more room than it needs.
-        .children(options.iter().map(|(value, label)| {
-            Button::new(*label).label(*label).flex_1().selected(*value == selected)
-        }))
-        .on_click(move |picked: &Vec<usize>, window, cx| {
+    Choice {
+        id,
+        labels: options.iter().map(|(_, label)| *label).collect(),
+        icons: Vec::new(),
+        chosen: values.iter().position(|value| *value == selected),
+        usable,
+        // Of equal width where the track is given more room than it needs.
+        even: true,
+        on_pick: Rc::new(move |picked: &Vec<usize>, window: &mut Window, cx: &mut App| {
             if let Some(value) = picked.first().and_then(|&n| values.get(n)) {
                 on_pick(value, window, cx);
             }
-        })
+        }),
+        style: StyleRefinement::default(),
+    }
 }
 
 /// M3 filter chip.
@@ -9190,6 +10616,16 @@ fn setting_row(label: impl IntoElement, detail: impl IntoElement, control: impl 
         .child(control)
 }
 
+/// A part of a page under a heading.
+fn section_named(title: &'static str, content: impl IntoElement) -> Div {
+    v_flex()
+        .w_full()
+        .min_w_0()
+        .gap_3()
+        .child(div().font_family(DISPLAY_FONT).text_lg().font_weight(FontWeight::MEDIUM).child(title))
+        .child(content)
+}
+
 fn section(title: &'static str, content: impl IntoElement) -> impl IntoElement {
     v_flex()
         .w_full()
@@ -9228,7 +10664,7 @@ fn empty_state(icon: Lucide, title: &str, body: &str, p: Palette) -> Div {
 }
 
 fn back_button(
-    label: &'static str,
+    label: SharedString,
     on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
 ) -> impl IntoElement {
     h_flex().child(
@@ -9434,7 +10870,7 @@ mod tests {
     // Not `super::*`: GPUI has a `test` attribute of its own.
     use super::{
         Arc, Asked, AtomicU64, Dictionary, DictionaryChoice, DictionaryDownload, DictionaryRow, Duration, HashMap, HashSet, Library, Locator, LyricFit, LyricLine, PathBuf,
-        PlaylistInfo, QUIET_ENERGY, ServerPlaylists, SourceArtist,
+        Biographies, Place, PlaylistInfo, QUIET_ENERGY, ServerPlaylists, SourceArtist, Trail, View, point, px,
         SourceConfig, Status, Thinned, Track, TrackKey, album_tracks, all_read, covers_in_use, dictionary_actions, dictionary_row,
         lyric_block,
         readings_of,
@@ -9442,6 +10878,126 @@ mod tests {
         artist_tracks, colour_pieces, drifted, held_tracks, mixed, no_rows_text, seek_redraw, server_playlist_detail, thin_out,
         unknown_tracks, wanted_pictures,
     };
+
+    #[test]
+    fn a_biography_is_kept_under_its_own_artist() {
+        let mut kept = Biographies::default();
+        assert!(kept.wanted("a"));
+        kept.asked("a");
+        assert!(!kept.wanted("a"), "not asked twice while the answer is on its way");
+        // The answer for "a" comes when another artist's page is open.
+        kept.answered("a", Ok(Some("A's".into())));
+        assert_eq!((kept.of("a"), kept.of("b")), (Some("A's"), None));
+        assert!(!kept.wanted("a"));
+        // A request that failed is not repeated until a page is opened again.
+        kept.asked("b");
+        kept.answered("b", Err("offline".into()));
+        assert!(!kept.wanted("b"));
+        kept.visit();
+        assert!(kept.wanted("b"));
+        // A server with nothing to say is not asked again at all.
+        kept.asked("c");
+        kept.answered("c", Ok(None));
+        kept.visit();
+        assert_eq!(kept.of("c"), None);
+        assert!(!kept.wanted("c") && !kept.wanted("a"));
+    }
+
+    /// The search results for `query`, over `view`, scrolled down a little.
+    fn searched(view: View, query: &str) -> Place {
+        Place { query: query.into(), results: point(px(0.), px(-300.)), ..Place::top_of(view) }
+    }
+
+    fn album(title: &str) -> View {
+        View::Album { artist: "tuki.".into(), title: title.into() }
+    }
+
+    #[test]
+    fn back_from_a_song_s_page_leads_to_the_search_it_was_found_with() {
+        // Found by searching, then "Go to album" on the result.
+        let mut trail = Trail::default();
+        let results = searched(View::Home, "tuki");
+        assert_eq!(trail.leave(results.clone(), album("Saitei Kaiwai")), Place::top_of(album("Saitei Kaiwai")));
+        assert_eq!(trail.before(&album("Saitei Kaiwai")), Some(results.clone()));
+        assert_eq!(trail.back(&album("Saitei Kaiwai")), Some(results.clone()), "the search, as it was scrolled");
+        // The same from the now-playing page, opened while the results showed.
+        trail.leave(results.clone(), View::Player);
+        assert_eq!(trail.back(&View::Player), Some(results));
+        // Nothing is left to go back to: Home has no page above it.
+        assert_eq!(trail.back(&View::Home), None);
+    }
+
+    #[test]
+    fn back_goes_the_way_one_came() {
+        let mut trail = Trail::default();
+        let home = Place { page: point(px(0.), px(-900.)), ..Place::top_of(View::Home) };
+        trail.leave(home.clone(), album("Saitei Kaiwai"));
+        trail.leave(Place::top_of(album("Saitei Kaiwai")), View::Artist("tuki.".into()));
+        trail.leave(Place::top_of(View::Artist("tuki.".into())), album("Hyururirapappa"));
+        assert_eq!(trail.back(&album("Hyururirapappa")), Some(Place::top_of(View::Artist("tuki.".into()))));
+        assert_eq!(trail.back(&View::Artist("tuki.".into())), Some(Place::top_of(album("Saitei Kaiwai"))));
+        assert_eq!(trail.back(&album("Saitei Kaiwai")), Some(home), "not the list of albums, and where it was scrolled");
+        // With no way remembered, a page leads to the list it belongs to.
+        assert_eq!(trail.back(&album("Saitei Kaiwai")), Some(Place::top_of(View::Albums)));
+        assert_eq!(trail.before(&View::Settings), Some(Place::top_of(View::Home)));
+    }
+
+    #[test]
+    fn going_to_where_one_came_from_is_a_step_back() {
+        let mut trail = Trail::default();
+        let artist = Place { page: point(px(0.), px(-40.)), ..Place::top_of(View::Artist("tuki.".into())) };
+        trail.leave(Place::top_of(View::Artists), View::Artist("tuki.".into()));
+        trail.leave(artist.clone(), album("Saitei Kaiwai"));
+        // "Go to artist" on the album leads back to the page, as it was left.
+        assert_eq!(trail.leave(Place::top_of(album("Saitei Kaiwai")), View::Artist("tuki.".into())), artist);
+        assert_eq!(trail.back(&View::Artist("tuki.".into())), Some(Place::top_of(View::Artists)));
+        // The page that is open, asked for again, is no step at all.
+        trail.leave(Place::top_of(View::Artists), album("Saitei Kaiwai"));
+        trail.leave(Place::top_of(album("Saitei Kaiwai")), album("Saitei Kaiwai"));
+        assert_eq!(trail.back(&album("Saitei Kaiwai")), Some(Place::top_of(View::Artists)));
+        // But from the search results over it, it is one.
+        trail.leave(searched(album("Saitei Kaiwai"), "kaiwai"), album("Saitei Kaiwai"));
+        assert_eq!(trail.back(&album("Saitei Kaiwai")), Some(searched(album("Saitei Kaiwai"), "kaiwai")));
+    }
+
+    #[test]
+    fn a_search_is_never_skipped_on_the_way_back() {
+        // Artists, an artist, their album; then a search there, and "Go to
+        // artist" on a result. The artist is where one came from, but the
+        // results are where one is.
+        let artist = View::Artist("tuki.".into());
+        let mut trail = Trail::default();
+        trail.leave(Place::top_of(View::Artists), artist.clone());
+        trail.leave(Place::top_of(artist.clone()), album("Saitei Kaiwai"));
+        let results = searched(album("Saitei Kaiwai"), "kaiwai");
+        assert_eq!(trail.leave(results.clone(), artist.clone()), Place::top_of(artist.clone()));
+        assert_eq!(trail.back(&artist), Some(results.clone()));
+        // The same through the now-playing page.
+        trail.leave(Place::top_of(album("Saitei Kaiwai")), View::Player);
+        trail.leave(Place::top_of(View::Player), artist.clone());
+        trail.leave(searched(artist.clone(), "tuki"), View::Player);
+        assert_eq!(trail.back(&View::Player), Some(searched(artist, "tuki")));
+    }
+
+    #[test]
+    fn a_tab_starts_the_way_back_over() {
+        let mut trail = Trail::default();
+        trail.leave(searched(View::Home, "tuki"), album("Saitei Kaiwai"));
+        assert_eq!(trail.leave(Place::top_of(album("Saitei Kaiwai")), View::Tracks), Place::top_of(View::Tracks));
+        assert_eq!(trail.back(&View::Tracks), None);
+        // Only so many places are kept, the latest ones.
+        for n in 0..Trail::MOST + 5 {
+            trail.leave(Place::top_of(album(&n.to_string())), album(&(n + 1).to_string()));
+        }
+        let mut steps = 0;
+        let mut from = album(&(Trail::MOST + 5).to_string());
+        while let Some(place) = trail.back(&from) {
+            from = place.view;
+            steps += 1;
+        }
+        // The last step is the one to the list of albums.
+        assert_eq!((steps, from), (Trail::MOST + 1, View::Albums));
+    }
 
     #[test]
     fn a_hidden_sources_songs_leave_the_queue() {
@@ -9560,6 +11116,7 @@ mod tests {
             sample_rate: None,
             gain_track: None,
             gain_album: None,
+            year: None,
         }
     }
 
@@ -9719,12 +11276,13 @@ mod tests {
     fn only_pictures_of_artists_in_the_library_are_asked_for() {
         let picture = |name: &str| SourceArtist {
             name: name.into(),
+            id: None,
             picture_id: Some(format!("id-{name}")),
             picture: Some(PathBuf::from(format!("/nowhere/{name}"))),
         };
         // The one song is by "a".
         let mut library = Library::build(vec![song("1")]);
-        let without = SourceArtist { name: "without".into(), picture_id: None, picture: None };
+        let without = SourceArtist { name: "without".into(), id: None, picture_id: None, picture: None };
         let listed = [picture("a"), picture("someone else"), without, picture("a")];
         library.set_artist_pictures(&listed);
         assert_eq!(wanted_pictures(&library, &listed), [("id-a".to_string(), PathBuf::from("/nowhere/a"))]);
@@ -9744,6 +11302,7 @@ mod tests {
         let picture = PathBuf::from("/c/artist");
         library.set_artist_pictures(&[SourceArtist {
             name: "a".into(),
+            id: None,
             picture_id: Some("id".into()),
             picture: Some(picture.clone()),
         }]);
@@ -9769,6 +11328,7 @@ mod tests {
         let mut library = Library::build(vec![joint]);
         let artist = |name: &str, picture: &PathBuf| SourceArtist {
             name: name.into(),
+            id: None,
             picture_id: Some(name.into()),
             picture: Some(picture.clone()),
         };

@@ -206,6 +206,17 @@ pub enum PlayerPanel {
     None,
 }
 
+/// How the now-playing page is arranged.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum PlayerLayout {
+    /// The cover on top, the song's name and the controls under it.
+    #[default]
+    Stacked,
+    /// The cover on the left, as high as the page allows, the rest beside it.
+    Beside,
+}
+
 /// Evening out loudness between tracks, from ReplayGain data.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -279,6 +290,10 @@ pub struct Settings {
     pub palette: u32,
     pub color_style: ColorStyle,
     pub player_panel: PlayerPanel,
+    /// Where the cover is on the now-playing page.
+    pub player_layout: PlayerLayout,
+    /// Show the names of the now-playing page's panels beside their icons.
+    pub player_names: bool,
     /// Fetch lyrics and album covers online when a track's own source has none.
     pub auto_fetch: bool,
     /// Look for a newer release when symphh starts, and download it.
@@ -332,7 +347,29 @@ pub struct Settings {
     pub animate_progress: bool,
     /// Show albums as a grid (otherwise a list).
     pub albums_grid: bool,
+    /// How large the interface is drawn, in percent of the screen's own
+    /// scale. Read it with `interface_scale`.
+    #[serde(deserialize_with = "percent")]
+    pub interface_size: u32,
+    /// Home's sections in the user's order, and which are shown. Read it
+    /// with `home::arranged`, which makes it whole.
+    #[serde(deserialize_with = "crate::home::lenient")]
+    pub home: Vec<crate::home::Saved>,
 }
+
+/// A percentage as someone might write it by hand: 90, "90" or "90%". What
+/// is none of these is 100, and never an error that costs the other settings.
+fn percent<'de, D: serde::Deserializer<'de>>(from: D) -> std::result::Result<u32, D::Error> {
+    let written = match serde_json::Value::deserialize(from)? {
+        serde_json::Value::Number(number) => number.as_f64(),
+        serde_json::Value::String(text) => text.trim().trim_end_matches('%').trim().parse().ok(),
+        _ => None,
+    };
+    Ok(written.filter(|percent| (1. ..=1000.).contains(percent)).map_or(100, |percent| percent.round() as u32))
+}
+
+/// The sizes the interface can be drawn at, in percent.
+pub const INTERFACE_SIZES: [u32; 5] = [80, 90, 100, 110, 125];
 
 impl Default for Settings {
     fn default() -> Self {
@@ -343,6 +380,8 @@ impl Default for Settings {
             palette: 0x6750A4,
             color_style: ColorStyle::Tonal,
             player_panel: PlayerPanel::Queue,
+            player_layout: PlayerLayout::Stacked,
+            player_names: false,
             auto_fetch: true,
             auto_update: true,
             song_cache: false,
@@ -367,6 +406,8 @@ impl Default for Settings {
             wavy_seek: true,
             animate_progress: true,
             albums_grid: true,
+            interface_size: 100,
+            home: Vec::new(),
         }
     }
 }
@@ -383,6 +424,13 @@ impl Settings {
     /// chosen, it does, but not in the true-black theme, which is for black.
     pub fn backdrop(&self) -> bool {
         self.visual_backdrop.unwrap_or(self.theme != ThemeChoice::Black)
+    }
+
+    /// What to multiply the screen's scale by, or `None` to leave it alone:
+    /// at full size, and for a size that is not one of the choices.
+    pub fn interface_scale(&self) -> Option<f32> {
+        let chosen = self.interface_size != 100 && INTERFACE_SIZES.contains(&self.interface_size);
+        chosen.then(|| self.interface_size as f32 / 100.)
     }
 
     pub fn visual_layout_is_default(&self) -> bool {
@@ -493,6 +541,21 @@ pub fn save_collections(collections: &Collections) -> Result<()> {
     Ok(())
 }
 
+/// What was played on this computer. A file that is missing or cannot be
+/// read gives an empty record.
+pub fn load_history() -> crate::history::History {
+    let read = config_dir().ok().and_then(|dir| std::fs::read_to_string(dir.join("history.json")).ok());
+    read.map(|text| crate::history::History::parse(&text)).unwrap_or_default()
+}
+
+pub fn save_history(history: &crate::history::History) -> Result<()> {
+    let path = config_dir()?.join("history.json");
+    let tmp = path.with_extension("json.tmp");
+    std::fs::write(&tmp, serde_json::to_string(history)?).with_context(|| format!("writing {}", tmp.display()))?;
+    std::fs::rename(&tmp, &path).with_context(|| format!("replacing {}", path.display()))?;
+    Ok(())
+}
+
 pub fn new_id() -> String {
     let nanos = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -555,6 +618,47 @@ mod tests {
         assert_eq!(s, Settings { theme: ThemeChoice::Dark, ..Settings::default() });
         let round: Settings = serde_json::from_str(&serde_json::to_string(&s).unwrap()).unwrap();
         assert_eq!(round, s);
+    }
+
+    #[test]
+    fn one_odd_setting_never_costs_the_others() {
+        // The list of Home's sections, edited by hand or written by a later version.
+        for home in [r#"[{"section":"explore"}]"#, r#"["explore"]"#, r#""all""#, r#"[{"section":7,"on":"yes"}]"#, "null", "{}"] {
+            let read: Settings = serde_json::from_str(&format!(r#"{{"theme":"dark","home":{home}}}"#))
+                .unwrap_or_else(|err| panic!("{home}: {err}"));
+            assert_eq!(read.theme, ThemeChoice::Dark, "{home}");
+        }
+        let read: Settings =
+            serde_json::from_str(r#"{"home":[{"section":"explore"},3,{"section":"artists","on":false},{"on":true}]}"#).unwrap();
+        let kept: Vec<(&str, bool)> = read.home.iter().map(|item| (item.section.as_str(), item.on)).collect();
+        assert_eq!(kept, [("explore", true), ("artists", false)], "what can be read is, shown unless it says not");
+        // The interface's size, written as someone might.
+        for (written, size) in [(r#""big""#, 100), (r#""90%""#, 90), ("80", 80), ("null", 100), ("-5", 100), ("90.0", 90), ("[80]", 100)] {
+            let read: Settings = serde_json::from_str(&format!(r#"{{"theme":"dark","interface_size":{written}}}"#))
+                .unwrap_or_else(|err| panic!("{written}: {err}"));
+            assert_eq!((read.theme, read.interface_size), (ThemeChoice::Dark, size), "{written}");
+        }
+    }
+
+    #[test]
+    fn settings_from_before_have_the_cover_on_top() {
+        let before: Settings = serde_json::from_str(r#"{"player_panel":"lyrics"}"#).unwrap();
+        assert_eq!((before.player_layout, before.player_names), (PlayerLayout::Stacked, false));
+        let chosen: Settings = serde_json::from_str(r#"{"player_layout":"beside","player_names":true}"#).unwrap();
+        assert_eq!((chosen.player_layout, chosen.player_names), (PlayerLayout::Beside, true));
+    }
+
+    #[test]
+    fn the_interface_is_full_size_unless_a_known_size_is_chosen() {
+        let size = |percent: u32| Settings { interface_size: percent, ..Settings::default() }.interface_scale();
+        assert_eq!(Settings::default().interface_size, 100);
+        assert_eq!(size(100), None);
+        assert_eq!((size(80), size(90), size(110), size(125)), (Some(0.8), Some(0.9), Some(1.1), Some(1.25)));
+        // A file edited by hand, or damaged.
+        assert_eq!((size(0), size(37), size(200)), (None, None, None));
+        let before: Settings = serde_json::from_str(r#"{"theme":"dark"}"#).unwrap();
+        assert_eq!(before.interface_size, 100, "settings saved before this choice existed");
+        assert_eq!(INTERFACE_SIZES, [80, 90, 100, 110, 125]);
     }
 
     #[test]

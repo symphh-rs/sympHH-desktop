@@ -30,23 +30,32 @@ const SMALL: usize = 48;
 /// contrast of over 9 to 1.
 const BRIGHTEST: f32 = 0.058;
 
+/// The brightest a banner's backdrop gets: the page's text on it, which is
+/// lighter than 0.76, still has a contrast of over 4.5 to 1.
+pub const BANNER_BRIGHTEST: f32 = 0.12;
+
 /// Make the backdrop for the cover at `path`. Blocking.
 pub fn make(path: &Path, mood: Mood) -> Option<Arc<RenderImage>> {
+    make_lit(path, mood, BRIGHTEST)
+}
+
+/// The same, as bright as `brightest` at most where the mood is dark.
+pub fn make_lit(path: &Path, mood: Mood, brightest: f32) -> Option<Arc<RenderImage>> {
     let image = image::ImageReader::open(path).ok()?.with_guessed_format().ok()?.decode().ok()?;
     let small = image.resize_exact(SMALL as u32, SMALL as u32, image::imageops::FilterType::Triangle).into_rgb8();
     let pixels: Vec<Colour> = small.pixels().map(|p| p.0.map(|c| f32::from(c) / 255.)).collect();
-    let picture = paint(&pixels, SIZE, mood);
+    let picture = paint(&pixels, SIZE, mood, brightest);
     Some(Arc::new(RenderImage::new(vec![image::Frame::new(picture)])))
 }
 
 /// The picture itself, in the order GPUI wants its colours: blue first.
-fn paint(cover: &[Colour], (width, height): (u32, u32), mood: Mood) -> image::RgbaImage {
+fn paint(cover: &[Colour], (width, height): (u32, u32), mood: Mood, brightest: f32) -> image::RgbaImage {
     let soft = blurred(cover, 3.6);
     image::RgbaImage::from_fn(width, height, |x, y| {
         let (u, v) = (x as f32 / width as f32, y as f32 / height as f32);
         // Bent a little, so that it reads as light and not as the cover again.
         let (bu, bv) = (u + 0.16 * (v * 4.1 + 0.6).sin(), v + 0.14 * (u * 3.7 + 2.1).sin());
-        let colour = toned(sample(&soft, bu, bv), mood);
+        let colour = toned(sample(&soft, bu, bv), mood, brightest);
         // Calmer towards the edges, where the text is.
         let out = ((u - 0.5).powi(2) + (v - 0.5).powi(2)) * 2.;
         let shade = if mood.dark { 1. - 0.38 * out } else { 1. };
@@ -103,8 +112,9 @@ fn luminance(colour: Colour) -> f32 {
     0.2126 * r + 0.7152 * g + 0.0722 * b
 }
 
-/// Richer in colour, and brought to where text can stand on it.
-fn toned(colour: Colour, mood: Mood) -> Colour {
+/// Richer in colour, and brought to where text can stand on it: no brighter
+/// than `brightest` where the mood is dark.
+fn toned(colour: Colour, mood: Mood, brightest: f32) -> Colour {
     let grey = colour[0] * 0.299 + colour[1] * 0.587 + colour[2] * 0.114;
     let strength = if mood.grey { 0. } else { 1.7 };
     let mut rich = colour.map(|c| (grey + (c - grey) * strength).clamp(0., 1.));
@@ -119,12 +129,12 @@ fn toned(colour: Colour, mood: Mood) -> Colour {
     }
     // Bright colours level off below the limit instead of all ending on it.
     let light = luminance(rich);
-    let wanted = BRIGHTEST * (1. - (-light / (BRIGHTEST * 2.6)).exp());
+    let wanted = brightest * (1. - (-light / (brightest * 2.6)).exp());
     // Dark covers keep a trace of light, so that the page isn't just black.
     let floor = [0.045, 0.045, 0.055];
     let scale = if light > 0. { (wanted / light).min(1.) } else { 0. };
     let mut toned = rich.map(|c| c * scale.powf(1. / 2.4));
-    while luminance(toned) > BRIGHTEST {
+    while luminance(toned) > brightest {
         toned = toned.map(|c| c * 0.97);
     }
     std::array::from_fn(|c| toned[c].max(floor[c]))
@@ -160,21 +170,38 @@ mod tests {
     #[test]
     fn text_can_be_read_on_every_cover() {
         for colour in [[1., 1., 1.], [1., 0.9, 0.], [0., 1., 0.4], [1., 0., 0.], [0.02, 0.02, 0.02], [0.5, 0.5, 0.5]] {
-            let dark = paint(&flat(colour), (64, 36), Mood { dark: true, grey: false });
+            let dark = paint(&flat(colour), (64, 36), Mood { dark: true, grey: false }, BRIGHTEST);
             assert!(contrast(1., brightness(&dark).1) > 8.5, "white on {colour:?}");
-            let light = paint(&flat(colour), (64, 36), Mood { dark: false, grey: false });
+            let light = paint(&flat(colour), (64, 36), Mood { dark: false, grey: false }, BRIGHTEST);
             assert!(contrast(0.012, brightness(&light).0) > 7., "black on {colour:?}");
         }
     }
 
     #[test]
+    fn a_banner_is_brighter_and_still_carries_text() {
+        let dark = Mood { dark: true, grey: false };
+        for colour in [[1., 1., 1.], [1., 0.9, 0.], [0., 1., 0.4], [1., 0., 0.], [0.02, 0.02, 0.02], [0.5, 0.5, 0.5]] {
+            let banner = paint(&flat(colour), (64, 36), dark, BANNER_BRIGHTEST);
+            let brightest = brightness(&banner).1;
+            assert!(brightest <= 0.125, "{colour:?} reaches {brightest}");
+            // The page's text colour in a dark theme is at least this light.
+            assert!(contrast(0.76, brightest) >= 4.5, "text on {colour:?}");
+        }
+        let centre = |limit: f32| {
+            let [b, g, r, _] = paint(&flat([1., 1., 1.]), (64, 36), dark, limit).get_pixel(32, 18).0;
+            luminance([r, g, b].map(|c| f32::from(c) / 255.))
+        };
+        assert!(centre(BANNER_BRIGHTEST) > centre(BRIGHTEST) * 1.5, "{} against {}", centre(BANNER_BRIGHTEST), centre(BRIGHTEST));
+    }
+
+    #[test]
     fn it_keeps_the_covers_colour_unless_told_not_to() {
         let red = flat([0.8, 0.2, 0.2]);
-        let shown = paint(&red, (64, 36), Mood { dark: true, grey: false });
+        let shown = paint(&red, (64, 36), Mood { dark: true, grey: false }, BRIGHTEST);
         let [b, g, r, a] = shown.get_pixel(32, 18).0;
         assert!(r > g.saturating_mul(2) && r > b.saturating_mul(2), "red stays red: {r} {g} {b}");
         assert_eq!(a, 255);
-        let [b, _, r, _] = paint(&red, (64, 36), Mood { dark: true, grey: true }).get_pixel(32, 18).0;
+        let [b, _, r, _] = paint(&red, (64, 36), Mood { dark: true, grey: true }, BRIGHTEST).get_pixel(32, 18).0;
         assert!(r.abs_diff(b) < 6);
     }
 
@@ -182,7 +209,7 @@ mod tests {
     fn neighbouring_pixels_differ_only_slightly() {
         // Half black, half white: the hardest edge a cover can have.
         let cover: Vec<Colour> = (0..SMALL * SMALL).map(|i| if i % SMALL < SMALL / 2 { [0.; 3] } else { [1.; 3] }).collect();
-        let picture = paint(&cover, SIZE, Mood { dark: true, grey: false });
+        let picture = paint(&cover, SIZE, Mood { dark: true, grey: false }, BRIGHTEST);
         for x in 1..SIZE.0 {
             let (a, b) = (picture.get_pixel(x - 1, 270).0, picture.get_pixel(x, 270).0);
             assert!(a[1].abs_diff(b[1]) <= 4, "an edge at {x}");

@@ -32,19 +32,16 @@ pub struct Listening {
 
 impl Listening {
     /// A track starts to sound, `at` this point in it, `now` in milliseconds
-    /// since 1970. `None` for a file on this computer: there is no server to tell.
-    pub fn begin(track: &Track, at: Duration, now: u64) -> Option<Self> {
-        match track.locator {
-            Locator::File(_) => None,
-            Locator::Subsonic(_) | Locator::Jellyfin(_) => Some(Self {
-                track: track.key(),
-                secs: track.secs,
-                started: now,
-                at,
-                heard: Duration::ZERO,
-                counted: false,
-            }),
-        }
+    /// since 1970.
+    pub fn begin(track: &Track, at: Duration, now: u64) -> Self {
+        Self { track: track.key(), secs: track.secs, started: now, at, heard: Duration::ZERO, counted: false }
+    }
+
+    /// Whether there is a server to tell about it. A file on this computer
+    /// has none; it is followed all the same, for the record kept here of
+    /// what was played.
+    pub fn for_server(&self) -> bool {
+        !matches!(self.track.locator, Locator::File(_))
     }
 
     /// Playback has got to `position` by playing. Says so, once, when the
@@ -155,7 +152,7 @@ mod tests {
 
     /// The listening to a server's song of this length, from its start.
     fn listening(secs: u32) -> Listening {
-        Listening::begin(&song(serde_json::json!({"Subsonic": "s1"}), secs), Duration::ZERO, NOW).unwrap()
+        Listening::begin(&song(serde_json::json!({"Subsonic": "s1"}), secs), Duration::ZERO, NOW)
     }
 
     fn at(secs: f32) -> Duration {
@@ -233,7 +230,7 @@ mod tests {
     fn says_where_the_track_stands() {
         // Taken up where the last run left it, thirty seconds in.
         let track = song(serde_json::json!({"Jellyfin": "i1"}), 100);
-        let mut listening = Listening::begin(&track, at(30.), NOW).unwrap();
+        let mut listening = Listening::begin(&track, at(30.), NOW);
         assert_eq!(listening.track, track.key());
         assert_eq!(listening.started(), PlayReport::Started { at: 30 });
         assert_eq!(listening.reached(at(42.9)), None);
@@ -247,9 +244,14 @@ mod tests {
     }
 
     #[test]
-    fn a_file_on_this_computer_has_no_server_to_tell() {
+    fn a_file_on_this_computer_is_followed_but_has_no_server_to_tell() {
         let file = song(serde_json::json!({"File": "/music/song.flac"}), 100);
-        assert!(Listening::begin(&file, Duration::ZERO, NOW).is_none());
+        let mut on_disk = Listening::begin(&file, Duration::ZERO, NOW);
+        assert!(!on_disk.for_server());
+        assert!(listening(100).for_server());
+        // It counts as played like any other, for the record kept here.
+        assert_eq!(on_disk.reached(at(49.)), None);
+        assert_eq!(on_disk.reached(at(50.)), PLAYED);
     }
 
     #[test]

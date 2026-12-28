@@ -2,6 +2,7 @@
 //! and knows how to fetch audio and covers. Everything here blocks: call it
 //! from a background thread.
 
+pub mod biography;
 pub mod jellyfin;
 pub mod collage;
 pub mod coverart;
@@ -94,6 +95,44 @@ pub fn artists(source: &SourceConfig) -> Result<Vec<SourceArtist>> {
             jellyfin::Client::for_source(&source.id, url, user_id)?.artists(&source.id)
         }
     }
+}
+
+/// What a source's server writes about the artist it knows by `artist_id`,
+/// as plain text. `None` when it has nothing; folders on this computer never do.
+pub fn biography(source: &SourceConfig, artist_id: &str) -> Result<Option<String>> {
+    match &source.kind {
+        SourceKind::Local { .. } => Ok(None),
+        SourceKind::Subsonic { url, username } => {
+            subsonic::Client::for_source(&source.id, url, username)?.biography(artist_id)
+        }
+        SourceKind::Jellyfin { url, user_id, .. } => {
+            jellyfin::Client::for_source(&source.id, url, user_id)?.biography(artist_id)
+        }
+    }
+}
+
+/// A year as servers send it: a number as a rule, text from some, and from
+/// some nothing of use. Whatever is not a whole year above 0 is no year, and
+/// never an error: one odd field must not cost a library its songs.
+pub(crate) fn loose_year<'de, D: serde::Deserializer<'de>>(from: D) -> std::result::Result<Option<u32>, D::Error> {
+    use serde::Deserialize as _;
+    let year = match serde_json::Value::deserialize(from)? {
+        serde_json::Value::Number(number) => number.as_u64(),
+        serde_json::Value::String(text) => text.trim().parse().ok(),
+        _ => None,
+    };
+    Ok(year.and_then(|year| u32::try_from(year).ok()).filter(|year| *year > 0))
+}
+
+/// An id as text, whether the server sent it as text or as a number.
+pub(crate) fn loose_id<'de, D: serde::Deserializer<'de>>(from: D) -> std::result::Result<Option<String>, D::Error> {
+    use serde::Deserialize as _;
+    let id = match serde_json::Value::deserialize(from)? {
+        serde_json::Value::String(text) => Some(text),
+        serde_json::Value::Number(number) => Some(number.to_string()),
+        _ => None,
+    };
+    Ok(id.filter(|id| !id.is_empty()))
 }
 
 /// The libraries a source's server keeps its songs in. Only Subsonic servers
@@ -785,6 +824,17 @@ impl StandIn {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_folder_has_no_biographies() {
+        let folder = SourceConfig {
+            id: "f".into(),
+            kind: SourceKind::Local { path: "/nowhere".into() },
+            enabled: true,
+            hidden_libraries: Vec::new(),
+        };
+        assert_eq!(biography(&folder, "anyone").unwrap(), None);
+    }
 
     #[test]
     fn normalizes_and_validates_urls() {

@@ -149,6 +149,16 @@ impl Client {
         }
     }
 
+    /// What the server writes about the artist with this id, as plain text.
+    /// `None` when it has nothing to say.
+    pub fn biography(&self, item_id: &str) -> Result<Option<String>> {
+        let bytes =
+            self.get(&format!("/Users/{}/Items/{}", encode(&self.user_id), encode(item_id)), 4 * 1024 * 1024)?;
+        let about: About = serde_json::from_slice(&bytes)
+            .map_err(|_| anyhow!("The server did not answer like a Jellyfin server. Check the address."))?;
+        Ok(about.overview.as_deref().and_then(super::biography::clean))
+    }
+
     /// The original audio file, untranscoded.
     pub fn download(&self, item_id: &str) -> Result<Vec<u8>> {
         self.get(&format!("/Audio/{}/stream?static=true", encode(item_id)), MAX_STREAM_BYTES)
@@ -235,6 +245,13 @@ struct ItemsPage {
     items: Vec<Item>,
 }
 
+/// The part of an artist's item that tells about them.
+#[derive(Deserialize)]
+#[serde(rename_all = "PascalCase")]
+struct About {
+    overview: Option<String>,
+}
+
 #[derive(Deserialize)]
 #[serde(rename_all = "PascalCase")]
 struct Item {
@@ -257,6 +274,8 @@ struct Item {
     media_sources: Vec<MediaSource>,
     /// The server's loudness correction for this track, in decibels.
     normalization_gain: Option<f32>,
+    #[serde(default, deserialize_with = "crate::sources::loose_year")]
+    production_year: Option<u32>,
 }
 
 #[derive(Deserialize)]
@@ -317,6 +336,7 @@ impl Item {
             sample_rate: audio.and_then(|a| a.sample_rate).filter(|r| *r > 0),
             gain_track: self.normalization_gain,
             gain_album: None,
+            year: self.production_year,
         }
     }
 }
@@ -325,10 +345,10 @@ impl Item {
     /// This item as an artist, or `None` if it has no name.
     fn into_artist(self, source_id: &str) -> Option<SourceArtist> {
         let name = self.name.trim();
-        let picture_id = self.image_tags.contains_key("Primary").then_some(self.id);
+        let picture_id = self.image_tags.contains_key("Primary").then(|| self.id.clone());
         let picture =
             picture_id.as_ref().and_then(|id| super::cover_path(&format!("jellyfin\n{source_id}\n{id}")).ok());
-        (!name.is_empty()).then(|| SourceArtist { name: name.to_string(), picture_id, picture })
+        (!name.is_empty()).then(|| SourceArtist { name: name.to_string(), id: Some(self.id), picture_id, picture })
     }
 }
 
@@ -351,6 +371,30 @@ mod tests {
             // A proxy set on this machine must not come between the two.
             agent: ureq::Agent::config_builder().proxy(None).build().into(),
         }
+    }
+
+    #[test]
+    fn the_server_is_asked_for_a_biography() {
+        let server = StandIn::start(StandIn::json(
+            r#"{"Id":"it-1","Name":"Ado","Overview":"A <i>singer</i>.<br>From Tokyo."}"#,
+        ));
+        assert_eq!(client_of(&server.base).biography("it-1").unwrap().as_deref(), Some("A singer. From Tokyo."));
+        assert_eq!(server.asked_for(), ["GET /Users/u1/Items/it-1 HTTP/1.1"]);
+        let none = StandIn::start(StandIn::json(r#"{"Id":"it-1","Name":"Ado"}"#));
+        assert_eq!(client_of(&none.base).biography("it-1").unwrap(), None);
+    }
+
+    #[test]
+    fn an_item_has_its_production_year() {
+        let sent = br#"{"Items":[{"Id":"a","Name":"With","ProductionYear":2025},
+            {"Id":"b","Name":"Zero","ProductionYear":0},{"Id":"c","Name":"Without"}]}"#;
+        let years: Vec<Option<u32>> =
+            parse_items(sent).unwrap().into_iter().map(|item| item.into_track("src").year).collect();
+        assert_eq!(years, [Some(2025), None, None]);
+        let loose = br#"{"Items":[{"Id":"a","Name":"Text","ProductionYear":"2025"},{"Id":"b","Name":"Odd","ProductionYear":[1]}]}"#;
+        let years: Vec<Option<u32>> =
+            parse_items(loose).unwrap().into_iter().map(|item| item.into_track("src").year).collect();
+        assert_eq!(years, [Some(2025), None], "a year that is not a number never costs the songs");
     }
 
     #[test]
@@ -458,6 +502,8 @@ mod tests {
         let names: Vec<_> = artists.iter().map(|a| a.name.as_str()).collect();
         assert_eq!(names, ["Ado", "Aimer", "Eve"], "one without a name is left out");
         assert_eq!(artists[0].picture_id.as_deref(), Some("ar1"));
+        let ids: Vec<_> = artists.iter().map(|a| a.id.as_deref()).collect();
+        assert_eq!(ids, [Some("ar1"), Some("ar2"), Some("ar4")], "also of those without a picture");
         assert_eq!(artists[0].picture, crate::sources::cover_path("jellyfin\nsrc\nar1").ok());
         // Only a primary image is a picture of the artist.
         assert!(artists[1..].iter().all(|a| a.picture_id.is_none() && a.picture.is_none()));

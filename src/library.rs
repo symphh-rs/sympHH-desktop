@@ -51,6 +51,9 @@ pub struct Track {
     pub gain_track: Option<f32>,
     #[serde(default)]
     pub gain_album: Option<f32>,
+    /// The year it came out, when the source says.
+    #[serde(default)]
+    pub year: Option<u32>,
 }
 
 impl Track {
@@ -88,6 +91,8 @@ pub struct Album {
     pub cover_candidates: Vec<PathBuf>,
     /// Newest `added` among its tracks.
     pub added: i64,
+    /// The latest year among its tracks, if any of them has one.
+    pub year: Option<u32>,
     /// Indices into `Library::tracks`, in disc/track order.
     pub tracks: Vec<usize>,
 }
@@ -120,6 +125,8 @@ impl Artist {
 #[derive(Clone, Debug, PartialEq)]
 pub struct SourceArtist {
     pub name: String,
+    /// The server's own id for them, which it is asked about them by.
+    pub id: Option<String>,
     /// Server-side id of the picture to download into `picture`. `None` when
     /// the source has no picture of this artist.
     pub picture_id: Option<String>,
@@ -284,6 +291,7 @@ impl Library {
                     cover: None,
                     cover_candidates: Vec::new(),
                     added: 0,
+                    year: None,
                     tracks: Vec::new(),
                 });
                 albums.len() - 1
@@ -292,6 +300,7 @@ impl Library {
             let album = &mut albums[ai];
             album.tracks.push(i);
             album.added = album.added.max(t.added);
+            album.year = album.year.max(t.year);
             if let Some(path) = &t.cover {
                 if !album.cover_candidates.contains(path) {
                     album.cover_candidates.push(path.clone());
@@ -709,7 +718,25 @@ mod tests {
             sample_rate: None,
             gain_track: None,
             gain_album: None,
+            year: None,
         }
+    }
+
+    #[test]
+    fn an_album_has_the_latest_year_of_its_tracks() {
+        let of = |n: u32, title: &str, year: Option<u32>| Track { year, ..track("A", "One", n, title, 0) };
+        let lib =
+            Library::build(vec![of(1, "a", Some(2023)), of(2, "b", None), of(3, "c", Some(2024)), track("A", "Two", 1, "d", 0)]);
+        let years: Vec<(&str, Option<u32>)> = lib.albums.iter().map(|album| (album.title.as_str(), album.year)).collect();
+        assert_eq!(years, [("One", Some(2024)), ("Two", None)]);
+    }
+
+    #[test]
+    fn a_track_written_before_years_still_loads() {
+        let mut written = serde_json::to_value(track("A", "One", 1, "a", 0)).unwrap();
+        written.as_object_mut().unwrap().remove("year");
+        let read: Track = serde_json::from_value(written).unwrap();
+        assert_eq!(read.year, None);
     }
 
     #[test]
@@ -764,7 +791,7 @@ mod tests {
     use crate::sources::tiny_picture as picture;
 
     fn listed(name: &str, picture: Option<&PathBuf>) -> SourceArtist {
-        SourceArtist { name: name.into(), picture_id: picture.map(|_| name.to_string()), picture: picture.cloned() }
+        SourceArtist { name: name.into(), id: None, picture_id: picture.map(|_| name.to_string()), picture: picture.cloned() }
     }
 
     fn shown(lib: &Library, name: &str) -> Option<PathBuf> {
