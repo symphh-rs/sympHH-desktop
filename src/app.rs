@@ -8808,7 +8808,7 @@ fn shortened(text: &str, most: usize) -> String {
     format!("{}…", kept.trim_end())
 }
 
-fn plural(n: usize, noun: &str) -> String {
+pub(crate) fn plural(n: usize, noun: &str) -> String {
     let digits = thousands(n);
     if n == 1 { format!("{digits} {noun}") } else { format!("{digits} {noun}s") }
 }
