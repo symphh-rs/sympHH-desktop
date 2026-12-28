@@ -3457,12 +3457,7 @@ impl Shell {
 
     /// Volume-levelling gain for a track under the current setting, in decibels.
     fn gain_of(&self, track: &Track) -> f32 {
-        let gain = match self.settings.playback.levelling {
-            Levelling::Off => None,
-            Levelling::Track => track.gain_track.or(track.gain_album),
-            Levelling::Album => track.gain_album.or(track.gain_track),
-        };
-        gain.unwrap_or(0.).clamp(-18., 12.)
+        self.settings.playback.levelling_of(track).db
     }
 
     /// Song-cache files that must not be removed: the one playing and the one lined up.
@@ -3999,6 +3994,9 @@ impl Shell {
         if let Some(player) = &self.player {
             player.set_effects(&self.settings.playback.effects);
             player.set_speed(self.settings.playback.speed);
+            let lined_up = self.next_up.filter(|_| self.gapless_queued).and_then(|n| self.queue.get(n));
+            let gain = |track: Option<&Track>| track.map_or(0., |track| self.gain_of(track));
+            player.set_gains(gain(self.current()), gain(lined_up));
         }
         if save {
             self.save_settings();
