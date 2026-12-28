@@ -246,6 +246,15 @@ impl Client {
         Ok(artists)
     }
 
+    /// What the server writes about the artist with this id, as plain text.
+    /// `None` when it has nothing to say.
+    pub fn biography(&self, artist_id: &str) -> Result<Option<String>> {
+        // No similar artists: only the text is wanted.
+        let response = self.get_json("getArtistInfo2", &[("id", artist_id), ("count", "0")])?;
+        let sent = response.artist_info2.and_then(|info| info.biography);
+        Ok(sent.as_deref().and_then(super::biography::clean))
+    }
+
     fn get_bytes(&self, endpoint: &str, params: &[(&str, &str)], limit: u64) -> Result<Vec<u8>> {
         let mut response = self
             .agent
@@ -342,6 +351,15 @@ struct Response {
     artists: Option<Artists>,
     #[serde(rename = "musicFolders")]
     music_folders: Option<MusicFolders>,
+    #[serde(rename = "artistInfo2")]
+    artist_info2: Option<ArtistInfo>,
+}
+
+/// What the server knows about an artist from elsewhere (Navidrome asks Last.fm).
+#[derive(Deserialize)]
+struct ArtistInfo {
+    /// As a web page would have it: tags, entities, a link to read on.
+    biography: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -375,6 +393,7 @@ struct ArtistIndex {
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct ArtistReply {
+    id: Option<String>,
     #[serde(default)]
     name: String,
     /// Only sent when the server has a picture of the artist.
@@ -526,7 +545,8 @@ impl ArtistReply {
         let picture = picture_id
             .as_ref()
             .and_then(|id| crate::sources::cover_path(&format!("subsonic\n{source_id}\n{id}")).ok());
-        (!name.is_empty()).then(|| SourceArtist { name: name.to_string(), picture_id, picture })
+        let id = self.id.filter(|id| !id.is_empty());
+        (!name.is_empty()).then(|| SourceArtist { name: name.to_string(), id, picture_id, picture })
     }
 }
 
@@ -667,6 +687,8 @@ mod tests {
         let names: Vec<_> = artists.iter().map(|a| a.name.as_str()).collect();
         assert_eq!(names, ["Ado", "Aimer", "7!!"], "one without a name is left out");
         assert_eq!(artists[0].picture_id.as_deref(), Some("ar-a1_0"));
+        let ids: Vec<_> = artists.iter().map(|a| a.id.as_deref()).collect();
+        assert_eq!(ids, [Some("a1"), Some("a2"), Some("a3")], "also of those without a picture");
         // Kept where a track's cover with that id would be.
         assert_eq!(artists[0].picture, crate::sources::cover_path("subsonic\nsrc\nar-a1_0").ok());
         assert!(artists[1..].iter().all(|a| a.picture_id.is_none() && a.picture.is_none()));
@@ -704,6 +726,22 @@ mod tests {
         // A proxy set on this machine must not come between the two.
         client.agent = ureq::Agent::config_builder().proxy(None).build().into();
         client
+    }
+
+    #[test]
+    fn the_server_is_asked_for_a_biography() {
+        let server = StandIn::start(StandIn::json(
+            r#"{"subsonic-response":{"status":"ok","artistInfo2":{"biography":"A <b>singer</b>. <a href=\"https://www.last.fm/music/x\">Read more on Last.fm</a>","lastFmUrl":"https://www.last.fm/music/x"}}}"#,
+        ));
+        assert_eq!(client_of(&server.base).biography("ar-1").unwrap().as_deref(), Some("A singer."));
+        let asked = server.asked_for();
+        assert_eq!(asked.len(), 1);
+        assert!(asked[0].starts_with("GET /rest/getArtistInfo2.view?") && asked[0].contains("&id=ar-1"), "{asked:?}");
+        // A server that knows nothing of them says so with an empty answer.
+        let none = StandIn::start(StandIn::json(r#"{"subsonic-response":{"status":"ok","artistInfo2":{}}}"#));
+        assert_eq!(client_of(&none.base).biography("ar-1").unwrap(), None);
+        let absent = StandIn::start(StandIn::json(r#"{"subsonic-response":{"status":"ok"}}"#));
+        assert_eq!(client_of(&absent.base).biography("ar-1").unwrap(), None);
     }
 
     #[test]

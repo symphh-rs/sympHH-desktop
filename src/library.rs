@@ -125,6 +125,8 @@ impl Artist {
 #[derive(Clone, Debug, PartialEq)]
 pub struct SourceArtist {
     pub name: String,
+    /// The server's own id for them, which it is asked about them by.
+    pub id: Option<String>,
     /// Server-side id of the picture to download into `picture`. `None` when
     /// the source has no picture of this artist.
     pub picture_id: Option<String>,
@@ -789,7 +791,7 @@ mod tests {
     use crate::sources::tiny_picture as picture;
 
     fn listed(name: &str, picture: Option<&PathBuf>) -> SourceArtist {
-        SourceArtist { name: name.into(), picture_id: picture.map(|_| name.to_string()), picture: picture.cloned() }
+        SourceArtist { name: name.into(), id: None, picture_id: picture.map(|_| name.to_string()), picture: picture.cloned() }
     }
 
     fn shown(lib: &Library, name: &str) -> Option<PathBuf> {

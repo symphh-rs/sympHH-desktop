@@ -2,6 +2,7 @@
 //! and knows how to fetch audio and covers. Everything here blocks: call it
 //! from a background thread.
 
+pub mod biography;
 pub mod jellyfin;
 pub mod collage;
 pub mod coverart;
@@ -92,6 +93,20 @@ pub fn artists(source: &SourceConfig) -> Result<Vec<SourceArtist>> {
         }
         SourceKind::Jellyfin { url, user_id, .. } => {
             jellyfin::Client::for_source(&source.id, url, user_id)?.artists(&source.id)
+        }
+    }
+}
+
+/// What a source's server writes about the artist it knows by `artist_id`,
+/// as plain text. `None` when it has nothing; folders on this computer never do.
+pub fn biography(source: &SourceConfig, artist_id: &str) -> Result<Option<String>> {
+    match &source.kind {
+        SourceKind::Local { .. } => Ok(None),
+        SourceKind::Subsonic { url, username } => {
+            subsonic::Client::for_source(&source.id, url, username)?.biography(artist_id)
+        }
+        SourceKind::Jellyfin { url, user_id, .. } => {
+            jellyfin::Client::for_source(&source.id, url, user_id)?.biography(artist_id)
         }
     }
 }
@@ -785,6 +800,17 @@ impl StandIn {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_folder_has_no_biographies() {
+        let folder = SourceConfig {
+            id: "f".into(),
+            kind: SourceKind::Local { path: "/nowhere".into() },
+            enabled: true,
+            hidden_libraries: Vec::new(),
+        };
+        assert_eq!(biography(&folder, "anyone").unwrap(), None);
+    }
 
     #[test]
     fn normalizes_and_validates_urls() {

@@ -9943,12 +9943,13 @@ mod tests {
     fn only_pictures_of_artists_in_the_library_are_asked_for() {
         let picture = |name: &str| SourceArtist {
             name: name.into(),
+            id: None,
             picture_id: Some(format!("id-{name}")),
             picture: Some(PathBuf::from(format!("/nowhere/{name}"))),
         };
         // The one song is by "a".
         let mut library = Library::build(vec![song("1")]);
-        let without = SourceArtist { name: "without".into(), picture_id: None, picture: None };
+        let without = SourceArtist { name: "without".into(), id: None, picture_id: None, picture: None };
         let listed = [picture("a"), picture("someone else"), without, picture("a")];
         library.set_artist_pictures(&listed);
         assert_eq!(wanted_pictures(&library, &listed), [("id-a".to_string(), PathBuf::from("/nowhere/a"))]);
@@ -9968,6 +9969,7 @@ mod tests {
         let picture = PathBuf::from("/c/artist");
         library.set_artist_pictures(&[SourceArtist {
             name: "a".into(),
+            id: None,
             picture_id: Some("id".into()),
             picture: Some(picture.clone()),
         }]);
@@ -9993,6 +9995,7 @@ mod tests {
         let mut library = Library::build(vec![joint]);
         let artist = |name: &str, picture: &PathBuf| SourceArtist {
             name: name.into(),
+            id: None,
             picture_id: Some(name.into()),
             picture: Some(picture.clone()),
         };
