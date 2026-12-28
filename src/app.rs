@@ -1091,6 +1091,9 @@ pub struct Shell {
     /// How the lyrics on screen are moved to fit the song: the delay and
     /// speed the user set for them, at rest otherwise.
     lyric_timing: LyricsTiming,
+    /// Whether the lyrics on screen go on after the song has ended: they
+    /// were timed to a longer version of it, and want fitting.
+    lyric_longer: bool,
     /// Whether the dialog that sets them is open, over the Lyrics panel.
     timing_open: bool,
     lyric_delay_slider: Entity<SliderState>,
@@ -1401,6 +1404,7 @@ impl Shell {
             momentum: Default::default(),
             lyric_line: None,
             lyric_timing: LyricsTiming::default(),
+            lyric_longer: false,
             timing_open: false,
             lyric_delay_slider,
             lyric_speed_slider,
@@ -2655,6 +2659,7 @@ impl Shell {
         let task = cx.background_executor().spawn(async move {
             let found = sources::lyrics(&source, &track, online, choice)?;
             let origin = found.as_ref().map(|found| (found.origin, found.other));
+            let longer = found.as_ref().is_some_and(|found| crate::library::runs_past(&found.text, track.secs));
             let lines = found.map(|found| parse_lyrics(&found.text)).unwrap_or_default();
             let japanese = crate::romanize::looks_japanese(lines.iter().map(|l| l.text.as_str()));
             // Which dictionary these are read with, to notice a change meanwhile.
@@ -2662,7 +2667,7 @@ impl Shell {
             let (readings, ruby) = readings_of(&lines);
             let texts: Vec<String> = lines.iter().map(|l| l.text.clone()).collect();
             let language = sources::translate::source_language(&texts, japanese);
-            anyhow::Ok((lines, readings, ruby, language, origin, read_with))
+            anyhow::Ok((lines, readings, ruby, language, origin, longer, read_with))
         });
         cx.spawn(async move |this, cx| {
             let result = task.await;
@@ -2672,11 +2677,12 @@ impl Shell {
                     return;
                 }
                 let failed = result.is_err();
-                let (lines, readings, ruby, language, origin, read_with) = result.unwrap_or_else(|err| {
+                let (lines, readings, ruby, language, origin, longer, read_with) = result.unwrap_or_else(|err| {
                     log::warn!("lyrics: {err:#}");
-                    (Vec::new(), Vec::new(), Vec::new(), None, None, crate::romanize::generation())
+                    (Vec::new(), Vec::new(), Vec::new(), None, None, false, crate::romanize::generation())
                 });
                 this.lyric_origin = origin;
+                this.lyric_longer = longer;
                 // These lyrics as the user moved them, if they did.
                 this.lyric_timing = match (origin, this.current().map(Track::key)) {
                     (Some((origin, _)), Some(key)) => {
@@ -3360,6 +3366,7 @@ impl Shell {
         // changed must not file its value under this one.
         self.close_lyric_timing(cx);
         self.lyric_timing = LyricsTiming::default();
+        self.lyric_longer = false;
         self.lyric_origin = None;
         self.lyric_readings.clear();
         self.lyric_ruby.clear();
@@ -6047,7 +6054,7 @@ impl Shell {
                         .children(timing)
                         .into_any_element()
                 });
-                let detail = if moved { format!("{detail} · adjusted") } else { detail.to_string() };
+                let detail = lyrics_detail(detail, timed, self.lyric_longer, moved);
                 // The dialog hangs from the top of the lines, under the header
                 // however tall that is: in a narrow panel its buttons wrap.
                 Some(
@@ -10993,6 +11000,19 @@ fn panel_frame(title: &'static str, detail: String, action: Option<AnyElement>, 
     )
 }
 
+/// The line under "Lyrics": where they are from, and whether they fit. Ones
+/// `timed` to a `longer` version of the song say so, since they run behind
+/// it until they are fitted; ones `moved` by hand say that instead.
+fn lyrics_detail(detail: &str, timed: bool, longer: bool, moved: bool) -> String {
+    if moved {
+        format!("{detail} · adjusted")
+    } else if timed && longer && detail.starts_with("Timed ·") {
+        "Timed to a longer version".into()
+    } else {
+        detail.to_string()
+    }
+}
+
 /// Whether the dialog for the lyrics' timing is there to be seen: open, on
 /// the now-playing page, with its Lyrics panel showing and the visualiser
 /// not over it.
@@ -11426,7 +11446,7 @@ mod tests {
     // Not `super::*`: GPUI has a `test` attribute of its own.
     use super::{
         Arc, Asked, AtomicU64, Dictionary, DictionaryChoice, DictionaryDownload, DictionaryRow, Duration, HashMap, HashSet, Library, Locator, LyricFit, LyricLine, PathBuf,
-        ABOUT_BUILT_WITH, ABOUT_INSPIRED_BY, ABOUT_SERVICES, Biographies, Credit, Place, PlaylistInfo, album_grid, list_fade, timing_on_screen, PlayerPanel, QUIET_ENERGY, ServerPlaylists, SourceArtist, Trail, View, point, px,
+        ABOUT_BUILT_WITH, ABOUT_INSPIRED_BY, ABOUT_SERVICES, Biographies, Credit, Place, PlaylistInfo, album_grid, list_fade, lyrics_detail, timing_on_screen, PlayerPanel, QUIET_ENERGY, ServerPlaylists, SourceArtist, Trail, View, point, px,
         SourceConfig, Status, Thinned, Track, TrackKey, album_tracks, all_read, covers_in_use, dictionary_actions, dictionary_row,
         lyric_block,
         readings_of,
@@ -11475,6 +11495,22 @@ mod tests {
         // Each is told apart by its icon within its act, as far as that goes.
         let icons = |act: &[Credit]| act.iter().map(|credit| format!("{:?}", credit.icon)).collect::<HashSet<_>>().len();
         assert_eq!((icons(&ABOUT_SERVICES), icons(&ABOUT_BUILT_WITH), icons(&ABOUT_INSPIRED_BY)), (6, 15, 7));
+    }
+
+    #[test]
+    fn lyrics_say_when_they_are_timed_to_a_longer_version() {
+        let said = |detail: &str, timed: bool, longer: bool, moved: bool| lyrics_detail(detail, timed, longer, moved);
+        assert_eq!(said("Timed · from LRCLIB", true, false, false), "Timed · from LRCLIB");
+        // Short enough to stand whole beside the panel's buttons: where they
+        // are from gives way to what is wrong with them.
+        assert_eq!(said("Timed · from LRCLIB", true, true, false), "Timed to a longer version");
+        assert_eq!(said("Timed · from your library", true, true, false), "Timed to a longer version");
+        // Once fitted by hand, that is what there is to say.
+        assert_eq!(said("Timed · from LRCLIB", true, true, true), "Timed · from LRCLIB · adjusted");
+        assert_eq!(said("Timed · from your library", true, false, true), "Timed · from your library · adjusted");
+        // Other lines under the title are left as they are.
+        assert_eq!(said("Machine translation by MyMemory", true, true, false), "Machine translation by MyMemory");
+        assert_eq!(said("Not timed · from LRCLIB", false, true, false), "Not timed · from LRCLIB");
     }
 
     #[test]

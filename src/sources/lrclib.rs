@@ -47,10 +47,18 @@ pub fn changed_speed(name: &str) -> bool {
     CHANGED_SPEED.iter().any(|mark| name.contains(&format!(" {mark} ")))
 }
 
+/// Lyrics whose line times were taken off while versions are chosen among:
+/// their words, and the lyrics as they came. Times that are another version's
+/// must not win over a version's own, but when they are all there is they are
+/// given back, so that the listener can fit them to the song.
+type SetAside = std::rc::Rc<std::cell::RefCell<Vec<(String, String)>>>;
+
 /// Tells a recording's own line times from another version's. People file one
 /// version's lyrics under another, and an entry's length does not show it.
 struct Recording {
     secs: u32,
+    /// What `check` took the times off.
+    set_aside: SetAside,
     /// Whether its title says that the speed was changed.
     changed: bool,
     /// Every version LRCLIB has under the plain title. Only looked up when
@@ -65,6 +73,7 @@ impl Recording {
         album: &str,
         secs: u32,
         fetch: impl Fn(&str) -> Result<Option<String>>,
+        set_aside: &SetAside,
     ) -> Result<Self> {
         let changed = changed_speed(title);
         let mut versions = Vec::new();
@@ -76,7 +85,7 @@ impl Recording {
         {
             versions = serde_json::from_str(&body).context("reading LRCLIB's reply")?;
         }
-        Ok(Self { secs, changed, versions })
+        Ok(Self { secs, changed, versions, set_aside: set_aside.clone() })
     }
 
     /// Whether an entry's line times belong to another version.
@@ -104,10 +113,15 @@ impl Recording {
         elsewhere > 0 && elsewhere >= here
     }
 
-    /// The entry with only its words left when its line times are wrong.
+    /// The entry with only its words left when its line times are another
+    /// version's, so that it ranks as untimed. The times are set aside.
     fn check(&self, mut entry: Entry) -> Entry {
         if self.mistimed(&entry) {
-            entry.plain_lyrics = entry.synced_lyrics.take().map(|text| words(&text));
+            entry.plain_lyrics = entry.synced_lyrics.take().map(|text| {
+                let words = words(&text);
+                self.set_aside.borrow_mut().push((words.clone(), text));
+                words
+            });
         }
         entry
     }
@@ -326,8 +340,10 @@ pub fn lyrics(title: &str, artist: &str, album: &str, secs: u32) -> Result<Optio
     by_any_name(title, artist, album, secs, get)
 }
 
-/// [`look_up`], and when that gives no timed lyrics, again under the title the
-/// song has where it comes from.
+/// The lyrics [`chosen`] for a song. Ones timed to another version of it, a
+/// longer one or the song at its normal speed, come with those times when
+/// there is nothing better: wrong for this song as they stand, but its
+/// listener can move them to fit, which words alone do not allow.
 fn by_any_name(
     title: &str,
     artist: &str,
@@ -335,6 +351,28 @@ fn by_any_name(
     secs: u32,
     fetch: impl Fn(&str) -> Result<Option<String>>,
 ) -> Result<Option<String>> {
+    let set_aside = SetAside::default();
+    let found = chosen(title, artist, album, secs, fetch, &set_aside)?;
+    Ok(found.map(|text| {
+        let timed = set_aside.borrow().iter().find(|(words, _)| *words == text).map(|(_, timed)| timed.clone());
+        timed.unwrap_or(text)
+    }))
+}
+
+/// [`look_up`], and when that gives no timed lyrics, again under the title the
+/// song has where it comes from. Lyrics timed to another version are here
+/// by their words alone, as `look_up` gives them.
+fn chosen(
+    title: &str,
+    artist: &str,
+    album: &str,
+    secs: u32,
+    fetch: impl Fn(&str) -> Result<Option<String>>,
+    set_aside: &SetAside,
+) -> Result<Option<String>> {
+    let look_up = |title: &str, artist: &str, album: &str, secs: u32, fetch: &dyn Fn(&str) -> Result<Option<String>>| {
+        look_up_noting(title, artist, album, secs, fetch, set_aside)
+    };
     let found = look_up(title, artist, album, secs, &fetch)?;
     // A song in English has no other title to look under.
     if found.as_deref().is_some_and(|text| super::is_timed(text) || is_english(text)) {
@@ -356,7 +394,9 @@ fn by_any_name(
     Ok(Some(timed.unwrap_or(mine)))
 }
 
-/// [`lyrics`], with the request left to `fetch`.
+/// One lookup under one name, with the request left to `fetch`. Lyrics timed
+/// to another version of the song come by their words alone.
+#[cfg(test)]
 fn look_up(
     title: &str,
     artist: &str,
@@ -364,10 +404,22 @@ fn look_up(
     secs: u32,
     fetch: impl Fn(&str) -> Result<Option<String>>,
 ) -> Result<Option<String>> {
+    look_up_noting(title, artist, album, secs, fetch, &SetAside::default())
+}
+
+/// [`look_up`], noting in `set_aside` the lyrics it took the times off.
+fn look_up_noting(
+    title: &str,
+    artist: &str,
+    album: &str,
+    secs: u32,
+    fetch: impl Fn(&str) -> Result<Option<String>>,
+    set_aside: &SetAside,
+) -> Result<Option<String>> {
     if title.trim().is_empty() {
         return Ok(None);
     }
-    let recording = Recording::new(title, artist, album, secs, &fetch)?;
+    let recording = Recording::new(title, artist, album, secs, &fetch, set_aside)?;
     // The same song often exists without the guests, just as long but with
     // other words, so a version crediting everyone comes first.
     let everyone = with_everyone(title, artist, &recording, &fetch)?;
@@ -869,6 +921,32 @@ mod tests {
         assert_eq!(find(Some(copied), &[copied, right]).as_deref(), Some(right));
         assert_eq!(find(None, &[copied, right]).as_deref(), Some(right));
         assert_eq!(find(Some(right), &[copied]).as_deref(), Some(right));
+    }
+
+    #[test]
+    fn lyrics_timed_to_another_version_keep_their_times() {
+        // Filed under the short mix, but timed to the full song, and all there is.
+        let copied = "[00:10.00]I walk alone in the night\n[02:00.00]and you are in my mind\n[04:05.79]we never said goodbye";
+        let right = "[00:05.00]I walk alone in the night\n[00:40.00]and you are in my mind";
+        let find = |exact: Option<&str>, search: &[&str]| {
+            by_any_name("Song (Short Mix)", "First", "Album", 98, |url| timed_reply(exact, search, url)).unwrap()
+        };
+        // Wrong for this song as they stand, but its listener can fit them.
+        assert_eq!(find(Some(copied), &[]).as_deref(), Some(copied));
+        assert_eq!(find(None, &[copied]).as_deref(), Some(copied));
+        // Times that fit are still better, wherever they turn up.
+        assert_eq!(find(Some(copied), &[copied, right]).as_deref(), Some(right));
+        assert_eq!(find(None, &[copied, right]).as_deref(), Some(right));
+        assert_eq!(find(Some(right), &[copied]).as_deref(), Some(right));
+        // A slowed song with only the normal version's times: those, to be slowed.
+        let ask = |rows: &[(&str, &str, u32, &str)]| {
+            by_any_name("Song (Slowed)", "First", "Album", 120, |url| database(rows, url)).unwrap()
+        };
+        let normal = ("Song", "First", 100, NORMAL);
+        let copied = ("Song (Slowed)", "First", 120, NORMAL);
+        assert_eq!(ask(&[normal, copied]).as_deref(), Some(NORMAL));
+        // Its own times are better.
+        assert_eq!(ask(&[normal, copied, ("Song (Slowed)", "First", 121, SLOWED)]).as_deref(), Some(SLOWED));
     }
 
     /// The same words timed to a song of 100 seconds and to it slowed to 120.

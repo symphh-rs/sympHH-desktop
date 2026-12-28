@@ -294,8 +294,10 @@ fn online_lyrics(track: &Track, look_up: impl Fn() -> Result<Option<String>>) ->
     // version with the same guests, and timed lyrics under the song's original
     // title. One saved before it did may be worse, so that is asked again.
     // For slowed and sped-up songs it also tells the normal version's times.
+    // And lyrics timed to another version now keep those times, where one
+    // saved before had only their words left: untimed, so asked again.
     let changed_speed = [&track.title, &track.album].into_iter().any(|name| lrclib::changed_speed(name));
-    let mark = if changed_speed { "checked4" } else { "checked3" };
+    let mark = if changed_speed { "checked6" } else { "checked5" };
     let marker = cache.as_ref().map(|path| path.with_extension(mark));
     let ask = || {
         let found = look_up()?;
@@ -312,12 +314,9 @@ fn online_lyrics(track: &Track, look_up: impl Fn() -> Result<Option<String>>) ->
             || lrclib::may_be_romanised(text)
             || lrclib::names_guests(&track.title, &track.artist)
     };
-    // Saved before line times were compared with the song's length.
-    let mistimed = found.as_deref().is_some_and(|text| crate::library::runs_past(text, track.secs));
-    if !mistimed && (checked || !found.as_deref().is_some_and(doubtful)) {
+    if checked || !found.as_deref().is_some_and(doubtful) {
         return Ok(found);
     }
-    let found = found.map(|text| for_length(text, track.secs));
     let Ok(better) = ask() else { return Ok(found) };
     // Keep what there was when there is nothing better.
     let text = better.or(found);
@@ -325,12 +324,6 @@ fn online_lyrics(track: &Track, look_up: impl Fn() -> Result<Option<String>>) ->
         let _ = write_atomically(path, text.as_bytes());
     }
     Ok(text)
-}
-
-/// Lyrics with only their words left when they are timed to a longer version
-/// than a song of this length.
-fn for_length(text: String, secs: u32) -> String {
-    if crate::library::runs_past(&text, secs) { crate::library::words(&text) } else { text }
 }
 
 /// Lyrics for a track, or `None` if there are none.
@@ -361,7 +354,8 @@ pub fn lyrics(
         }
         _ => None,
     };
-    let provided = provided.map(|text| for_length(text, track.secs));
+    // Its own lyrics are shown as they are, even timed to a longer version of
+    // it: the listener can fit those to the song, which words alone do not allow.
     let has_own = provided.is_some();
     let from_online = || {
         let look_up = || lrclib::lyrics(&track.title, &track.artist, &track.album, track.secs);
@@ -901,23 +895,48 @@ mod tests {
         .unwrap()
     }
 
+    /// Remove every file kept for a track's online lyrics.
+    fn forget_online(track: &Track) {
+        let path = lyrics_cache(track, "online").unwrap();
+        let stem = path.file_stem().unwrap().to_string_lossy().into_owned();
+        for entry in std::fs::read_dir(path.parent().unwrap()).unwrap().flatten() {
+            if entry.file_name().to_string_lossy().starts_with(&stem) {
+                std::fs::remove_file(entry.path()).unwrap();
+            }
+        }
+    }
+
     #[test]
-    fn saved_lyrics_of_a_longer_version_are_asked_for_again() {
+    fn saved_lyrics_of_a_longer_version_keep_their_times() {
         let track = short_track("lyrics-longer-test", serde_json::json!({"Subsonic": "1"}));
         let path = lyrics_cache(&track, "online").unwrap();
         std::fs::write(&path, LONGER).unwrap();
+        // Saved under today's rules: they are what there is, times and all,
+        // and nobody is asked again, online or not.
+        let found = online_lyrics(&track, || Ok(Some(LONGER.to_string()))).unwrap();
+        assert_eq!(found.as_deref(), Some(LONGER));
+        let again = online_lyrics(&track, || anyhow::bail!("asked again"));
+        forget_online(&track);
+        assert_eq!(again.unwrap().as_deref(), Some(LONGER));
+    }
+
+    #[test]
+    fn words_saved_when_times_were_taken_off_are_asked_for_again() {
+        let track = short_track("lyrics-words-test", serde_json::json!({"Subsonic": "1"}));
+        let path = lyrics_cache(&track, "online").unwrap();
+        // As an earlier version left them: the words alone, marked as checked.
+        std::fs::write(&path, "one\ntwo\nthree").unwrap();
         std::fs::write(path.with_extension("checked3"), b"").unwrap();
         // Offline: the words will do, and the next time asks again.
         let offline = online_lyrics(&track, || anyhow::bail!("offline")).unwrap();
-        assert_eq!(offline.as_deref(), Some("one\ntwo\nthree"));
-        let right = "[00:05.00]one\n[00:40.00]two";
         let ask = |reply: &str| online_lyrics(&track, || Ok(Some(reply.to_string()))).unwrap();
-        assert_eq!(ask(right).as_deref(), Some(right));
+        let first = ask(LONGER);
         // Asked once, then remembered.
-        assert_eq!(ask("something else").as_deref(), Some(right));
-        for file in [path.with_extension("checked3"), path] {
-            std::fs::remove_file(file).unwrap();
-        }
+        let second = ask("something else");
+        forget_online(&track);
+        assert_eq!(offline.as_deref(), Some("one\ntwo\nthree"));
+        assert_eq!(first.as_deref(), Some(LONGER));
+        assert_eq!(second.as_deref(), Some(LONGER));
     }
 
     #[test]
@@ -942,7 +961,7 @@ mod tests {
     }
 
     #[test]
-    fn a_files_own_lyrics_lose_times_that_outlast_it() {
+    fn a_files_own_lyrics_keep_times_that_outlast_it() {
         let dir = std::env::temp_dir().join(format!("symphh-longer-test-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(dir.join("song.flac"), b"").unwrap();
@@ -954,7 +973,8 @@ mod tests {
         .unwrap();
         let found = lyrics(&source, &track, false, crate::config::LyricsChoice::Auto).unwrap().unwrap();
         std::fs::remove_dir_all(&dir).unwrap();
-        assert_eq!(found.text, "one\ntwo\nthree");
+        // Timed to a longer version: wrong as they stand, to be fitted by hand.
+        assert_eq!(found.text, LONGER);
     }
 
     #[test]
