@@ -146,6 +146,21 @@ pub(crate) fn configure_dwm_dark_mode(hwnd: HWND, appearance: WindowAppearance) 
     }
 }
 
+// sympHH: how much smaller or larger than the screen's own scale to draw.
+// The app sets `SYMPHH_INTERFACE_SCALE` from its Interface size setting
+// before the first window is made. It is read once; anything but a number
+// from 0.5 to 2 leaves the scale as the screen has it.
+pub(crate) fn interface_scale() -> f32 {
+    static SCALE: OnceLock<f32> = OnceLock::new();
+    *SCALE.get_or_init(|| {
+        std::env::var("SYMPHH_INTERFACE_SCALE")
+            .ok()
+            .and_then(|scale| scale.trim().parse::<f32>().ok())
+            .filter(|scale| (0.5..=2.0).contains(scale))
+            .unwrap_or(1.0)
+    })
+}
+
 #[inline]
 pub(crate) fn logical_point(x: f32, y: f32, scale_factor: f32) -> Point<Pixels> {
     Point {

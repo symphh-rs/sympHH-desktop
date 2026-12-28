@@ -52,11 +52,17 @@ windows-registry = "0.6.1"
 # Compiles packaging/windows/symphh.rc. GPUI uses the same one.
 embed-resource = "3.0"
 
-# When we need our own GPUI changes: fork github.com/zed-industries/gpui, put our
-# commits on a `symphh` branch, and uncomment below. Patch every GPUI crate we
-# change (crate names in that repo: gpui, gpui_platform, gpui-macros,
-# gpui_util, ...). One patch covers gpui-kit's copy too, so there is only one GPUI.
+# Our own GPUI changes. So far one: the Windows part multiplies the scale it
+# draws at by the Interface size setting (see vendor/README.md). It is a copy
+# kept in this repository, which needs no account anywhere.
 #
-# [patch.crates-io]
+# The other way, for when there is more to change: fork
+# github.com/zed-industries/gpui, put our commits on a `symphh` branch, and
+# name it here instead. Patch every GPUI crate we change (crate names in that
+# repo: gpui, gpui_platform, gpui-macros, gpui_util, ...). One patch covers
+# gpui-kit's copy too, so there is only one GPUI.
+#
 # gpui = { git = "https://github.com/<us>/gpui", branch = "symphh" }
 # gpui_platform = { git = "https://github.com/<us>/gpui", branch = "symphh" }
+[patch.crates-io]
+gpui_platform_windows = { path = "vendor/gpui_platform_windows" }
