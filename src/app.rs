@@ -805,6 +805,42 @@ impl ServerPlaylists {
     }
 }
 
+/// The picture behind a page's banner, in the colours of a cover or of an
+/// artist's picture, and what it was made from.
+struct PageBackdrop {
+    picture: Option<Arc<RenderImage>>,
+    key: Option<(PathBuf, Mood)>,
+    /// Counts the pictures, so that each one fades in on its own.
+    made: usize,
+    since: std::time::Instant,
+}
+
+impl PageBackdrop {
+    fn new() -> Self {
+        Self { picture: None, key: None, made: 0, since: std::time::Instant::now() }
+    }
+
+    /// The picture, filling the place it is put in, its corners rounded by
+    /// `top` and `bottom`. New, it fades in; on coming back to the page it is
+    /// simply there. `None` while there is no picture.
+    fn drawn(&self, id: &'static str, top: Pixels, bottom: Pixels) -> Option<AnyElement> {
+        const FADE: Duration = Duration::from_millis(260);
+        let shown = img(ImageSource::Render(self.picture.clone()?))
+            .absolute()
+            .top_0()
+            .left_0()
+            .size_full()
+            .rounded_t(top)
+            .rounded_b(bottom)
+            .object_fit(ObjectFit::Cover);
+        Some(if self.since.elapsed() < FADE {
+            shown.with_animation((id, self.made), Animation::new(FADE), |picture, t| picture.opacity(t)).into_any_element()
+        } else {
+            shown.into_any_element()
+        })
+    }
+}
+
 /// What the servers have said about artists. Kept until the app closes, by
 /// the artist's name in the library, so an answer that comes late is still
 /// its own artist's.
@@ -959,12 +995,20 @@ pub struct Shell {
     biographies: Biographies,
     /// The open artist's biography is shown whole.
     about_open: bool,
-    /// The picture behind the banner of the artist's page that is open, and
-    /// what it was made from. `banner_made` counts them, so each fades in.
-    banner: Option<Arc<RenderImage>>,
-    banner_key: Option<(PathBuf, Mood)>,
-    banner_made: usize,
-    banner_since: std::time::Instant,
+    /// The picture behind the banner of the artist's page seen last.
+    artist_banner: PageBackdrop,
+    /// The same behind the album that Home features.
+    home_banner: PageBackdrop,
+    /// Home: the albums its banner goes through and which of them shows,
+    /// and the albums and artists of its random rows, until dealt again.
+    home_featured: Vec<usize>,
+    home_at: usize,
+    home_explore: Vec<usize>,
+    home_artists: Vec<usize>,
+    /// Home's sections are being arranged.
+    home_editing: bool,
+    /// How far each of Home's rows of cards is scrolled sideways.
+    home_rows: HashMap<crate::home::Section, ScrollHandle>,
     /// Which Settings tab is showing.
     settings_tab: usize,
     /// Smoothed loudness per frequency band, and the latest waveform, for the visualiser.
@@ -1285,10 +1329,14 @@ impl Shell {
             last_panel,
             biographies: Biographies::default(),
             about_open: false,
-            banner: None,
-            banner_key: None,
-            banner_made: 0,
-            banner_since: std::time::Instant::now(),
+            artist_banner: PageBackdrop::new(),
+            home_banner: PageBackdrop::new(),
+            home_featured: Vec::new(),
+            home_at: 0,
+            home_explore: Vec::new(),
+            home_artists: Vec::new(),
+            home_editing: false,
+            home_rows: crate::home::Section::ALL.iter().map(|section| (*section, ScrollHandle::new())).collect(),
             settings_tab: 0,
             levels: vec![0.; 48],
             wave: vec![0.; WAVE_POINTS * WAVE_LAYERS.len()],
@@ -1929,6 +1977,8 @@ impl Shell {
             self.enabled_sources().filter_map(|s| kept.get(&s.id)).flatten().cloned().collect()
         };
         self.library = Library::build_with(of_enabled(&self.synced), of_enabled(&self.aside));
+        // Albums and artists have new places, so Home's picks are made again.
+        self.deal_home();
         self.show_artist_pictures(cx);
         if self.source_filter.as_ref().is_some_and(|id| !self.is_enabled(id)) {
             self.source_filter = None;
@@ -4417,28 +4467,36 @@ impl Shell {
         .detach();
     }
 
-    /// See to it that the banner of the open artist's page is made from
-    /// their picture as it is now, in the theme as it is now.
-    fn tend_banner(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let View::Artist(name) = &self.view else { return };
-        let picture = self.library.artists.iter().find(|artist| artist.name == *name).and_then(|a| a.picture.clone());
+    /// See to it that the banner of the page that is open is made from its
+    /// picture as it is now, in the theme as it is now: an artist's own
+    /// picture on their page, the featured album's cover on Home.
+    fn tend_banners(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let (of_artist, picture) = match &self.view {
+            View::Artist(name) => {
+                (true, self.library.artists.iter().find(|artist| artist.name == *name).and_then(|a| a.picture.clone()))
+            }
+            View::Home => (false, self.featured().and_then(|album| self.library.albums[album].cover.clone())),
+            _ => return,
+        };
         let mood = Mood { dark: Theme::global(cx).is_dark(), grey: self.settings.color_style == ColorStyle::Mono };
-        let key = picture.filter(|_| crate::artist::banner_in_colour(self.settings.theme)).map(|path| (path, mood));
-        if self.banner_key == key {
+        let wanted = picture.filter(|_| crate::artist::banner_in_colour(self.settings.theme)).map(|path| (path, mood));
+        let slot: fn(&mut Self) -> &mut PageBackdrop =
+            if of_artist { |shell| &mut shell.artist_banner } else { |shell| &mut shell.home_banner };
+        if slot(self).key == wanted {
             return;
         }
-        self.banner_key = key.clone();
-        self.set_banner(None, window, cx);
-        let Some((path, mood)) = key.clone() else { return };
+        slot(self).key = wanted.clone();
+        self.set_backdrop(slot, None, window, cx);
+        let Some((path, mood)) = wanted.clone() else { return };
         let made = cx
             .background_executor()
             .spawn(async move { backdrop::make_lit(&path, mood, backdrop::BANNER_BRIGHTEST) });
         cx.spawn_in(window, async move |this, cx| {
             let made = made.await;
             this.update_in(cx, |this, window, cx| {
-                // Skip if another artist's page was opened meanwhile.
-                if this.banner_key == key {
-                    this.set_banner(made, window, cx);
+                // Skip if the page has gone on to another picture meanwhile.
+                if slot(this).key == wanted {
+                    this.set_backdrop(slot, made, window, cx);
                 }
             })
             .ok();
@@ -4446,15 +4504,72 @@ impl Shell {
         .detach();
     }
 
-    fn set_banner(&mut self, picture: Option<Arc<RenderImage>>, window: &mut Window, cx: &mut Context<Self>) {
-        if self.banner.is_none() && picture.is_none() {
+    fn set_backdrop(
+        &mut self,
+        slot: fn(&mut Self) -> &mut PageBackdrop,
+        picture: Option<Arc<RenderImage>>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let backdrop = slot(self);
+        if backdrop.picture.is_none() && picture.is_none() {
             return;
         }
-        if let Some(before) = std::mem::replace(&mut self.banner, picture) {
+        let before = std::mem::replace(&mut backdrop.picture, picture);
+        backdrop.made += 1;
+        backdrop.since = std::time::Instant::now();
+        if let Some(before) = before {
             cx.drop_image(before, Some(window));
         }
-        self.banner_made += 1;
-        self.banner_since = std::time::Instant::now();
+        cx.notify();
+    }
+
+    /// The album Home's banner shows, if the banner is on and there is one.
+    fn featured(&self) -> Option<usize> {
+        use crate::home::{Section, arranged};
+        let on = arranged(&self.settings.home).iter().any(|(section, on)| *section == Section::Featured && *on);
+        let album = *self.home_featured.get(self.home_at % self.home_featured.len().max(1))?;
+        (on && album < self.library.shown_albums).then_some(album)
+    }
+
+    /// Pick anew what Home's banner and its random rows show.
+    fn deal_home(&mut self) {
+        // The banner wants albums that have a cover, if there are any.
+        let albums = self.library.shown_albums;
+        let covered: Vec<usize> = (0..albums).filter(|&album| self.library.albums[album].cover.is_some()).collect();
+        let wanted = if covered.is_empty() { (0..albums).collect() } else { covered };
+        let picked = crate::home::picks(wanted.len(), 3, |below| self.random(below));
+        self.home_featured = picked.into_iter().map(|pick| wanted[pick]).collect();
+        self.home_at = 0;
+        self.deal(crate::home::Section::Explore);
+        self.deal(crate::home::Section::Artists);
+    }
+
+    /// Pick anew what one of Home's random rows shows.
+    fn deal(&mut self, section: crate::home::Section) {
+        use crate::home::{Section, picks};
+        match section {
+            Section::Explore => {
+                let albums = self.library.shown_albums;
+                self.home_explore = picks(albums, 12, |below| self.random(below));
+            }
+            Section::Artists => {
+                let artists = self.library.artists.len();
+                self.home_artists = picks(artists, 12, |below| self.random(below));
+            }
+            _ => {}
+        }
+    }
+
+    /// Change the order of Home's sections, or which are shown, and keep it.
+    fn arrange_home(
+        &mut self,
+        change: impl FnOnce(&[(crate::home::Section, bool)]) -> Vec<(crate::home::Section, bool)>,
+        cx: &mut Context<Self>,
+    ) {
+        let sections = crate::home::arranged(&self.settings.home);
+        self.settings.home = crate::home::saved(&change(&sections));
+        self.save_settings();
         cx.notify();
     }
 
@@ -7336,44 +7451,573 @@ impl Shell {
             .into_any_element()
     }
 
+    /// Home: its sections in the user's order, or, while they are being
+    /// arranged, the list of them.
     fn home_page(&self, p: Palette, cx: &mut Context<Self>) -> AnyElement {
+        use crate::home;
         let lib = &self.library;
-        let recent_albums: Vec<usize> = lib.recent_albums.iter().copied().take(12).collect();
-        let recent_tracks: Vec<usize> = lib.recent_tracks.iter().copied().take(30).collect();
-        let album_cards: Vec<_> = recent_albums.into_iter().map(|i| self.album_card(i, p, cx)).collect();
-        let track_rows: Vec<_> = recent_tracks
-            .iter()
-            .enumerate()
-            .map(|(n, &i)| {
-                let queue = recent_tracks.clone();
-                let row = self
-                    .track_row(("new", n), i, None, p)
-                    .on_click(cx.listener(move |this, _, window, cx| this.play(queue.clone(), n, window, cx)));
-                self.track_menu(row, i, cx)
-            })
-            .collect();
-        scroll_page("home", &self.page_scroll)
-            .child(
-                v_flex().gap_1().child(headline("Home")).child(
-                    div().text_sm().text_color(p.on_surface_variant).child(format!(
-                        "{} · {} · {}",
-                        plural(self.enabled_sources().count(), "source"),
-                        plural(lib.shown_albums, "album"),
-                        plural(lib.shown_tracks, "track"),
-                    )),
-                ),
+        let sections = home::arranged(&self.settings.home);
+        let pill = |id: &'static str| Button::new(id).rounded(ButtonRounded::Size(px(20.)));
+        let under = if self.home_editing {
+            "Choose what Home shows, and in what order".to_string()
+        } else {
+            format!(
+                "{} · {} · {}",
+                plural(self.enabled_sources().count(), "source"),
+                plural(lib.shown_albums, "album"),
+                plural(lib.shown_tracks, "track"),
             )
-            .child(section(
-                "Recently added",
+        };
+        let tools = if self.home_editing {
+            h_flex()
+                .gap_2()
+                .child(pill("home-reset").outline().label("Reset").on_click(cx.listener(|this, _, _, cx| {
+                    this.settings.home.clear();
+                    this.save_settings();
+                    cx.notify();
+                })))
+                .child(pill("home-done").primary().label("Done").on_click(cx.listener(|this, _, _, cx| {
+                    this.home_editing = false;
+                    cx.notify();
+                })))
+        } else {
+            h_flex().child(
+                pill("home-customise")
+                    .outline()
+                    .icon(Icon::new(Lucide::SlidersHorizontal))
+                    .label("Customise")
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.home_editing = true;
+                        this.page_scroll.set_offset(point(px(0.), px(0.)));
+                        cx.notify();
+                    })),
+            )
+        };
+        let page = scroll_page("home", &self.page_scroll).child(
+            h_flex()
+                .justify_between()
+                .items_end()
+                .gap_4()
+                .child(
+                    v_flex()
+                        .gap_1()
+                        .child(headline("Home"))
+                        .child(div().text_sm().text_color(p.on_surface_variant).child(under)),
+                )
+                .child(tools),
+        );
+        if self.home_editing {
+            let bars: Vec<AnyElement> =
+                sections.iter().enumerate().map(|(n, (section, on))| self.home_bar(n, *section, *on, p, cx)).collect();
+            return page.child(v_flex().gap_2().children(bars)).into_any_element();
+        }
+        // A section with nothing to show is left out.
+        let parts: Vec<AnyElement> = sections
+            .iter()
+            .filter(|(_, on)| *on)
+            .filter_map(|(section, _)| self.home_section(*section, p, cx))
+            .collect();
+        page.children(parts).into_any_element()
+    }
+
+    /// One line of the list Home's sections are arranged in: its name, what
+    /// it shows, arrows to move it, and a switch.
+    fn home_bar(&self, n: usize, section: crate::home::Section, on: bool, p: Palette, cx: &mut Context<Self>) -> AnyElement {
+        use crate::home;
+        let arrow = |id: &'static str, icon: IconName, tip: &'static str, up: bool| {
+            Button::new((id, n)).ghost().rounded(ButtonRounded::Size(px(20.))).icon(Icon::new(icon)).tooltip(tip).on_click(
+                cx.listener(move |this, _, _, cx| {
+                    this.arrange_home(|sections| home::moved(sections, section, up), cx)
+                }),
+            )
+        };
+        // The banner stays at the top: it has a switch, and no arrows.
+        let up = section.moves().then(|| arrow("home-up", IconName::ChevronUp, "Move up", true));
+        let down = section.moves().then(|| arrow("home-down", IconName::ChevronDown, "Move down", false));
+        h_flex()
+            .h(px(56.))
+            .pl_4()
+            .pr_3()
+            .gap_3()
+            .items_center()
+            .rounded(px(16.))
+            .border_1()
+            .border_color(if on { p.surface_container_low } else { p.outline_variant })
+            .when(on, |bar| bar.bg(p.surface_container_low))
+            .child(
+                div()
+                    .w(px(200.))
+                    .flex_none()
+                    .font_family(DISPLAY_FONT)
+                    .font_weight(FontWeight::MEDIUM)
+                    .when(!on, |name| name.text_color(p.on_surface_variant))
+                    .child(section.name()),
+            )
+            .child(div().flex_1().min_w_0().text_sm().text_color(p.on_surface_variant).truncate().child(section.what()))
+            .children(up)
+            .children(down)
+            .child(Switch::new(("home-on", n)).checked(on).accessibility_label(section.name()).on_click(cx.listener(
+                move |this, on: &bool, _, cx| {
+                    let on = *on;
+                    this.arrange_home(|sections| home::switched(sections, section, on), cx)
+                },
+            )))
+            .into_any_element()
+    }
+
+    /// A row of cards under its section's name. It scrolls sideways; the
+    /// arrows move it for those with a mouse. `dealt`: a button picks anew.
+    fn home_row(
+        &self,
+        section: crate::home::Section,
+        cards: Vec<AnyElement>,
+        dealt: bool,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        use crate::home::Section;
+        // The row Home always had keeps its handle, which the way back restores.
+        let handle =
+            if section == Section::RecentlyAdded { self.recent_scroll.clone() } else { self.home_rows[&section].clone() };
+        let at = section as usize;
+        let step = |id: &'static str, icon: IconName, tip: &'static str, by: f32| {
+            let handle = handle.clone();
+            Button::new((id, at)).ghost().rounded(ButtonRounded::Size(px(20.))).icon(Icon::new(icon)).tooltip(tip).on_click(
+                cx.listener(move |_, _, _, cx| {
+                    // Three cards at a time, and not past either end.
+                    let (now, far) = (handle.offset(), handle.max_offset().x);
+                    handle.set_offset(point((now.x + px(by)).clamp(-far, px(0.)), now.y));
+                    cx.notify();
+                }),
+            )
+        };
+        let back = step("home-back", IconName::ChevronLeft, "Back", 576.);
+        let on = step("home-on-row", IconName::ChevronRight, "On", -576.);
+        let again = dealt.then(|| {
+            Button::new(("home-deal", at))
+                .ghost()
+                .rounded(ButtonRounded::Size(px(20.)))
+                .icon(Icon::new(Lucide::Shuffle))
+                .tooltip("Pick others")
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.deal(section);
+                    cx.notify();
+                }))
+        });
+        v_flex()
+            .w_full()
+            .min_w_0()
+            .gap_3()
+            .child(
                 h_flex()
-                    .id("recent-albums")
+                    .justify_between()
+                    .items_center()
+                    .child(div().font_family(DISPLAY_FONT).text_lg().font_weight(FontWeight::MEDIUM).child(section.name()))
+                    .child(h_flex().gap_1().children(again).child(back).child(on)),
+            )
+            .child(
+                h_flex()
+                    .id(("home-row", at))
                     .w_full()
                     .gap_2()
-                    .track_scroll(&self.recent_scroll)
+                    .track_scroll(&handle)
                     .overflow_x_scroll()
-                    .children(album_cards),
-            ))
-            .child(section("New tracks", v_flex().children(track_rows)))
+                    .children(cards),
+            )
+            .into_any_element()
+    }
+
+    /// One of Home's sections, or `None` when it has nothing to show.
+    fn home_section(&self, section: crate::home::Section, p: Palette, cx: &mut Context<Self>) -> Option<AnyElement> {
+        use crate::home::{self, Section};
+        let lib = &self.library;
+        Some(match section {
+            Section::Featured => self.home_banner_part(self.featured()?, p, cx),
+            Section::JumpBackIn => {
+                let albums = home::recent_albums(lib, &self.history, 6);
+                if albums.is_empty() {
+                    return None;
+                }
+                // Three to a row; a row that is not full keeps its tiles' width.
+                let mut rows: Vec<Div> = Vec::new();
+                for (n, &album) in albums.iter().enumerate() {
+                    let row = if n % 3 == 0 { h_flex().gap_2() } else { rows.pop().unwrap_or_else(h_flex) };
+                    rows.push(row.child(self.album_tile(album, p, cx)));
+                }
+                let spare = (3 - albums.len() % 3) % 3;
+                if let Some(last) = rows.pop() {
+                    rows.push(last.children((0..spare).map(|_| div().flex_1())));
+                }
+                section_named(section.name(), v_flex().gap_2().children(rows)).into_any_element()
+            }
+            Section::RecentlyAdded => {
+                let cards = lib.recent_albums.iter().take(12).map(|&album| self.album_card(album, p, cx)).collect();
+                self.home_row(section, cards, false, cx)
+            }
+            Section::RecentlyPlayed => {
+                let albums = home::recent_albums(lib, &self.history, 12);
+                if albums.is_empty() {
+                    return None;
+                }
+                let cards = albums.into_iter().map(|album| self.album_card(album, p, cx)).collect();
+                self.home_row(section, cards, false, cx)
+            }
+            Section::MostPlayed => {
+                let most = home::most_played(lib, &self.history, 5);
+                if most.is_empty() {
+                    return None;
+                }
+                let queue: Vec<usize> = most.iter().map(|(track, _)| *track).collect();
+                let rows: Vec<AnyElement> = most
+                    .iter()
+                    .enumerate()
+                    .map(|(n, &(track, count))| {
+                        let queue = queue.clone();
+                        let row = self
+                            .track_row_saying(("most-played", n), track, None, Some(plural(count as usize, "play")), p)
+                            .on_click(cx.listener(move |this, _, window, cx| this.play(queue.clone(), n, window, cx)));
+                        h_flex()
+                            .items_center()
+                            .child(
+                                div()
+                                    .w(px(24.))
+                                    .flex_none()
+                                    .text_sm()
+                                    .text_center()
+                                    .text_color(p.on_surface_variant)
+                                    .child((n + 1).to_string()),
+                            )
+                            .child(div().flex_1().min_w_0().child(self.track_menu(row, track, cx)))
+                            .into_any_element()
+                    })
+                    .collect();
+                section_named(section.name(), v_flex().children(rows)).into_any_element()
+            }
+            Section::RecentlyReleased => {
+                let albums = home::released(lib, 12);
+                if albums.is_empty() {
+                    return None;
+                }
+                let cards = albums
+                    .into_iter()
+                    .map(|album| {
+                        let said = match lib.albums[album].year {
+                            Some(year) => format!("{year} · {}", lib.albums[album].artist),
+                            None => lib.albums[album].artist.clone(),
+                        };
+                        let card = self.album_card_saying(album, said, p, cx);
+                        self.album_menu(card, album, cx)
+                    })
+                    .collect();
+                self.home_row(section, cards, false, cx)
+            }
+            Section::Explore => {
+                let albums: Vec<usize> = self.home_explore.iter().copied().filter(|album| *album < lib.shown_albums).collect();
+                if albums.is_empty() {
+                    return None;
+                }
+                let cards = albums.into_iter().map(|album| self.album_card(album, p, cx)).collect();
+                self.home_row(section, cards, true, cx)
+            }
+            Section::Artists => {
+                let artists: Vec<usize> = self.home_artists.iter().copied().filter(|artist| *artist < lib.artists.len()).collect();
+                if artists.is_empty() {
+                    return None;
+                }
+                let cards = artists.into_iter().map(|artist| self.artist_card(artist, p, cx)).collect();
+                self.home_row(section, cards, true, cx)
+            }
+            Section::Playlists => {
+                let mut cards: Vec<AnyElement> = Vec::new();
+                if !self.collections.liked.is_empty() {
+                    let said = plural(self.collections.liked.len(), "song");
+                    cards.push(self.playlist_card(cards.len(), "Liked songs", said, &self.liked_tracks(), View::Liked, p, cx));
+                }
+                for list in &self.collections.playlists {
+                    let tracks = self.playlist_tracks(&list.id);
+                    let said = plural(list.tracks.len(), "song");
+                    cards.push(self.playlist_card(cards.len(), &list.name, said, &tracks, View::Playlist(list.id.clone()), p, cx));
+                }
+                for source in self.enabled_sources() {
+                    for list in self.server_playlists.get(&source.id).into_iter().flat_map(|kept| &kept.lists) {
+                        let tracks = self.server_playlist_tracks(&source.id, &list.id).unwrap_or_default();
+                        let said = plural(list.songs, "song");
+                        let said = if list.smart { format!("Smart · {said}") } else { said };
+                        let view = View::ServerPlaylist { source: source.id.clone(), id: list.id.clone() };
+                        cards.push(self.playlist_card(cards.len(), &list.name, said, &tracks, view, p, cx));
+                    }
+                }
+                if cards.is_empty() {
+                    return None;
+                }
+                self.home_row(section, cards, false, cx)
+            }
+            Section::LikedLately => {
+                let liked = home::liked_lately(lib, &self.collections.liked, 4);
+                if liked.is_empty() {
+                    return None;
+                }
+                let rows: Vec<AnyElement> = liked
+                    .iter()
+                    .enumerate()
+                    .map(|(n, &track)| {
+                        // Played from here, it goes on through the liked songs.
+                        let row = self.track_row(("liked-lately", n), track, None, p).on_click(cx.listener(
+                            move |this, _, window, cx| this.play(this.liked_tracks(), n, window, cx),
+                        ));
+                        self.track_menu(row, track, cx)
+                    })
+                    .collect();
+                section_named(section.name(), v_flex().children(rows)).into_any_element()
+            }
+            Section::NewTracks => {
+                let recent: Vec<usize> = lib.recent_tracks.iter().copied().take(30).collect();
+                let rows: Vec<AnyElement> = recent
+                    .iter()
+                    .enumerate()
+                    .map(|(n, &track)| {
+                        let queue = recent.clone();
+                        let row = self
+                            .track_row(("new", n), track, None, p)
+                            .on_click(cx.listener(move |this, _, window, cx| this.play(queue.clone(), n, window, cx)));
+                        self.track_menu(row, track, cx)
+                    })
+                    .collect();
+                section_named(section.name(), v_flex().children(rows)).into_any_element()
+            }
+        })
+    }
+
+    /// Home's banner: one album on its own colours, with ways to play it and
+    /// arrows to the others it was dealt.
+    fn home_banner_part(&self, at: usize, p: Palette, cx: &mut Context<Self>) -> AnyElement {
+        let album = &self.library.albums[at];
+        let view = View::Album { artist: album.artist.clone(), title: album.title.clone() };
+        let (play, queue) = (album.tracks.clone(), album.tracks.clone());
+        let mut line = vec![album.artist.clone()];
+        line.extend(album.year.map(|year| year.to_string()));
+        line.push(plural(album.tracks.len(), "song"));
+        let pill = |id: &'static str| Button::new(id).rounded(ButtonRounded::Size(px(20.)));
+        let many = self.home_featured.len();
+        let shown = self.home_at % many.max(1);
+        let behind = self.home_banner.drawn("home-banner", px(24.), px(24.));
+        let lit = behind.is_some();
+        let turn = |id: &'static str, icon: IconName, tip: &'static str, by: usize| {
+            Button::new(id)
+                .rounded(ButtonRounded::Size(px(18.)))
+                .w(px(36.))
+                .h(px(36.))
+                .icon(Icon::new(icon))
+                .tooltip(tip)
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    let many = this.home_featured.len().max(1);
+                    this.home_at = (this.home_at + by) % many;
+                    cx.notify();
+                }))
+        };
+        let others = (many > 1).then(|| {
+            let back = turn("featured-back", IconName::ChevronLeft, "The one before", many - 1);
+            let on = turn("featured-on", IconName::ChevronRight, "The next one", 1);
+            let dots = (0..many).map(|n| {
+                div().size(px(6.)).rounded_full().bg(if n == shown { p.on_surface } else { p.on_surface.opacity(0.35) })
+            });
+            h_flex()
+                .absolute()
+                .right(px(20.))
+                .bottom(px(18.))
+                .gap_1()
+                .items_center()
+                .child(h_flex().gap_1p5().mr_2().children(dots))
+                .child(back)
+                .child(on)
+        });
+        let open = view.clone();
+        div()
+            .relative()
+            .flex_none()
+            .w_full()
+            .h(px(252.))
+            .rounded(px(24.))
+            .bg(p.surface_container_low)
+            .children(behind)
+            // Darker (or lighter) where the words are, so that they stand out.
+            .when(lit, |banner| {
+                banner.child(div().absolute().inset_0().rounded(px(24.)).bg(linear_gradient(
+                    90.,
+                    linear_color_stop(p.surface.opacity(0.55), 0.),
+                    linear_color_stop(p.surface.opacity(0.), 1.),
+                )))
+            })
+            .child(
+                h_flex()
+                    .absolute()
+                    .inset_0()
+                    .p_8()
+                    .gap(px(28.))
+                    .items_center()
+                    .child(
+                        div()
+                            .id("featured-cover")
+                            .flex_none()
+                            .cursor_pointer()
+                            .on_click(cx.listener(move |this, _, window, cx| this.go(open.clone(), window, cx)))
+                            .child(cover(album.cover.as_ref(), &album.title, px(188.), px(20.))),
+                    )
+                    .child(
+                        v_flex()
+                            .flex_1()
+                            .min_w_0()
+                            .gap_1()
+                            .child(div().text_xs().font_weight(FontWeight::MEDIUM).child("FROM YOUR LIBRARY"))
+                            .child(
+                                div()
+                                    .id("featured-title")
+                                    .font_family(DISPLAY_FONT)
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_size(px(44.))
+                                    .line_height(px(48.))
+                                    .truncate()
+                                    .cursor_pointer()
+                                    .on_click(cx.listener(move |this, _, window, cx| this.go(view.clone(), window, cx)))
+                                    .child(album.title.clone()),
+                            )
+                            .child(div().text_sm().truncate().child(line.join(" · ")))
+                            .child(
+                                h_flex()
+                                    .pt_3()
+                                    .gap_2()
+                                    .child(pill("featured-play").primary().icon(Icon::new(IconName::Play)).label("Play").on_click(
+                                        cx.listener(move |this, _, window, cx| {
+                                            this.shuffle = false;
+                                            this.play(play.clone(), 0, window, cx)
+                                        }),
+                                    ))
+                                    .child(
+                                        pill("featured-queue")
+                                            .outline()
+                                            .icon(Icon::new(Lucide::ListPlus))
+                                            .label("Add to queue")
+                                            .on_click(cx.listener(move |this, _, window, cx| {
+                                                this.enqueue(queue.clone(), false, window, cx)
+                                            })),
+                                    ),
+                            ),
+                    ),
+            )
+            .children(others)
+            .into_any_element()
+    }
+
+    /// An album as a small tile: its cover and its name, to go on with.
+    fn album_tile(&self, index: usize, p: Palette, cx: &mut Context<Self>) -> AnyElement {
+        let album = &self.library.albums[index];
+        let view = View::Album { artist: album.artist.clone(), title: album.title.clone() };
+        let tile = h_flex()
+            .id(("album-tile", index))
+            .flex_1()
+            .min_w_0()
+            .h(px(56.))
+            .pr_3()
+            .gap_3()
+            .items_center()
+            .rounded(px(12.))
+            .bg(p.surface_container_low)
+            .cursor_pointer()
+            .hover(|s| s.bg(p.surface_container_high))
+            .on_click(cx.listener(move |this, _, window, cx| this.go(view.clone(), window, cx)))
+            .child(cover(album.cover.as_ref(), &album.title, px(56.), px(12.)))
+            .child(
+                div().flex_1().min_w_0().text_sm().font_weight(FontWeight::MEDIUM).truncate().child(album.title.clone()),
+            );
+        self.album_menu(tile, index, cx)
+    }
+
+    /// An artist as a card: their picture, round, and their name.
+    fn artist_card(&self, index: usize, p: Palette, cx: &mut Context<Self>) -> AnyElement {
+        let artist = &self.library.artists[index];
+        let view = View::Artist(artist.name.clone());
+        let card = v_flex()
+            .id(("artist-card", index))
+            .flex_none()
+            .w(px(152.))
+            .p_2()
+            .gap_2()
+            .items_center()
+            .rounded(px(20.))
+            .cursor_pointer()
+            .hover(|s| s.bg(p.hover()))
+            .on_click(cx.listener(move |this, _, window, cx| this.go(view.clone(), window, cx)))
+            .child(cover(artist.picture.as_ref(), &artist.name, px(136.), px(68.)))
+            .child(
+                div()
+                    .w_full()
+                    .text_sm()
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_center()
+                    .truncate()
+                    .child(artist.name.clone()),
+            );
+        self.artist_menu(card, index, cx)
+    }
+
+    /// A playlist as a card: the covers of its first songs, its name, and
+    /// `said` under it.
+    #[allow(clippy::too_many_arguments)]
+    fn playlist_card(
+        &self,
+        n: usize,
+        name: &str,
+        said: String,
+        tracks: &[usize],
+        view: View,
+        p: Palette,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        // Four different covers make a square of four; fewer, the first alone.
+        let mut covers: Vec<&PathBuf> = Vec::new();
+        for path in tracks.iter().filter_map(|&track| self.library.cover_of(track)) {
+            if !covers.contains(&path) {
+                covers.push(path);
+            }
+            if covers.len() == 4 {
+                break;
+            }
+        }
+        let picture = if covers.len() == 4 {
+            let quarter = |path: &PathBuf| img(path.clone()).flex_none().size(px(84.)).object_fit(ObjectFit::Cover);
+            v_flex()
+                .flex_none()
+                .size(px(168.))
+                .child(
+                    h_flex()
+                        .child(quarter(covers[0]).rounded_tl(px(16.)))
+                        .child(quarter(covers[1]).rounded_tr(px(16.))),
+                )
+                .child(
+                    h_flex()
+                        .child(quarter(covers[2]).rounded_bl(px(16.)))
+                        .child(quarter(covers[3]).rounded_br(px(16.))),
+                )
+                .into_any_element()
+        } else {
+            cover(covers.first().copied(), name, px(168.), px(16.))
+        };
+        v_flex()
+            .id(("playlist-card", n))
+            .flex_none()
+            .w(px(184.))
+            .p_2()
+            .gap_2()
+            .rounded(px(20.))
+            .cursor_pointer()
+            .hover(|s| s.bg(p.hover()))
+            .on_click(cx.listener(move |this, _, window, cx| this.go(view.clone(), window, cx)))
+            .child(picture)
+            .child(
+                v_flex()
+                    .px_1()
+                    .child(div().text_sm().font_weight(FontWeight::MEDIUM).truncate().child(name.to_string()))
+                    .child(div().text_xs().text_color(p.on_surface_variant).truncate().child(said)),
+            )
             .into_any_element()
     }
 
@@ -7411,6 +8055,18 @@ impl Shell {
 
     /// One track line. `number` replaces the cover with a track number.
     fn track_row(&self, id: impl Into<ElementId>, index: usize, number: Option<u32>, p: Palette) -> Stateful<Div> {
+        self.track_row_saying(id, index, number, None, p)
+    }
+
+    /// A track line that ends in `saying` instead of the track's length.
+    fn track_row_saying(
+        &self,
+        id: impl Into<ElementId>,
+        index: usize,
+        number: Option<u32>,
+        saying: Option<String>,
+        p: Palette,
+    ) -> Stateful<Div> {
         let track = &self.library.tracks[index];
         let current = self.is_current(track);
         let source = self.source(&track.source_id).map(|s| s.label()).unwrap_or("");
@@ -7470,12 +8126,14 @@ impl Shell {
             .child(h_flex().w(px(88.)).flex_none().child(chip(source, p)))
             .child(
                 div()
-                    .w(px(52.))
+                    .w(if saying.is_some() { px(76.) } else { px(52.) })
                     .flex_none()
                     .text_sm()
                     .text_right()
                     .text_color(p.on_surface_variant)
-                    .child(if track.secs == 0 { "–".to_string() } else { format_time(track.secs) }),
+                    .child(saying.unwrap_or_else(|| {
+                        if track.secs == 0 { "–".to_string() } else { format_time(track.secs) }
+                    })),
             )
     }
 
@@ -8240,25 +8898,8 @@ impl Shell {
         let dark = Theme::global(cx).is_dark();
         // Under the panel's rounded corners, unless a notice sits above the page.
         let corner = if self.notice.is_some() { px(0.) } else { PANEL_CORNER };
-        const FADE: Duration = Duration::from_millis(260);
-        let behind = match &self.banner {
-            Some(picture) => {
-                let shown = img(ImageSource::Render(picture.clone()))
-                    .absolute()
-                    .top_0()
-                    .left_0()
-                    .size_full()
-                    .rounded_t(corner)
-                    .object_fit(ObjectFit::Cover);
-                // New, it fades in. On coming back to the page it is simply there.
-                if self.banner_since.elapsed() < FADE {
-                    shown
-                        .with_animation(("banner", self.banner_made), Animation::new(FADE), |picture, t| picture.opacity(t))
-                        .into_any_element()
-                } else {
-                    shown.into_any_element()
-                }
-            }
+        let behind = match self.artist_banner.drawn("banner", corner, px(0.)) {
+            Some(picture) => picture,
             // One is being made, or the theme is the black one, which has
             // no colour here even where there is no picture.
             None if artist.picture.is_some() || !artist::banner_in_colour(self.settings.theme) => {
@@ -9065,7 +9706,7 @@ impl Render for Shell {
         let below = if immersive { 12. } else { 96. };
         self.pane = (f32::from(viewport.width) - 100., f32::from(viewport.height) - 52. - below);
         if !self.visualizer_open {
-            self.tend_banner(window, cx);
+            self.tend_banners(window, cx);
         }
         if immersive != self.was_immersive {
             self.was_immersive = immersive;
@@ -9870,6 +10511,16 @@ fn setting_row(label: impl IntoElement, detail: impl IntoElement, control: impl 
                 .child(div().text_xs().text_color(p.on_surface_variant).child(detail)),
         )
         .child(control)
+}
+
+/// A part of a page under a heading.
+fn section_named(title: &'static str, content: impl IntoElement) -> Div {
+    v_flex()
+        .w_full()
+        .min_w_0()
+        .gap_3()
+        .child(div().font_family(DISPLAY_FONT).text_lg().font_weight(FontWeight::MEDIUM).child(title))
+        .child(content)
 }
 
 fn section(title: &'static str, content: impl IntoElement) -> impl IntoElement {
