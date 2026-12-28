@@ -1213,6 +1213,96 @@ mod tests {
         assert_eq!(kept(), [-3.]);
     }
 
+    type Reader = rodio::source::UniformSourceIterator<rodio::queue::SourcesQueueOutput>;
+
+    /// A deck's sound read as rodio's mixer reads it for a stereo output:
+    /// it looks at the rate and channels again only where a span ends.
+    fn as_the_mixer(sound: rodio::queue::SourcesQueueOutput, rate: u32) -> Reader {
+        rodio::source::UniformSourceIterator::new(sound, NonZero::new(2).unwrap(), NonZero::new(rate).unwrap())
+    }
+
+    /// Noise with values of its own for every channel, never over 0.5.
+    fn noise(channels: u16, frames: usize) -> Vec<f32> {
+        let mut state = 1u32;
+        (0..frames * channels as usize)
+            .map(|_| {
+                state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                (state >> 8) as f32 / (1 << 24) as f32 - 0.5
+            })
+            .collect()
+    }
+
+    fn audio(rate: u32, channels: u16, samples: Vec<f32>) -> Audio {
+        let (channels, rate) = (NonZero::new(channels).unwrap(), NonZero::new(rate).unwrap());
+        Audio(Box::new(rodio::buffer::SamplesBuffer::new(channels, rate, samples)))
+    }
+
+    /// Play a quarter of a second of the first layout with `second` queued
+    /// behind it, and give what is heard of the second song.
+    fn after_a_join(first: (u32, u16), second: Audio, frames: usize) -> Vec<f32> {
+        let (deck, sound) = rodio::Player::new();
+        let (other, _silent) = rodio::Player::new();
+        let player = Player::with_decks(deck, other, output(48_000));
+        let (rate, channels) = first;
+        player.play(audio(rate, channels, noise(channels, rate as usize / 4)), 0., 0.);
+        player.queue(second, 0.);
+        // The first song is 12,000 frames of the output's.
+        as_the_mixer(sound, 48_000).skip(12_000 * 2).take(frames * 2).collect()
+    }
+
+    /// Bit for bit: no stage rounds a song at the output's rate.
+    #[test]
+    fn a_gapless_join_is_exact_through_the_mixers_reader() {
+        let song = noise(2, 20_000);
+        let heard = after_a_join((44_100, 2), audio(48_000, 2, song.clone()), 20_000);
+        assert!(heard == song, "{:?} for {:?}", &heard[..8], &song[..8]);
+    }
+
+    #[test]
+    fn a_mono_song_joins_a_stereo_one_exactly() {
+        let mono = noise(1, 20_000);
+        let heard = after_a_join((48_000, 2), audio(48_000, 1, mono.clone()), 20_000);
+        assert!(heard == mono.iter().flat_map(|x| [*x; 2]).collect::<Vec<_>>(), "{:?} for {:?}", &heard[..8], &mono[..4]);
+
+        let stereo = noise(2, 20_000);
+        let heard = after_a_join((48_000, 1), audio(48_000, 2, stereo.clone()), 20_000);
+        assert!(heard == stereo, "{:?} for {:?}", &heard[..8], &stereo[..8]);
+    }
+
+    #[test]
+    fn the_position_survives_a_change_of_speed() {
+        let (first, sound) = rodio::Player::new();
+        let (second, _silent) = rodio::Player::new();
+        let player = Player::with_decks(first, second, output(48_000));
+        player.play(audio(48_000, 2, noise(2, 48_000 * 6)), 0., 0.);
+        let mut heard = as_the_mixer(sound, 48_000);
+        heard.by_ref().take(2 * 48_000 * 2).for_each(drop);
+        assert!((player.position().as_secs_f32() - 2.).abs() < 0.05, "{:?}", player.position());
+        player.set_speed(2.);
+        heard.by_ref().take(48_000 * 2).for_each(drop);
+        assert!((player.position().as_secs_f32() - 4.).abs() < 0.05, "{:?}", player.position());
+    }
+
+    #[test]
+    fn gains_in_a_crossfade_go_to_the_song_coming_in() {
+        let (first, old) = rodio::Player::new();
+        let (second, new) = rodio::Player::new();
+        let player = Player::with_decks(first, second, output(48_000));
+        let (mut old, mut new) = (as_the_mixer(old, 48_000), as_the_mixer(new, 48_000));
+        let song = || audio(48_000, 2, noise(2, 48_000));
+        player.play(song(), -3., 0.);
+        old.by_ref().take(9_600).for_each(drop);
+        player.play(song(), -1., 0.5);
+        for _ in 0..100 {
+            old.by_ref().take(96).for_each(drop);
+            new.by_ref().take(96).for_each(drop);
+        }
+        assert!(player.decks.iter().all(|deck| !deck.player.empty()), "both sound");
+        let handles: Vec<Arc<Gain>> = player.gains.borrow().iter().map(|(_, gain)| gain.clone()).collect();
+        player.set_gains(-6., 0.);
+        assert_eq!(handles.iter().map(|gain| gain.db()).collect::<Vec<_>>(), [-3., -6.]);
+    }
+
     /// Two seconds with the left always at +0.5 and the right always at -0.5.
     fn sides() -> rodio::buffer::SamplesBuffer {
         let samples: Vec<f32> = (0..2 * RATE).flat_map(|_| [0.5, -0.5]).collect();
