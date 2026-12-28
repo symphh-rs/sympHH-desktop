@@ -174,6 +174,13 @@ mod tests {
         }
     }
 
+    /// The loudest channel sets the gain for all of them, so the stereo image stays put.
+    #[test]
+    fn a_loud_channel_turns_the_quiet_one_down_with_it() {
+        let (out, _) = limit(buffer(2, vec![2., 0.5, -2., -0.5]));
+        assert_eq!(out, [1., 0.25, -1., -0.25]);
+    }
+
     #[test]
     fn sound_under_full_volume_is_untouched() {
         let mut input: Vec<f32> = tone(1000., 0.9, 1, 1.).collect();
