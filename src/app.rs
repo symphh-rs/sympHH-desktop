@@ -899,6 +899,8 @@ pub struct Shell {
     settings: Settings,
     /// Liked songs and playlists.
     collections: Collections,
+    /// What was played on this computer, for Home.
+    history: crate::history::History,
     track_sort: TrackSort,
     /// Track indices in the order the Tracks page shows them.
     track_view: Vec<usize>,
@@ -1248,6 +1250,7 @@ impl Shell {
             notice,
             settings,
             collections,
+            history: config::load_history(),
             track_sort: TrackSort::Title,
             track_view: Vec::new(),
             tracks_scroll: UniformListScrollHandle::new(),
@@ -3021,9 +3024,10 @@ impl Shell {
         cx.notify();
     }
 
-    /// Tell the server of the track that sounds something about it.
+    /// Tell the server of the track that sounds something about it. A file
+    /// on this computer has no server.
     fn tell(&mut self, what: sources::PlayReport) {
-        let Some(listening) = &self.listening else { return };
+        let Some(listening) = self.listening.as_ref().filter(|listening| listening.for_server()) else { return };
         let Some(source) = self.source(&listening.track.source_id) else { return };
         self.reporter.tell(source, &listening.track.locator, what);
         self.told = std::time::Instant::now();
@@ -3033,7 +3037,7 @@ impl Shell {
     fn track_started(&mut self) {
         let at = Duration::from_secs(self.elapsed as u64);
         let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default();
-        self.listening = self.current().and_then(|track| Listening::begin(track, at, now.as_millis() as u64));
+        self.listening = self.current().map(|track| Listening::begin(track, at, now.as_millis() as u64));
         if let Some(what) = self.listening.as_ref().map(Listening::started) {
             self.tell(what);
         }
@@ -3042,7 +3046,19 @@ impl Shell {
     /// The track that sounded ran to its end, or faded into the next.
     fn track_ended(&mut self) {
         if let Some(what) = self.listening.as_mut().and_then(Listening::ended) {
+            self.note_play();
             self.tell(what);
+        }
+    }
+
+    /// The track that sounds has been heard for long enough to count as
+    /// played: it goes into the record kept on this computer.
+    fn note_play(&mut self) {
+        let Some(listening) = &self.listening else { return };
+        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default();
+        self.history.record(&listening.track, now.as_secs() as i64);
+        if let Err(err) = config::save_history(&self.history) {
+            log::warn!("the record of what was played was not saved: {err:#}");
         }
     }
 
@@ -3323,6 +3339,7 @@ impl Shell {
         // How much of the track has been heard, and so whether it counts as played.
         let position = player.position();
         if let Some(what) = self.listening.as_mut().and_then(|listening| listening.reached(position)) {
+            self.note_play();
             self.tell(what);
         }
         let Some(player) = &self.player else { return };

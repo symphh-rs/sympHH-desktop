@@ -524,6 +524,21 @@ pub fn save_collections(collections: &Collections) -> Result<()> {
     Ok(())
 }
 
+/// What was played on this computer. A file that is missing or cannot be
+/// read gives an empty record.
+pub fn load_history() -> crate::history::History {
+    let read = config_dir().ok().and_then(|dir| std::fs::read_to_string(dir.join("history.json")).ok());
+    read.map(|text| crate::history::History::parse(&text)).unwrap_or_default()
+}
+
+pub fn save_history(history: &crate::history::History) -> Result<()> {
+    let path = config_dir()?.join("history.json");
+    let tmp = path.with_extension("json.tmp");
+    std::fs::write(&tmp, serde_json::to_string(history)?).with_context(|| format!("writing {}", tmp.display()))?;
+    std::fs::rename(&tmp, &path).with_context(|| format!("replacing {}", path.display()))?;
+    Ok(())
+}
+
 pub fn new_id() -> String {
     let nanos = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)

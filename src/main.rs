@@ -9,6 +9,7 @@ mod backdrop;
 mod config;
 mod dictionary;
 mod drawing;
+mod history;
 mod library;
 mod material;
 mod media;
