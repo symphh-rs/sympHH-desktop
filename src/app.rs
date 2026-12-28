@@ -993,6 +993,19 @@ pub struct Shell {
     visual_lyric_at: Option<f32>,
     /// Where the ring stands, from -1.0 (left) to 1.0 (right).
     visual_ring_at: f32,
+    /// How much of their room the lyrics have; the drawing has the rest. A
+    /// song without lyrics leaves it all to the drawing.
+    visual_lyric_room: crate::visualizer::LyricRoom,
+    /// Where the ring stands while it has that room too, as `visual_ring_at`:
+    /// in the middle, when it would otherwise keep to its side for lyrics
+    /// that are not there.
+    visual_ring_alone: f32,
+    /// Whether the lyrics last shown had furigana, and what their sung line
+    /// had under it: their room is kept as high while the next song's are
+    /// looked for.
+    visual_lyrics_were: (bool, f32),
+    /// When the visualiser was opened.
+    visual_opened: std::time::Instant,
     /// The menu of visualiser styles is open.
     visual_styles: bool,
     /// The layout before it was reset, and whether lyrics were on.
@@ -1354,6 +1367,10 @@ impl Shell {
             visual_locked: false,
             visual_lyric_at: None,
             visual_ring_at: 0.,
+            visual_lyric_room: Default::default(),
+            visual_ring_alone: 0.,
+            visual_lyrics_were: (false, 0.),
+            visual_opened: std::time::Instant::now(),
             visual_styles: false,
             visual_undo: None,
             halo_trail: crate::visualizer::Trail::new(1. / 60., drawing::HALO_LAYERS * drawing::HALO_LAG),
@@ -4442,6 +4459,10 @@ impl Shell {
         self.visualizer_open = true;
         self.visual_lyric_at = None;
         self.visual_ring_at = across(self.settings.visual_layout.ring);
+        // Where the drawing stands is settled as the first frames are drawn.
+        self.visual_lyric_room = Default::default();
+        self.visual_ring_alone = 0.;
+        self.visual_opened = std::time::Instant::now();
         self.mode_animates = false;
         // What it covers isn't drawn, so the keyboard can't stay with it.
         self.focus.focus(window, cx);
@@ -4454,6 +4475,10 @@ impl Shell {
 
     /// How long the visualiser's controls stay up without the pointer on them.
     const VISUAL_CONTROLS: Duration = Duration::from_secs(3);
+
+    /// For this long after the visualiser opens its drawing goes straight to
+    /// where it belongs, while the window is still growing to the full screen.
+    const VISUAL_SETTLES: Duration = Duration::from_millis(400);
 
     /// Show the visualiser's controls, and hide them again after a while.
     fn show_visual_controls(&mut self, cx: &mut Context<Self>) {
@@ -6277,15 +6302,21 @@ impl Shell {
         )
     }
 
+    /// What decides how high the visualiser's lyrics are: whether they have
+    /// furigana, and what the sung line has under it, as a share of the text size.
+    fn visual_lyric_kind(&self) -> (bool, f32) {
+        let (reading, english) = self.visual_lyric_extras();
+        (self.has_furigana(), if reading { READING_ROW } else { 0. } + if english { ENGLISH_ROW } else { 0. })
+    }
+
     /// The sizes of the visualiser's lyrics in a room of `room`, or `None`
     /// when there are none to show. Only timed lyrics can be followed.
     fn visual_lyric_fit(&self, room: (f32, f32)) -> Option<LyricFit> {
         self.visual_lyric_at.filter(|_| self.settings.visual_lyrics)?;
         let layout = self.settings.visual_layout;
         let beside = matches!(layout.lyrics, LyricPlace::Left | LyricPlace::Right);
-        let (reading, english) = self.visual_lyric_extras();
-        let under = if reading { READING_ROW } else { 0. } + if english { ENGLISH_ROW } else { 0. };
-        Some(LyricFit::new(layout.lines(), beside, room, self.has_furigana(), under))
+        let (furigana, under) = self.visual_lyric_kind();
+        Some(LyricFit::new(layout.lines(), beside, room, furigana, under))
     }
 
     /// The lyrics beside, above or below the visualiser, the sung line in the
@@ -6929,20 +6960,29 @@ impl Shell {
             (stage - 96., middle * 0.46)
         };
         let fit = self.visual_lyric_fit(lyric_room);
-        let lyric_height = match fit {
-            Some(_) if beside => lyric_room.1,
-            Some(fit) => fit.height(layout.lines()).max(72.),
-            None => 0.,
+        // What the lyrics take of the stage when they have all of their room.
+        // With none on screen it is what the last ones took: the room is kept
+        // while the next song's are looked for.
+        let lyric_height = if beside {
+            lyric_room.1
+        } else {
+            let (furigana, under) = self.visual_lyrics_were;
+            let kept = fit.unwrap_or_else(|| LyricFit::new(layout.lines(), false, lyric_room, furigana, under));
+            kept.height(layout.lines()).max(72.)
         };
         // The lyrics are only made further down, once it is known what room the
         // drawing spares them.
         let fit = fit.filter(|_| matches!(self.lyrics, Lyrics::Ready(_)));
-        let (taken_w, taken_h) = match fit {
-            Some(_) if beside => (lyric_room.0 + 48., 0.),
-            Some(_) => (0., lyric_height + 16.),
-            None => (0., 0.),
-        };
-        let (w, h) = ((stage - taken_w - 96.).max(120.), (middle - taken_h - 64.).max(120.));
+        let (taken_w, taken_h) = if beside { (lyric_room.0 + 48., 0.) } else { (0., lyric_height + 16.) };
+        // The drawing has what the lyrics leave, and all of it when the song
+        // has none: on its way from the one to the other as they come and go.
+        let made = self.visual_lyric_room.share();
+        use crate::visualizer::DrawingRoom;
+        let with_lyrics =
+            DrawingRoom::new((stage - taken_w - 96., middle - taken_h - 64.), self.visual_ring_at);
+        let alone = DrawingRoom::new((stage - 96., middle - 64.), self.visual_ring_alone);
+        let room = alone.towards(with_lyrics, made);
+        let (w, h) = (room.width, room.height);
         let drawing = Drawing {
             style,
             levels,
@@ -6953,14 +6993,15 @@ impl Shell {
         };
         let ring = is_ring(style);
         // A ring fills a square, which can stand anywhere along the width.
-        let square = w.min(h);
+        let (square, ring_left) = (room.square, room.ring_left);
         let radius = square * drawing.cover_radius();
         // What is left of the width beside the ring, on the side the lyrics
         // are on, is theirs to use: long lines need not wrap next to a gap.
-        let ring_left = (w - square) / 2. * (1. + self.visual_ring_at);
+        // They are set for the drawing as it stands once it has made their
+        // room, so that they do not move while it gets there.
         let spare = match layout.lyrics {
-            LyricPlace::Right if ring => w - square - ring_left,
-            LyricPlace::Left if ring => ring_left,
+            LyricPlace::Right if ring => with_lyrics.width - with_lyrics.square - with_lyrics.ring_left,
+            LyricPlace::Left if ring => with_lyrics.ring_left,
             _ => 0.,
         };
         let lyrics =
@@ -6998,17 +7039,34 @@ impl Shell {
 
         let drawing = div().relative().flex_none().w(px(w)).h(px(h)).child(drawing);
         let drawing = div().flex_none().px_12().pt_12().pb_4().child(drawing);
-        let lyrics = lyrics.map(|lyrics| match layout.lyrics {
-            LyricPlace::Left => div().flex_none().w(px(taken_w)).pl_12().pt_12().pb_4().child(lyrics),
-            LyricPlace::Right => div().flex_none().w(px(taken_w)).pr_12().pt_12().pb_4().child(lyrics),
-            LyricPlace::Above => div().flex_none().w_full().px_12().pt_4().child(lyrics),
-            LyricPlace::Below => div().flex_none().w_full().px_12().pb_4().child(lyrics),
+        // The lyrics stand where they will once the drawing has made all of
+        // their room, held to the stage's edge on their side, and come up over
+        // the later part of its way there.
+        let lyrics = lyrics.map(|lyrics| {
+            let held = div().absolute().opacity(((made - 0.4) / 0.6).clamp(0., 1.));
+            match layout.lyrics {
+                LyricPlace::Left => held.top_0().left_0().w(px(taken_w)).pl_12().pt_12().pb_4(),
+                LyricPlace::Right => held.top_0().right_0().w(px(taken_w)).pr_12().pt_12().pb_4(),
+                LyricPlace::Above => held.top_0().left_0().right_0().px_12().pt_4(),
+                LyricPlace::Below => held.bottom_0().left_0().right_0().px_12().pb_4(),
+            }
+            .child(lyrics)
         });
-        let body = div().flex().flex_1().min_h_0().overflow_hidden().map(|d| match layout.lyrics {
-            LyricPlace::Left => d.flex_row().children(lyrics).child(drawing),
-            LyricPlace::Right => d.flex_row().child(drawing).children(lyrics),
-            LyricPlace::Above => d.flex_col().children(lyrics).child(drawing),
-            LyricPlace::Below => d.flex_col().child(drawing).children(lyrics),
+        // Their room on the stage: as much of it as the drawing has made.
+        let lyrics = div()
+            .relative()
+            .flex_none()
+            .map(|d| if beside { d.w(px(taken_w * made)) } else { d.w_full().h(px(taken_h * made)) })
+            .children(lyrics);
+        // The lyrics come first on every side, to be drawn first: on its way
+        // the drawing then passes over them, not under.
+        let body = div().flex().flex_1().min_h_0().overflow_hidden().child(lyrics).child(drawing).map(|d| {
+            match layout.lyrics {
+                LyricPlace::Left => d.flex_row(),
+                LyricPlace::Right => d.flex_row_reverse().justify_start(),
+                LyricPlace::Above => d.flex_col(),
+                LyricPlace::Below => d.flex_col_reverse().justify_start(),
+            }
         });
         let panel = options.then(|| self.visual_options_panel(p, cx));
 
@@ -10354,7 +10412,8 @@ impl Render for Shell {
             }
             self.renew_backdrop(window, cx);
             // The ring and the lyric lines glide to their places.
-            let place = across(self.settings.visual_layout.ring);
+            let layout = self.settings.visual_layout;
+            let place = across(layout.ring);
             self.visual_ring_at = crate::visualizer::glide(self.visual_ring_at, place, seconds, 9., 9.);
             let sung = match &self.lyrics {
                 Lyrics::Ready(lines) if lines.iter().any(|line| line.at.is_some()) => {
@@ -10366,7 +10425,41 @@ impl Render for Shell {
                 Some(at) => crate::visualizer::glide(at, line, seconds, 8., 3.5),
                 None => line,
             });
-            if self.visual_ring_at != place || self.visual_lyric_at != sung {
+            // The drawing makes room for the lyrics only while there are some
+            // to show, and takes it back for a song without. Whether a song
+            // has any is not known while they are looked for.
+            let lyrics = match &self.lyrics {
+                _ if !self.settings.visual_lyrics => Some(false),
+                Lyrics::Unloaded | Lyrics::Loading => None,
+                _ => Some(sung.is_some()),
+            };
+            if sung.is_some() {
+                self.visual_lyrics_were = self.visual_lyric_kind();
+            }
+            // Where the ring stands without lyrics. Set to have them beside
+            // it and with none to show, it has nothing to keep to its side
+            // for and takes the middle. With lyrics it is not seen there, and
+            // while they are looked for it stays where it is.
+            let beside = matches!(layout.lyrics, LyricPlace::Left | LyricPlace::Right);
+            let alone = match lyrics {
+                _ if !(self.settings.visual_lyrics && beside) => Some(place),
+                Some(false) => Some(0.),
+                _ => None,
+            };
+            // What the visualiser opens with is not worth a glide: the song's
+            // lyrics are mostly at hand a few frames later.
+            let at_once = now.duration_since(self.visual_opened) < Self::VISUAL_SETTLES;
+            if let Some(alone) = alone {
+                // Nor is a place the ring is not seen at, the lyrics having all of their room.
+                let unseen = self.visual_lyric_room.share() >= 1.;
+                self.visual_ring_alone = match at_once || unseen {
+                    true => alone,
+                    false => crate::visualizer::glide(self.visual_ring_alone, alone, seconds, 9., 9.),
+                };
+            }
+            let making = self.visual_lyric_room.step(lyrics, seconds, at_once);
+            let gliding = self.visual_ring_at != place || alone.is_some_and(|alone| self.visual_ring_alone != alone);
+            if gliding || making || self.visual_lyric_at != sung {
                 window.request_animation_frame();
             }
             if !self.playing && self.levels.iter().chain(&self.wave).any(|l| l.abs() > 0.0005) {

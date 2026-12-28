@@ -539,6 +539,75 @@ pub fn glide(at: f32, target: f32, seconds: f32, speed: f32, jump: f32) -> f32 {
     at + left * (1. - (-seconds.clamp(0., 0.1) * speed).exp())
 }
 
+/// What the drawing has of the visualiser's stage: a box, and in it the
+/// square that a ring fills.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct DrawingRoom {
+    pub width: f32,
+    pub height: f32,
+    /// The side of the ring's square, and where it begins from the box's left.
+    pub square: f32,
+    pub ring_left: f32,
+}
+
+impl DrawingRoom {
+    /// A box of `(width, height)`, never too small to draw in, with the ring
+    /// `ring_at` along it: -1.0 at its left end, 1.0 at its right.
+    pub fn new((width, height): (f32, f32), ring_at: f32) -> Self {
+        let (width, height) = (width.max(120.), height.max(120.));
+        let square = width.min(height);
+        Self { width, height, square, ring_left: (width - square) / 2. * (1. + ring_at) }
+    }
+
+    /// The box `share` of the way from this one to `other`: exactly this one
+    /// at 0.0 and exactly the other at 1.0.
+    pub fn towards(self, other: Self, share: f32) -> Self {
+        // What is the same in both stays so all the way, to the last bit.
+        let between = |from: f32, to: f32| if share >= 1. { to } else { from + (to - from) * share };
+        Self {
+            width: between(self.width, other.width),
+            height: between(self.height, other.height),
+            square: between(self.square, other.square),
+            ring_left: between(self.ring_left, other.ring_left),
+        }
+    }
+}
+
+/// How much of their room the visualiser's lyrics have: all of it while a
+/// song with lyrics plays and none while one without does, when the drawing
+/// has it instead. It opens and closes over a moment rather than at once.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct LyricRoom {
+    /// How far open it is, 0.0 to 1.0, at an even pace.
+    open: f32,
+    /// Whether it is opening, or open; closing or closed otherwise.
+    wanted: bool,
+}
+
+impl LyricRoom {
+    /// How long opening or closing takes.
+    const SECONDS: f32 = 0.6;
+
+    /// A frame of `seconds` on. `lyrics` tells whether the song has lyrics to
+    /// show, and is `None` while that is still being found out: nothing
+    /// changes until it is known, or the drawing would give the room up at
+    /// every new song and take it back a moment later. `at_once` skips the
+    /// way there. Returns whether it is still on its way.
+    pub fn step(&mut self, lyrics: Option<bool>, seconds: f32, at_once: bool) -> bool {
+        self.wanted = lyrics.unwrap_or(self.wanted);
+        let to = if self.wanted { 1. } else { 0. };
+        let pace = if at_once { 1. } else { seconds.clamp(0., 0.1) / Self::SECONDS };
+        self.open = if to > self.open { (self.open + pace).min(to) } else { (self.open - pace).max(to) };
+        self.open != to
+    }
+
+    /// The share of their room the lyrics have, 0.0 to 1.0: it sets off and
+    /// arrives slowly, and is quickest half-way.
+    pub fn share(&self) -> f32 {
+        self.open * self.open * (3. - 2. * self.open)
+    }
+}
+
 /// The waveform an oscilloscope would show, for tests: one steady layer.
 #[cfg(test)]
 pub fn scope(samples: &[f32], points: usize) -> Vec<f32> {
@@ -778,6 +847,83 @@ mod tests {
             }
             last = Some(rows);
         }
+    }
+
+    #[test]
+    fn a_ring_with_no_lyrics_beside_it_stands_in_the_middle() {
+        // A 2560 by 1440 screen: the stage inside its margins is 2464 by 1124,
+        // and lyrics beside the drawing take 960 of the width.
+        let with = DrawingRoom::new((2464. - 960., 1124.), -1.);
+        assert_eq!(with, DrawingRoom { width: 1504., height: 1124., square: 1124., ring_left: 0. });
+        assert_eq!(DrawingRoom::new((1504., 1124.), 1.).ring_left, 380.);
+        // Without them the drawing has the whole width, and the ring its middle.
+        let without = DrawingRoom::new((2464., 1124.), 0.);
+        assert_eq!((without.width, without.ring_left), (2464., 670.));
+        assert_eq!(without.ring_left + without.square / 2., 2464. / 2.);
+        // On the way from one to the other it is exactly each at its end, and
+        // never further than either between them.
+        assert_eq!(without.towards(with, 0.), without);
+        assert_eq!(without.towards(with, 1.), with);
+        let mut last = without;
+        for step in 1..=100 {
+            let now = without.towards(with, step as f32 / 100.);
+            assert!(now.width < last.width && now.ring_left < last.ring_left, "{now:?} after {last:?}");
+            assert_eq!((now.height, now.square), (1124., 1124.));
+            last = now;
+        }
+        // A narrow room: the ring is as wide as the room and has no say in where it stands.
+        assert_eq!(DrawingRoom::new((442., 620.), -1.), DrawingRoom { width: 442., height: 620., square: 442., ring_left: 0. });
+        // Never too small to draw in.
+        assert_eq!(DrawingRoom::new((40., -20.), 0.), DrawingRoom { width: 120., height: 120., square: 120., ring_left: 0. });
+    }
+
+    #[test]
+    fn the_lyrics_room_waits_for_the_answer_and_then_moves_gently() {
+        let frame = 1. / 60.;
+        let mut room = LyricRoom::default();
+        assert_eq!(room.share(), 0., "none before a song is known to have lyrics");
+        // The song has lyrics: the room opens, without a jump and without overshooting.
+        let mut last = 0.;
+        let mut frames = 0;
+        while room.step(Some(true), frame, false) {
+            assert!(room.share() >= last && room.share() - last < 0.05, "{} after {last}", room.share());
+            last = room.share();
+            frames += 1;
+        }
+        assert_eq!(room.share(), 1.);
+        assert!((20..=60).contains(&frames), "{frames} frames: seen, and over within a second");
+        // The next song's lyrics are still looked for: nothing moves meanwhile.
+        for _ in 0..600 {
+            assert!(!room.step(None, frame, false));
+            assert_eq!(room.share(), 1.);
+        }
+        // It has none: the room closes again, as gently.
+        let mut last = 1.;
+        while room.step(Some(false), frame, false) {
+            assert!(room.share() <= last && last - room.share() < 0.05);
+            last = room.share();
+        }
+        assert_eq!(room.share(), 0.);
+        // Half-way there the answer changes: it turns round from where it is.
+        for _ in 0..15 {
+            room.step(Some(true), frame, false);
+        }
+        let turned = room.share();
+        assert!(turned > 0.1 && turned < 0.9, "{turned}");
+        room.step(Some(false), frame, false);
+        assert!(room.share() < turned && turned - room.share() < 0.05);
+        // And an unknown answer keeps it on the way it was going.
+        while room.step(None, frame, false) {}
+        assert_eq!(room.share(), 0.);
+        // A long frame is no reason for a jump.
+        room.step(Some(true), 5., false);
+        assert!(room.share() < 0.1, "{}", room.share());
+        // Right after the visualiser opens there is nothing to move from.
+        let mut opened = LyricRoom::default();
+        assert!(!opened.step(Some(true), frame, true));
+        assert_eq!(opened.share(), 1.);
+        assert!(!opened.step(None, frame, true));
+        assert_eq!(opened.share(), 1.);
     }
 
     #[test]
