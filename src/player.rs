@@ -179,9 +179,10 @@ struct Dsp<S> {
     shared: Arc<Shared>,
     /// This track's own gain (volume levelling), as it is asked for.
     gain: Arc<Gain>,
-    /// What was last asked for, and as a multiplier where the gain is heading,
-    /// where it is, and how far it moves each frame.
-    asked: f32,
+    /// What was last asked for (`None` until the first frame), and as a
+    /// multiplier where the gain is heading, where it is, and how far it moves
+    /// each frame.
+    asked: Option<f32>,
     goal: f32,
     level: f32,
     step: f32,
@@ -198,15 +199,13 @@ struct Dsp<S> {
 
 impl<S: rodio::Source> Dsp<S> {
     fn new(source: S, shared: Arc<Shared>, gain: Arc<Gain>) -> Self {
-        // The song starts at its gain; only later changes glide.
-        let asked = gain.db();
         Self {
             source,
             shared,
             gain,
-            asked,
-            goal: db(asked),
-            level: db(asked),
+            asked: None,
+            goal: 1.,
+            level: 1.,
             step: 0.,
             // Guaranteed to differ, so the first frame loads the effects.
             seen: u64::MAX,
@@ -259,10 +258,14 @@ impl<S: rodio::Source> Dsp<S> {
         }
 
         let asked = self.gain.db();
-        if asked != self.asked {
-            self.asked = asked;
+        if self.asked != Some(asked) {
             self.goal = db(asked);
+            if self.asked.is_none() {
+                // The song starts at its gain; only later changes glide.
+                self.level = self.goal;
+            }
             self.step = (self.goal - self.level) / (GAIN_GLIDE * rate as f32);
+            self.asked = Some(asked);
         }
         if self.level != self.goal {
             let next = self.level + self.step;
@@ -1177,6 +1180,16 @@ mod tests {
         assert!((last - 0.1).abs() < 0.005, "{last}");
         let step = out.windows(2).fold(0f32, |m, w| m.max((w[1] - w[0]).abs()));
         assert!(step < 0.04, "{step}");
+    }
+
+    #[test]
+    fn a_song_starts_at_the_gain_set_before_its_first_frame() {
+        let handle = gain(0.);
+        let dsp = Dsp::new(tone(1000., 1), Arc::default(), handle.clone());
+        // As when a setting is changed while the song is lined up.
+        handle.set(-6.02);
+        let loudest = dsp.take(200).fold(0f32, |m, v| m.max(v.abs()));
+        assert!((loudest - 0.1).abs() < 0.005, "{loudest}");
     }
 
     #[test]
