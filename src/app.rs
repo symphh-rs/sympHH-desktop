@@ -30,6 +30,7 @@ use gpui_kit::*;
 use crate::backdrop::{self, Mood};
 use crate::dictionary::{self, Dictionary};
 use crate::drawing::{self, Motion};
+use crate::covers::Covers;
 use crate::config::{self, Across, Collections, LyricPlace, Levelling, LyricsChoice, Playlist, Repeat, ColorStyle, LyricsSize, PlayerLayout, PlayerPanel, VisualLayout, Visualizer, Settings, SourceConfig, SourceKind, ThemeChoice};
 use crate::library::{Library, LyricLine, Locator, SourceArtist, Track, TrackKey, current_lyric, format_time, hue_of, lyric_move, next_lyric_at, parse_lyrics};
 use crate::media::{self, Media};
@@ -1098,6 +1099,8 @@ pub struct Shell {
     rail_pane: Entity<Pane>,
     page_pane: Entity<Pane>,
     side_pane: Entity<Pane>,
+    /// The covers and artists' pictures in memory, of which only so many are kept.
+    covers: Entity<Covers>,
     /// Where the now-playing page's seek bar was last painted.
     page_seek_bounds: Rc<Cell<Bounds<Pixels>>>,
     /// The same, for the seek bar in the bottom bar.
@@ -1383,6 +1386,7 @@ impl Shell {
             rail_pane: Pane::new(Part::Rail, cx),
             page_pane: Pane::new(Part::Page, cx),
             side_pane: Pane::new(Part::Side, cx),
+            covers: cx.new(|_| Covers::new()),
             page_seek_bounds: Rc::new(Cell::new(Bounds::default())),
             bar_seek_bounds: Rc::new(Cell::new(Bounds::default())),
             scrub: None,
@@ -9742,15 +9746,19 @@ impl Pane {
 impl Render for Pane {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let p = cx.m3();
-        let part = self.part;
-        let drawn = self.shell.update(cx, |shell, cx| match part {
-            Part::Rail => (h_flex().child(shell.nav_rail(p, cx)), None),
-            Part::Page => (v_flex().child(shell.page(p, cx)), None),
-            Part::Side => {
-                if shell.settings.player_panel == PlayerPanel::Lyrics {
-                    shell.follow_lyrics(window);
+        let (part, me) = (self.part, cx.entity_id());
+        let drawn = self.shell.update(cx, |shell, cx| {
+            // The covers this part showed until now may go, unless it shows them again.
+            shell.covers.update(cx, |covers, _| covers.redrawn(me));
+            match part {
+                Part::Rail => (h_flex().child(shell.nav_rail(p, cx)), None),
+                Part::Page => (v_flex().child(shell.page(p, cx)), None),
+                Part::Side => {
+                    if shell.settings.player_panel == PlayerPanel::Lyrics {
+                        shell.follow_lyrics(window);
+                    }
+                    (h_flex().children(shell.side_panel(p, cx)), shell.lyrics_wait())
                 }
-                (h_flex().children(shell.side_panel(p, cx)), shell.lyrics_wait())
             }
         });
         let Ok((content, wait)) = drawn else { return div() };
@@ -9773,6 +9781,9 @@ impl Render for Shell {
         if material::animate(cx) {
             window.request_animation_frame();
         }
+        // What is drawn here and not in a part of its own shows its covers afresh.
+        let me = cx.entity_id();
+        self.covers.update(cx, |covers, _| covers.redrawn(me));
         let p = cx.m3();
         // Rail 88 + pane margin 12 + list padding 44; each card is 184 wide with an 8 gap.
         let room = f32::from(window.viewport_size().width) - 88. - 12. - 44.;
@@ -9920,6 +9931,8 @@ impl Render for Shell {
         let (all_tracks, playlists) = (tab(View::Tracks), tab(View::Playlists));
         v_flex()
             .relative()
+            // Every cover and picture drawn in the window is kept by this, within its budget.
+            .image_cache(self.covers.clone())
             .key_context("Shell")
             .track_focus(&self.focus)
             .on_action(cx.listener(|this, _: &TogglePlay, window, cx| this.toggle_play(window, cx)))

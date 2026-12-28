@@ -7,6 +7,7 @@ mod artist;
 mod assets;
 mod backdrop;
 mod config;
+mod covers;
 mod dictionary;
 mod drawing;
 mod history;
