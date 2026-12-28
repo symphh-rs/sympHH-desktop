@@ -12,7 +12,7 @@ use std::time::Duration;
 
 use gpui_kit::assets::IconName as Lucide;
 use gpui_kit::base::ScrollBounce;
-use gpui_kit::component::button::{Button, ButtonGroup, ButtonRounded, ButtonVariants as _};
+use gpui_kit::component::button::{Button, ButtonRounded, ButtonVariants as _};
 use gpui_kit::component::checkbox::Checkbox;
 use gpui_kit::component::radio::Radio;
 use gpui_kit::component::scroll::{ScrollableElement as _, Scrollbar, ScrollbarMode};
@@ -6281,7 +6281,7 @@ impl Shell {
                 .gap_2()
                 .child(div().font_family(DISPLAY_FONT).font_weight(FontWeight::MEDIUM).text_color(p.primary).child(title))
         };
-        let named = |label: &'static str, control: ButtonGroup| {
+        let named = |label: &'static str, control: Choice| {
             v_flex()
                 .gap_1p5()
                 .child(div().text_sm().text_color(p.on_surface_variant).child(label))
@@ -8779,25 +8779,16 @@ impl Shell {
                                 }),
                             ))
                             .child(
-                                ButtonGroup::new("album-layout")
-                                    .outline()
-                                    .child(
-                                        Button::new("as-grid")
-                                            .icon(Icon::new(Lucide::LayoutGrid))
-                                            .tooltip("Grid")
-                                            .selected(grid),
-                                    )
-                                    .child(
-                                        Button::new("as-list")
-                                            .icon(Icon::new(Lucide::List))
-                                            .tooltip("List")
-                                            .selected(!grid),
-                                    )
-                                    .on_click(cx.listener(|this, picked: &Vec<usize>, _, cx| {
+                                icon_choice(
+                                    "album-layout",
+                                    &[(Lucide::LayoutGrid, "Grid"), (Lucide::List, "List")],
+                                    if grid { 0 } else { 1 },
+                                    cx.listener(|this, picked: &Vec<usize>, _, cx| {
                                         this.settings.albums_grid = picked.first() != Some(&1);
                                         this.save_settings();
                                         cx.notify();
-                                    })),
+                                    }),
+                                ),
                             ),
                     ),
             )
@@ -10482,44 +10473,108 @@ fn scrolling_list(list: UniformList, handle: &UniformListScrollHandle) -> Div {
         .child(Scrollbar::vertical(handle))
 }
 
-/// M3 segmented buttons: one choice out of a few.
+/// One choice out of a few, as a rounded track with a pill for each: the
+/// chosen one filled, the others plain. The same look as the switcher of the
+/// now-playing page, with words where that one has icons.
+#[derive(IntoElement)]
+struct Choice {
+    id: &'static str,
+    labels: Vec<&'static str>,
+    /// An icon for each, to show in place of its name, which is then the
+    /// tooltip. Empty: the names are shown.
+    icons: Vec<Lucide>,
+    chosen: Option<usize>,
+    usable: bool,
+    /// The pills share the track's width evenly, where it is given more
+    /// than it needs.
+    even: bool,
+    on_pick: Rc<dyn Fn(&Vec<usize>, &mut Window, &mut App)>,
+    style: StyleRefinement,
+}
+
+impl Styled for Choice {
+    fn style(&mut self) -> &mut StyleRefinement {
+        &mut self.style
+    }
+}
+
+impl RenderOnce for Choice {
+    fn render(self, _: &mut Window, cx: &mut App) -> impl IntoElement {
+        let p = cx.m3();
+        let pills = self.labels.iter().enumerate().map(|(n, label)| {
+            let pill = Button::new((self.id, n)).rounded(ButtonRounded::Size(px(18.))).h(px(36.)).disabled(!self.usable);
+            let pill = match self.icons.get(n) {
+                Some(icon) => pill.w(px(44.)).icon(Icon::new(*icon)).tooltip(*label),
+                None => pill.px_3().label(*label),
+            };
+            let pill = if self.chosen == Some(n) { pill.primary() } else { pill.ghost() };
+            let on_pick = self.on_pick.clone();
+            pill.when(self.even, |pill| pill.flex_1()).on_click(move |_, window, cx| on_pick(&vec![n], window, cx))
+        });
+        let mut track = h_flex().flex_none().p_1().gap_0p5().rounded(px(22.)).bg(p.surface_container_high).children(pills);
+        track.style().refine(&self.style);
+        track
+    }
+}
+
+/// One choice out of a few, by its place among `labels`.
 fn segmented(
     id: &'static str,
     labels: &[&'static str],
     selected: usize,
     on_pick: impl Fn(&Vec<usize>, &mut Window, &mut App) + 'static,
-) -> ButtonGroup {
-    ButtonGroup::new(id)
-        .outline()
-        .children(
-            labels.iter().enumerate().map(|(i, label)| Button::new(*label).label(*label).selected(i == selected)),
-        )
-        .on_click(on_pick)
+) -> Choice {
+    Choice {
+        id,
+        labels: labels.to_vec(),
+        icons: Vec::new(),
+        chosen: Some(selected),
+        usable: true,
+        even: false,
+        on_pick: Rc::new(on_pick),
+        style: StyleRefinement::default(),
+    }
 }
 
-/// Segmented buttons that pick one of `options`, each a value and its name.
+/// One choice out of a few that are told apart by an icon, by its place
+/// among `options`. Each has its name as a tooltip.
+fn icon_choice(
+    id: &'static str,
+    options: &[(Lucide, &'static str)],
+    selected: usize,
+    on_pick: impl Fn(&Vec<usize>, &mut Window, &mut App) + 'static,
+) -> Choice {
+    Choice {
+        icons: options.iter().map(|(icon, _)| *icon).collect(),
+        ..segmented(id, &options.iter().map(|(_, name)| *name).collect::<Vec<_>>(), selected, on_pick)
+    }
+}
+
+/// One of `options`, each a value and its name.
 fn choices<T: Copy + PartialEq + 'static>(
     id: &'static str,
     options: &[(T, &'static str)],
     selected: T,
     usable: bool,
     on_pick: impl Fn(&T, &mut Window, &mut App) + 'static,
-) -> ButtonGroup {
+) -> Choice {
     let values: Vec<T> = options.iter().map(|(value, _)| *value).collect();
-    ButtonGroup::new(id)
-        .outline()
-        .disabled(!usable)
-        // Of equal width where the group is given more room than it needs.
-        .children(options.iter().map(|(value, label)| {
-            Button::new(*label).label(*label).flex_1().selected(*value == selected)
-        }))
-        .on_click(move |picked: &Vec<usize>, window, cx| {
+    Choice {
+        id,
+        labels: options.iter().map(|(_, label)| *label).collect(),
+        icons: Vec::new(),
+        chosen: values.iter().position(|value| *value == selected),
+        usable,
+        // Of equal width where the track is given more room than it needs.
+        even: true,
+        on_pick: Rc::new(move |picked: &Vec<usize>, window: &mut Window, cx: &mut App| {
             if let Some(value) = picked.first().and_then(|&n| values.get(n)) {
                 on_pick(value, window, cx);
             }
-        })
+        }),
+        style: StyleRefinement::default(),
+    }
 }
-
 
 /// M3 filter chip.
 fn filter_chip(id: impl Into<ElementId>, label: String, selected: bool, p: Palette) -> Stateful<Div> {
