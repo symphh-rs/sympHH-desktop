@@ -17,6 +17,8 @@ use std::time::{Duration, Instant};
 use anyhow::{Context as _, Result, anyhow};
 use serde::{Deserialize, Serialize};
 
+use crate::resample::Resampling;
+
 /// Centre frequencies of the equaliser's ten bands, an octave apart.
 pub const EQ_BANDS: [f32; 10] = [31., 62., 125., 250., 500., 1000., 2000., 4000., 8000., 16000.];
 /// How far a band (or the pre-amp) can be raised or cut, in decibels.
@@ -49,11 +51,13 @@ pub struct Effects {
     pub balance: f32,
     /// Play both channels as their average.
     pub mono: bool,
+    /// How songs at another rate than the output's are converted.
+    pub resampling: Resampling,
 }
 
 impl Default for Effects {
     fn default() -> Self {
-        Self { eq_on: false, eq: [0.; 10], preamp: 0., balance: 0., mono: false }
+        Self { eq_on: false, eq: [0.; 10], preamp: 0., balance: 0., mono: false, resampling: Resampling::default() }
     }
 }
 
@@ -93,9 +97,30 @@ impl Biquad {
 
 /// The effects every playing source reads, with a counter that says when they changed.
 #[derive(Default)]
-struct Shared {
+pub(crate) struct Shared {
     effects: Mutex<Effects>,
     version: AtomicU64,
+}
+
+impl Shared {
+    pub(crate) fn set(&self, effects: &Effects) {
+        if let Ok(mut current) = self.effects.lock() {
+            *current = Effects { resampling: effects.resampling.tidied(), ..effects.clone() };
+        }
+        self.version.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// The effects, when they have changed since `seen` and are not being
+    /// written just now. Never waits, so the audio thread can ask.
+    pub(crate) fn newer(&self, seen: &mut u64) -> Option<Effects> {
+        let version = self.version.load(Ordering::Relaxed);
+        if version == *seen {
+            return None;
+        }
+        let effects = self.effects.try_lock().ok()?.clone();
+        *seen = version;
+        Some(effects)
+    }
 }
 
 /// A deck's fade: the level it is heading for (0.0..=1.0) and how many
@@ -185,14 +210,10 @@ impl<S: rodio::Source> Dsp<S> {
         self.given = 0;
 
         // Pick up changed settings; never wait for the UI thread to finish writing them.
-        let version = self.shared.version.load(Ordering::Relaxed);
         let mut rebuild = (channels, rate) != self.layout;
-        if version != self.seen {
-            if let Ok(effects) = self.shared.effects.try_lock() {
-                rebuild |= effects.eq_on != self.effects.eq_on || effects.eq != self.effects.eq;
-                self.effects = effects.clone();
-                self.seen = version;
-            }
+        if let Some(effects) = self.shared.newer(&mut self.seen) {
+            rebuild |= effects.eq_on != self.effects.eq_on || effects.eq != self.effects.eq;
+            self.effects = effects;
         }
         if rebuild {
             self.layout = (channels, rate);
@@ -493,10 +514,7 @@ impl Player {
 
     /// Change what the processing stage does. Takes effect within a frame.
     pub fn set_effects(&self, effects: &Effects) {
-        if let Ok(mut current) = self.shared.effects.lock() {
-            *current = effects.clone();
-        }
-        self.shared.version.fetch_add(1, Ordering::Relaxed);
+        self.shared.set(effects);
     }
 
     /// The latest mono audio and its sample rate, for the visualiser.

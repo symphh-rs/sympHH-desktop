@@ -20,6 +20,9 @@ mod material;
 mod media;
 mod now_playing;
 mod player;
+// The player's chain uses it from a later task (Task 3).
+#[allow(dead_code)]
+mod resample;
 mod romanize;
 mod scrobble;
 mod scroll;
