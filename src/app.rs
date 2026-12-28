@@ -1026,6 +1026,8 @@ pub struct Shell {
     settings_tab: usize,
     /// How wide a card of the Albums grid is, so that `columns` of them fill a row.
     card: f32,
+    /// How wide Home's column of sections is, from the window width.
+    home_room: f32,
     /// Smoothed loudness per frequency band, and the latest waveform, for the visualiser.
     levels: Vec<f32>,
     /// The Wave style's layers, one after another, eased from frame to frame.
@@ -1353,6 +1355,7 @@ impl Shell {
             home_rows: crate::home::Section::ALL.iter().map(|section| (*section, ScrollHandle::new())).collect(),
             settings_tab: 0,
             card: 184.,
+            home_room: crate::home::room(960.),
             levels: vec![0.; 48],
             wave: vec![0.; WAVE_POINTS * WAVE_LAYERS.len()],
             wave_peaks: [0.; WAVE_LAYERS.len()],
@@ -7190,7 +7193,9 @@ impl Shell {
                             .justify_between()
                             .items_center()
                             .gap_4()
-                            .child(div().text_sm().text_color(p.on_surface_variant).child(
+                            // Free to wrap: a line of words is otherwise as wide as
+                            // its words, and pushes Reset out of a narrow card.
+                            .child(div().flex_1().min_w_0().text_sm().text_color(p.on_surface_variant).child(
                                 "What the Home page shows, and in what order. A section with nothing to show yet \
                                  is left out of the page until it has something.",
                             ))
@@ -7639,18 +7644,27 @@ impl Shell {
             .filter(|(_, on)| *on)
             .filter_map(|(section, _)| self.home_section(section, p, cx))
             .collect();
+        // A column no wider than `home::WIDEST`, in the middle of a page wider
+        // than that: stretched over it, the hero and the tiles are mostly empty.
         scroll_page("home", &self.page_scroll)
             .child(
-                v_flex().gap_1().child(headline("Home")).child(
-                    div().text_sm().text_color(p.on_surface_variant).child(format!(
-                        "{} · {} · {}",
-                        plural(self.enabled_sources().count(), "source"),
-                        plural(lib.shown_albums, "album"),
-                        plural(lib.shown_tracks, "track"),
-                    )),
-                ),
+                v_flex()
+                    .w_full()
+                    .max_w(px(crate::home::WIDEST))
+                    .mx_auto()
+                    .gap_8()
+                    .child(
+                        v_flex().gap_1().child(headline("Home")).child(
+                            div().text_sm().text_color(p.on_surface_variant).child(format!(
+                                "{} · {} · {}",
+                                plural(self.enabled_sources().count(), "source"),
+                                plural(lib.shown_albums, "album"),
+                                plural(lib.shown_tracks, "track"),
+                            )),
+                        ),
+                    )
+                    .children(parts),
             )
-            .children(parts)
             .into_any_element()
     }
 
@@ -7770,14 +7784,20 @@ impl Shell {
         Some(match section {
             Section::Featured => self.home_banner_part(self.featured()?, p, cx),
             Section::JumpBackIn => {
-                let albums = home::recent_albums(lib, &self.history, 6);
+                // As many tiles to a row as fit, each as wide as fills it, in
+                // whole rows: three stretched over a wide window were mostly
+                // empty, and tiles of one fixed width left a gap or one alone.
+                let (in_a_row, wide) = home::tiles_in_a_row(self.home_room);
+                let mut albums = home::recent_albums(lib, &self.history, 2 * in_a_row);
+                albums.truncate(home::whole_rows(albums.len(), in_a_row));
                 if albums.is_empty() {
                     return None;
                 }
-                // Tiles of one width, as many to a row as fit: stretched over
-                // a wide window, two of them were mostly empty.
-                let tiles: Vec<AnyElement> = albums.into_iter().map(|album| self.album_tile(album, p, cx)).collect();
-                section_named(section.name(), h_flex().flex_wrap().gap_2().children(tiles)).into_any_element()
+                let rows: Vec<Div> = albums
+                    .chunks(in_a_row)
+                    .map(|row| h_flex().gap(px(home::TILE_GAP)).children(row.iter().map(|&album| self.album_tile(album, wide, p, cx))))
+                    .collect();
+                section_named(section.name(), v_flex().gap(px(home::TILE_GAP)).children(rows)).into_any_element()
             }
             Section::RecentlyAdded => {
                 let cards = lib.recent_albums.iter().take(12).map(|&album| self.album_card(album, p, cx)).collect();
@@ -8042,13 +8062,13 @@ impl Shell {
     }
 
     /// An album as a small tile: its cover and its name, to go on with.
-    fn album_tile(&self, index: usize, p: Palette, cx: &mut Context<Self>) -> AnyElement {
+    fn album_tile(&self, index: usize, wide: f32, p: Palette, cx: &mut Context<Self>) -> AnyElement {
         let album = &self.library.albums[index];
         let view = View::Album { artist: album.artist.clone(), title: album.title.clone() };
         let tile = h_flex()
             .id(("album-tile", index))
             .flex_none()
-            .w(px(256.))
+            .w(px(wide))
             .h(px(56.))
             .pr_3()
             .gap_3()
@@ -9836,9 +9856,10 @@ impl Render for Shell {
             window.request_animation_frame();
         }
         let p = cx.m3();
-        // Rail 88 + pane margin 12 + list padding 44 leave this for the grid of albums.
-        let room = f32::from(window.viewport_size().width) - 88. - 12. - 44.;
-        (self.columns, self.card) = album_grid(room);
+        let wide = f32::from(window.viewport_size().width);
+        // Rail 88 + pane margin 12 + the page's padding 4 + the list's 44 leave this for the grid of albums.
+        (self.columns, self.card) = album_grid(wide - 88. - 12. - 4. - 44.);
+        self.home_room = crate::home::room(wide);
         // The now-playing page has its own controls, so the bottom bar steps aside for it.
         let immersive = self.view == View::Player
             && self.current().is_some()
@@ -11025,6 +11046,12 @@ mod tests {
             assert!(marked(name), "{name} has a mark of its own");
         }
         assert_eq!(all.iter().filter(|credit| credit.picture.is_some()).count(), 19);
+        // A symbol is bundled too: one that is not draws as nothing.
+        for credit in &all {
+            let symbol = credit.icon.path();
+            let bundled = crate::assets::AppAssets.load(&symbol).ok().flatten().is_some();
+            assert!(bundled, "{}: {symbol} is not bundled", credit.name);
+        }
         // Each is told apart by its icon within its act, as far as that goes.
         let icons = |act: &[Credit]| act.iter().map(|credit| format!("{:?}", credit.icon)).collect::<HashSet<_>>().len();
         assert_eq!((icons(&ABOUT_SERVICES), icons(&ABOUT_BUILT_WITH), icons(&ABOUT_INSPIRED_BY)), (6, 15, 7));
