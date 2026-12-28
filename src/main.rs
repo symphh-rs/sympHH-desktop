@@ -5,6 +5,9 @@
 mod app;
 mod artist;
 mod assets;
+// Task 7, the Audio info panel, uses it.
+#[allow(dead_code)]
+mod audio_info;
 mod backdrop;
 mod config;
 mod covers;
