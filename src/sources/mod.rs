@@ -25,6 +25,23 @@ pub enum ServerKind {
     Jellyfin,
 }
 
+/// What a track's server is told about its playing here.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum PlayReport {
+    /// It has started, `at` seconds in.
+    Started { at: u32 },
+    /// It was paused, or goes on after a pause.
+    Paused { at: u32, paused: bool },
+    /// Nothing has changed: it still plays, or is still paused. Said now and
+    /// then, for servers that take silence to mean it is over.
+    Still { at: u32, paused: bool },
+    /// It has been listened to for long enough to count as played. `started`
+    /// is when the listening began, in milliseconds since 1970.
+    Played { started: u64 },
+    /// It is over, `at` seconds in: it ended, or something else was put on.
+    Stopped { at: u32 },
+}
+
 /// Check the address and sign-in. Returns the source to save and its secret.
 /// The password is used once here and never stored.
 pub fn connect(kind: ServerKind, id: &str, url: &str, username: &str, password: &str) -> Result<(SourceKind, String)> {
@@ -120,6 +137,20 @@ pub fn download(source: &SourceConfig, locator: &Locator) -> Result<Vec<u8>> {
             jellyfin::Client::for_source(&source.id, url, user_id)?.download(id)
         }
         _ => bail!("This track does not belong to its source any more. Rescan the source."),
+    }
+}
+
+/// Tell a track's server how the track is playing here. A file on this
+/// computer has no server, and nothing is done for it.
+pub fn report(source: &SourceConfig, locator: &Locator, what: PlayReport) -> Result<()> {
+    match (&source.kind, locator) {
+        (SourceKind::Subsonic { url, username }, Locator::Subsonic(id)) => {
+            subsonic::Client::for_source(&source.id, url, username)?.report(id, what)
+        }
+        (SourceKind::Jellyfin { url, user_id, .. }, Locator::Jellyfin(id)) => {
+            jellyfin::Client::for_source(&source.id, url, user_id)?.report(id, what)
+        }
+        _ => Ok(()),
     }
 }
 
@@ -684,6 +715,71 @@ pub(crate) fn tiny_picture() -> Vec<u8> {
     let pixel = image::RgbImage::new(1, 1);
     pixel.write_to(&mut std::io::Cursor::new(&mut bytes), image::ImageFormat::Png).unwrap();
     bytes
+}
+
+/// A stand-in server on this machine, for tests. It gives every request the
+/// same answer and keeps what it was sent: each request whole, head and body.
+#[cfg(test)]
+pub(crate) struct StandIn {
+    pub base: String,
+    asked: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+}
+
+#[cfg(test)]
+impl StandIn {
+    /// `answer` is the whole reply, from its status line on.
+    pub fn start(answer: String) -> Self {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let asked = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let kept = asked.clone();
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(mut stream) = stream else { continue };
+                let mut request = Vec::new();
+                let mut buffer = [0u8; 4096];
+                // The head, then as much of a body as the head says follows.
+                loop {
+                    let text = String::from_utf8_lossy(&request);
+                    if let Some(head) = text.find("\r\n\r\n") {
+                        let length = text[..head]
+                            .lines()
+                            .find_map(|line| line.to_ascii_lowercase().strip_prefix("content-length:")?.trim().parse().ok())
+                            .unwrap_or(0usize);
+                        if request.len() >= head + 4 + length {
+                            break;
+                        }
+                    }
+                    match stream.read(&mut buffer) {
+                        Ok(0) | Err(_) => break,
+                        Ok(read) => request.extend_from_slice(&buffer[..read]),
+                    }
+                }
+                kept.lock().unwrap().push(String::from_utf8_lossy(&request).into_owned());
+                let _ = stream.write_all(answer.as_bytes());
+            }
+        });
+        Self { base, asked }
+    }
+
+    /// A reply of JSON, as a Subsonic server gives.
+    pub fn json(body: &str) -> String {
+        format!(
+            "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+            body.len()
+        )
+    }
+
+    /// The requests so far, in the order they came.
+    pub fn asked(&self) -> Vec<String> {
+        self.asked.lock().unwrap().clone()
+    }
+
+    /// The first line of each request so far.
+    pub fn asked_for(&self) -> Vec<String> {
+        self.asked().iter().map(|request| request.lines().next().unwrap_or("").to_string()).collect()
+    }
 }
 
 #[cfg(test)]

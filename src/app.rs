@@ -35,10 +35,14 @@ use crate::library::{Library, LyricLine, Locator, SourceArtist, Track, TrackKey,
 use crate::media::{self, Media};
 use crate::material::{self, DISPLAY_FONT, Material as _, Palette, art};
 use crate::player::{Audio, EQ_BANDS, EQ_PRESETS, EQ_RANGE, Player};
+use crate::scrobble::{Listening, Reporter};
 use crate::sources::subsonic::{PlaylistInfo, ServerLibrary};
 use crate::sources::{self, ServerKind};
 
 const ROW: Pixels = px(56.);
+/// How often a Jellyfin server is told that a song is still on. It takes
+/// five minutes without a word to mean that the song is over.
+const STILL_PLAYING_EVERY: Duration = Duration::from_secs(30);
 /// Width of the navigation rail.
 const RAIL: Pixels = px(88.);
 
@@ -962,6 +966,12 @@ pub struct Shell {
     gapless_queued: bool,
     /// Seconds of crossfade the next start should use (set for automatic transitions).
     blend_next: Option<f32>,
+    /// The listening to the track that sounds, when it is a server's: what
+    /// that server is told about it comes from here.
+    listening: Option<Listening>,
+    reporter: Reporter,
+    /// When a server was last told something about the track that sounds.
+    told: std::time::Instant,
     /// Stop when the current track ends, once.
     stop_after: bool,
     /// Pause at this time, or at the end of the current track.
@@ -1205,6 +1215,9 @@ impl Shell {
             preloading: None,
             gapless_queued: false,
             blend_next: None,
+            listening: None,
+            reporter: Reporter::start(),
+            told: std::time::Instant::now(),
             stop_after: false,
             sleep_at: None,
             sleep_after_track: false,
@@ -2805,6 +2818,7 @@ impl Shell {
     }
 
     fn stop(&mut self) {
+        self.track_over();
         self.generation += 1;
         if let Some(player) = &self.player {
             player.stop();
@@ -2834,6 +2848,7 @@ impl Shell {
 
     /// Forget everything that belonged to the previous track. Leaves the sound alone.
     fn begin_track(&mut self, cx: &mut Context<Self>) {
+        self.track_over();
         self.generation += 1;
         self.loading = false;
         self.elapsed = 0;
@@ -2851,6 +2866,39 @@ impl Shell {
         self.lyrics_scroll.set_offset(point(px(0.), px(0.)));
         self.update_scheme(cx);
         cx.notify();
+    }
+
+    /// Tell the server of the track that sounds something about it.
+    fn tell(&mut self, what: sources::PlayReport) {
+        let Some(listening) = &self.listening else { return };
+        let Some(source) = self.source(&listening.track.source_id) else { return };
+        self.reporter.tell(source, &listening.track.locator, what);
+        self.told = std::time::Instant::now();
+    }
+
+    /// The current track has started to sound: its server is told that it is on.
+    fn track_started(&mut self) {
+        let at = Duration::from_secs(self.elapsed as u64);
+        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default();
+        self.listening = self.current().and_then(|track| Listening::begin(track, at, now.as_millis() as u64));
+        if let Some(what) = self.listening.as_ref().map(Listening::started) {
+            self.tell(what);
+        }
+    }
+
+    /// The track that sounded ran to its end, or faded into the next.
+    fn track_ended(&mut self) {
+        if let Some(what) = self.listening.as_mut().and_then(Listening::ended) {
+            self.tell(what);
+        }
+    }
+
+    /// The track that sounded is over: its server is told where it stopped.
+    fn track_over(&mut self) {
+        if let Some(what) = self.listening.as_ref().map(Listening::over) {
+            self.tell(what);
+        }
+        self.listening = None;
     }
 
     /// Volume-levelling gain for a track under the current setting, in decibels.
@@ -2999,6 +3047,7 @@ impl Shell {
                         self.elapsed = at;
                     }
                 }
+                self.track_started();
             }
             (Err(err), _) => {
                 self.playing = false;
@@ -3106,9 +3155,11 @@ impl Shell {
         if self.gapless_queued && player.loaded() <= 1 {
             self.gapless_queued = false;
             if let Some(next) = self.next_up.take() {
+                self.track_ended();
                 self.position = next;
                 self.begin_track(cx);
                 self.playing = true;
+                self.track_started();
                 self.plan_next(cx);
                 self.publish_media();
                 // Its source may have been switched off once it was lined up.
@@ -3116,7 +3167,14 @@ impl Shell {
             }
             return;
         }
+        // How much of the track has been heard, and so whether it counts as played.
+        let position = player.position();
+        if let Some(what) = self.listening.as_mut().and_then(|listening| listening.reached(position)) {
+            self.tell(what);
+        }
+        let Some(player) = &self.player else { return };
         if player.finished() {
+            self.track_ended();
             self.next(true, window, cx);
             return;
         }
@@ -3130,6 +3188,7 @@ impl Shell {
         if crossfade > 0. {
             // Not on tracks too short to carry two fades.
             if left <= crossfade && secs > crossfade * 2.5 && self.is_ready(next) {
+                self.track_ended();
                 self.position = next;
                 self.blend_next = Some(crossfade);
                 self.start_current(window, cx);
@@ -3254,8 +3313,11 @@ impl Shell {
         }
         let Some(player) = &self.player else { return };
         let fade = self.settings.playback.fade_on_pause;
+        // Whether this pauses the track (true) or takes it up again (false).
+        let mut paused = None;
         if self.playing {
             self.playing = false;
+            paused = Some(true);
             if fade {
                 // Dip the level, then pause once it is down.
                 player.fade_to(0., 0.15);
@@ -3281,6 +3343,10 @@ impl Shell {
             player.resume();
             player.fade_to(1., if fade { 0.15 } else { 0.01 });
             self.playing = true;
+            paused = Some(false);
+        }
+        if let Some(what) = paused.and_then(|paused| Some(self.listening.as_ref()?.paused(paused))) {
+            self.tell(what);
         }
         self.publish_media();
         cx.notify();
@@ -3733,8 +3799,14 @@ impl Shell {
             return;
         }
         let target = (player.position().as_secs_f32() + delta).clamp(0., secs as f32 - 1.);
-        match player.seek(Duration::from_secs_f32(target.max(0.))) {
-            Ok(()) => self.elapsed = target as u32,
+        let target = Duration::from_secs_f32(target.max(0.));
+        match player.seek(target) {
+            Ok(()) => {
+                self.elapsed = target.as_secs() as u32;
+                if let Some(listening) = &mut self.listening {
+                    listening.moved_to(target);
+                }
+            }
             Err(err) => self.notice = Some(format!("{err:#}")),
         }
         self.publish_media();
@@ -4056,9 +4128,14 @@ impl Shell {
         let Some(fraction) = self.scrub.take() else { return };
         let secs = self.current().map(|t| t.secs).unwrap_or(0);
         if let (Some(player), true) = (&self.player, secs > 0 && !self.loading) {
-            let target = fraction * secs as f32;
-            match player.seek(Duration::from_secs_f32(target)) {
-                Ok(()) => self.elapsed = target as u32,
+            let target = Duration::from_secs_f32(fraction * secs as f32);
+            match player.seek(target) {
+                Ok(()) => {
+                    self.elapsed = target.as_secs() as u32;
+                    if let Some(listening) = &mut self.listening {
+                        listening.moved_to(target);
+                    }
+                }
                 Err(err) => self.notice = Some(format!("{err:#}")),
             }
         }
@@ -4068,6 +4145,12 @@ impl Shell {
 
     fn tick(&mut self, _: &mut Window, cx: &mut Context<Self>) {
         self.save_session_if_changed(cx);
+        if self.told.elapsed() >= STILL_PLAYING_EVERY {
+            let jellyfin = self.listening.as_ref().filter(|l| matches!(l.track.locator, Locator::Jellyfin(_)));
+            if let Some(what) = jellyfin.map(|listening| listening.still(!self.playing)) {
+                self.tell(what);
+            }
+        }
         if !self.playing || self.loading || self.scrub.is_some() {
             return;
         }

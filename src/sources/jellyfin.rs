@@ -6,7 +6,7 @@ use std::time::Duration;
 use anyhow::{Context as _, Result, anyhow};
 use serde::Deserialize;
 
-use super::parse_iso8601;
+use super::{PlayReport, parse_iso8601};
 use super::subsonic::encode;
 use crate::library::{Locator, SourceArtist, Track};
 
@@ -179,6 +179,38 @@ impl Client {
     pub fn cover(&self, item_id: &str) -> Result<Vec<u8>> {
         self.get(&format!("/Items/{}/Images/Primary?maxWidth=400", encode(item_id)), 32 * 1024 * 1024)
     }
+
+    /// Tell the server how a song is playing here: that it started, how it
+    /// goes on, and where it stopped. From the last the server works out for
+    /// itself whether the song was played, so it is not told that.
+    pub fn report(&self, item_id: &str, what: PlayReport) -> Result<()> {
+        // One tick is 100 nanoseconds.
+        let ticks = |secs: u32| secs as u64 * 10_000_000;
+        let playing = |at: u32, paused: bool| {
+            serde_json::json!({
+                "ItemId": item_id, "PositionTicks": ticks(at), "IsPaused": paused,
+                // The file as it is, which can be played from any point.
+                "CanSeek": true, "PlayMethod": "DirectPlay",
+            })
+        };
+        let (path, said) = match what {
+            PlayReport::Started { at } => ("/Sessions/Playing", playing(at, false)),
+            PlayReport::Paused { at, paused } | PlayReport::Still { at, paused } => {
+                ("/Sessions/Playing/Progress", playing(at, paused))
+            }
+            PlayReport::Stopped { at } => {
+                ("/Sessions/Playing/Stopped", serde_json::json!({ "ItemId": item_id, "PositionTicks": ticks(at) }))
+            }
+            PlayReport::Played { .. } => return Ok(()),
+        };
+        self.agent
+            .post(&format!("{}{path}", self.base))
+            .header("Authorization", &self.auth)
+            .header("Content-Type", "application/json")
+            .send(said.to_string())
+            .map_err(|e| describe(&self.base, e))?;
+        Ok(())
+    }
 }
 
 #[derive(Deserialize)]
@@ -309,6 +341,69 @@ fn parse_items(bytes: &[u8]) -> Result<Vec<Item>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::sources::StandIn;
+
+    fn client_of(base: &str) -> Client {
+        Client {
+            base: base.to_string(),
+            user_id: "u1".to_string(),
+            auth: auth_header("src-1", Some("tok")),
+            // A proxy set on this machine must not come between the two.
+            agent: ureq::Agent::config_builder().proxy(None).build().into(),
+        }
+    }
+
+    #[test]
+    fn tells_the_server_how_a_song_is_playing() {
+        let server = StandIn::start("HTTP/1.1 204 No Content\r\nconnection: close\r\n\r\n".to_string());
+        let client = client_of(&server.base);
+        client.report("i1", PlayReport::Started { at: 0 }).unwrap();
+        client.report("i1", PlayReport::Paused { at: 12, paused: true }).unwrap();
+        client.report("i1", PlayReport::Paused { at: 12, paused: false }).unwrap();
+        client.report("i1", PlayReport::Still { at: 40, paused: false }).unwrap();
+        client.report("i1", PlayReport::Played { started: 1_766_900_000_000 }).unwrap();
+        client.report("i1", PlayReport::Stopped { at: 215 }).unwrap();
+        // Nothing for "played": the server works that out from where the song stopped.
+        assert_eq!(
+            server.asked_for(),
+            [
+                "POST /Sessions/Playing HTTP/1.1",
+                "POST /Sessions/Playing/Progress HTTP/1.1",
+                "POST /Sessions/Playing/Progress HTTP/1.1",
+                "POST /Sessions/Playing/Progress HTTP/1.1",
+                "POST /Sessions/Playing/Stopped HTTP/1.1",
+            ]
+        );
+        let asked = server.asked();
+        let said = |n: usize| -> serde_json::Value {
+            serde_json::from_str(asked[n].split_once("\r\n\r\n").expect("a body").1).expect("JSON")
+        };
+        let playing = |ticks: u64, paused: bool| {
+            serde_json::json!({
+                "ItemId": "i1", "PositionTicks": ticks, "IsPaused": paused, "CanSeek": true, "PlayMethod": "DirectPlay"
+            })
+        };
+        // One tick is 100 nanoseconds.
+        assert_eq!(said(0), playing(0, false));
+        assert_eq!(said(1), playing(120_000_000, true));
+        assert_eq!(said(2), playing(120_000_000, false));
+        assert_eq!(said(3), playing(400_000_000, false));
+        assert_eq!(said(4), serde_json::json!({ "ItemId": "i1", "PositionTicks": 2_150_000_000u64 }));
+        for request in &asked {
+            let head = request.to_lowercase();
+            assert!(head.contains("authorization: mediabrowser client=\"symphh\""), "{request}");
+            assert!(request.contains(r#"Token="tok""#) && head.contains("content-type: application/json"), "{request}");
+        }
+    }
+
+    #[test]
+    fn a_report_the_server_refuses_is_an_error() {
+        let server = StandIn::start(
+            "HTTP/1.1 401 Unauthorized\r\ncontent-length: 0\r\nconnection: close\r\n\r\n".to_string(),
+        );
+        let err = client_of(&server.base).report("i1", PlayReport::Started { at: 0 }).err().expect("an error");
+        assert_eq!(err.to_string(), "Wrong username or password, or the sign-in has expired.");
+    }
 
     #[test]
     fn builds_the_auth_header() {
