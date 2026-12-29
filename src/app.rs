@@ -1178,7 +1178,9 @@ pub struct Shell {
     queue_rev: u64,
     /// What the saved session last recorded; a change triggers a save.
     saved: (u64, usize, u32, bool, bool, u32),
-    /// Where to pick the track up when Play is first pressed after a launch.
+    /// Where to pick the track up when Play is next pressed with nothing
+    /// loaded: where it was at the last launch, or where the seek bar was
+    /// put since.
     resume_at: Option<u32>,
     /// Set by Play to say the next start should honour `resume_at`.
     resuming: bool,
@@ -3748,8 +3750,8 @@ impl Shell {
         }
         self.next_up = None;
         self.begin_track(cx);
-        // Only the first Play after a launch resumes mid-track; picking any
-        // track starts it from the beginning.
+        // Only Play with nothing loaded resumes mid-track; picking any track
+        // starts it from the beginning.
         let resume = self.resume_at.take();
         self.pending_seek = if std::mem::take(&mut self.resuming) { resume } else { None };
         // Show the new track right away, even while it is still loading.
@@ -4096,7 +4098,8 @@ impl Shell {
             }
         } else if player.finished() {
             // Nothing loaded: fresh from a launch (resume where it was), or
-            // stopped at the end of the queue (start over).
+            // stopped at the end of the queue (start over), unless the seek
+            // bar was put somewhere since.
             self.resuming = true;
             self.start_current(window, cx);
         } else {
@@ -5169,14 +5172,24 @@ impl Shell {
         let secs = self.current().map(|t| t.secs).unwrap_or(0);
         if let (Some(player), true) = (&self.player, secs > 0 && !self.loading) {
             let target = Duration::from_secs_f32(fraction * secs as f32);
-            match player.seek(target) {
-                Ok(()) => {
+            if player.finished() {
+                // Nothing is loaded to seek in: Play takes the song up from
+                // here. Not a song that has only just run out, which the next
+                // tick moves on from.
+                if !self.playing {
                     self.elapsed = target.as_secs() as u32;
-                    if let Some(listening) = &mut self.listening {
-                        listening.moved_to(target);
-                    }
+                    self.resume_at = Some(self.elapsed).filter(|at| *at > 0);
                 }
-                Err(err) => self.notice = Some(format!("{err:#}")),
+            } else {
+                match player.seek(target) {
+                    Ok(()) => {
+                        self.elapsed = target.as_secs() as u32;
+                        if let Some(listening) = &mut self.listening {
+                            listening.moved_to(target);
+                        }
+                    }
+                    Err(err) => self.notice = Some(format!("{err:#}")),
+                }
             }
         }
         self.publish_media();
