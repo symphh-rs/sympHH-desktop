@@ -56,9 +56,11 @@ is untested and there is no macOS build yet.
   timer and stop-after-track. Levelling has a pre-amp, and a level for songs
   without ReplayGain data. Songs at another sample rate than the output's are
   converted by a proper resampler with a choice of quality, and loud sound is
-  limited rather than clipped. The now-playing page shows the song's quality,
-  which opens Audio info: the path the sound takes from the file to the
-  output.
+  limited rather than clipped. Songs in 5.1 and other surround layouts are
+  mixed down to stereo, the centre and the surrounds into both sides, at a
+  level you can choose. The now-playing page shows the song's quality, which
+  opens Audio info: the path the sound takes from the file to the output. One
+  button puts all of these options back to how they came.
 - **Tracks, liked songs and playlists.** Likes and the playlists you make in
   sympHH are kept on your computer; they are not synced to a server. Playlists
   kept on a Navidrome or other Subsonic server, smart playlists included, are
