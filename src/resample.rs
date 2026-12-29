@@ -89,7 +89,7 @@ impl Layout {
 /// Frames converted at a time.
 const CHUNK: usize = 1024;
 /// The most samples rodio reads before it looks at the rate and channels again.
-const LONGEST_SPAN: usize = 32_768;
+pub(crate) const LONGEST_SPAN: usize = 32_768;
 
 /// rubato's resampler with what it takes to line its sound up with the song.
 struct Converter {

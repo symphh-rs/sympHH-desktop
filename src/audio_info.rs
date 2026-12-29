@@ -2,6 +2,7 @@
 //! says, and what is changing the sound. Plain text worked out from the
 //! song, the settings and what the player reports, apart from the drawing.
 
+use crate::channels::{Plan, plan};
 use crate::config::{Levelled, Levelling, Playback};
 use crate::library::Track;
 use crate::player::{EQ_BANDS, EQ_PRESETS, Snapshot, band_runs};
@@ -75,8 +76,10 @@ pub fn report(facts: &Facts) -> Report {
     let mono = effects.mono && song_channels.is_none_or(|channels| channels > 1);
     let speed = playback.speed != 1.;
     let resampling = song_rate.is_some_and(|rate| rate != output.rate);
-    // A mono song played on both of two channels is not mixed.
-    let mixing = song_channels.is_some_and(|song| song != output.channels && !(song == 1 && output.channels == 2));
+    // What sympHH does to bring the song's channels to the output's. A song
+    // passed on channel for channel, or to the front pair, is not changed.
+    let fitting = song_channels.map(|song| (song, plan(song, output.channels)));
+    let mixing = fitting.is_some_and(|(_, plan)| plan.mixes());
     let quieter = volume < 1.;
     // It counts while it has acted within the last second, so that the panel
     // does not change its mind between one loud moment and the next.
@@ -144,6 +147,15 @@ pub fn report(facts: &Facts) -> Report {
     .into_iter()
     .flatten()
     .collect();
+    let channels = match fitting {
+        None => "—".into(),
+        Some((_, Plan::AsIs)) => "As in the song".into(),
+        Some((_, Plan::MonoOnBoth)) => "Mono on both sides".into(),
+        Some((_, Plan::FrontPair)) => "Stereo on the front pair".into(),
+        Some((song, Plan::ToStereo)) => format!("{} mixed to stereo", headed(channel_words(song))),
+        Some((song, Plan::ToMono)) => format!("{} mixed to mono", headed(channel_words(song))),
+        Some((song, Plan::FirstTwo)) => format!("First two of {song} channels"),
+    };
     let limiter = match format!("{:.1}", snapshot.held_db) {
         _ if !limiting => "Idle".into(),
         // It has acted, so it never reads as nothing.
@@ -163,6 +175,7 @@ pub fn report(facts: &Facts) -> Report {
                 value: if others.is_empty() { OFF.into() } else { others.join(DOT) },
                 dim: !(balance || mono || speed),
             },
+            Line { name: "Channels", value: channels, dim: !mixing },
             Line { name: "Limiter", value: limiter, dim: !limiting },
         ],
         dim: false,
@@ -248,12 +261,21 @@ fn percent(share: f32) -> String {
     format!("{}%", (share * 100.).round())
 }
 
+/// A channel count by the name of its layout, where it has one.
 fn channel_words(channels: u16) -> String {
     match channels {
         1 => "mono".into(),
         2 => "stereo".into(),
-        more => format!("{more} channels"),
+        6 => "5.1".into(),
+        8 => "7.1".into(),
+        other => format!("{other} channels"),
     }
+}
+
+/// With a capital to begin a line with.
+fn headed(words: String) -> String {
+    let mut letters = words.chars();
+    letters.next().map_or(String::new(), |first| first.to_uppercase().chain(letters).collect())
 }
 
 /// A whole number with a comma between each three digits.
@@ -393,6 +415,7 @@ mod tests {
                 ("Equaliser", "Rock", false),
                 ("Pre-amp", "0.0 dB", true),
                 ("Balance, mono, speed", "Off", true),
+                ("Channels", "As in the song", true),
                 ("Limiter", "Idle", true),
             ]
         );
@@ -524,21 +547,42 @@ mod tests {
         assert!(!base().report().changed.contains(&"bit depth"));
     }
 
+    /// The Channels line, whether "channels" is in the list of what changes
+    /// the sound, and how the Decoder names the song's channels.
+    fn channels_of(song: u16, output: u16) -> ((String, bool), bool, String) {
+        let mut case = base();
+        case.snapshot.song = Some((44_100, song));
+        case.snapshot.output.channels = output;
+        let report = case.report();
+        let named = report.stages[0].hint.clone().unwrap();
+        let named = named.split(DOT).nth(1).unwrap().to_string();
+        (says(&report.stages[1], "Channels"), report.changed.contains(&"channels"), named)
+    }
+
     #[test]
     fn channels_count_only_when_sound_is_mixed() {
+        // Every channel reaches the output as it is: dim, and not in the list.
+        assert_eq!(channels_of(2, 2), (dim("As in the song"), false, "stereo".into()));
+        assert_eq!(channels_of(1, 2), (dim("Mono on both sides"), false, "mono".into()));
+        assert_eq!(channels_of(6, 6), (dim("As in the song"), false, "5.1".into()));
+        assert_eq!(channels_of(1, 6), (dim("Mono on both sides"), false, "mono".into()));
+        assert_eq!(channels_of(2, 6), (dim("Stereo on the front pair"), false, "stereo".into()));
+        // Channels added together, or left out.
+        assert_eq!(channels_of(6, 2), (lit("5.1 mixed to stereo"), true, "5.1".into()));
+        assert_eq!(channels_of(8, 2), (lit("7.1 mixed to stereo"), true, "7.1".into()));
+        assert_eq!(channels_of(4, 2), (lit("4 channels mixed to stereo"), true, "4 channels".into()));
+        assert_eq!(channels_of(6, 8), (lit("5.1 mixed to stereo"), true, "5.1".into()));
+        assert_eq!(channels_of(2, 1), (lit("Stereo mixed to mono"), true, "stereo".into()));
+        assert_eq!(channels_of(6, 1), (lit("5.1 mixed to mono"), true, "5.1".into()));
+        assert_eq!(channels_of(12, 2), (lit("First two of 12 channels"), true, "12 channels".into()));
+
+        let report = base().report();
+        assert!(!report.changed.contains(&"channels"));
+        assert_eq!(report.stages[0].hint.as_deref(), Some("44.1 kHz · stereo · 320 kbps"));
+        // The output's own channels are named the same way.
         let mut case = base();
-        case.snapshot.song = Some((44_100, 1));
-        let report = case.report();
-        assert!(!report.changed.contains(&"channels"), "a mono song on both of two channels");
-        assert_eq!(report.stages[0].hint.as_deref(), Some("44.1 kHz · mono · 320 kbps"));
-        case.snapshot.song = Some((44_100, 6));
-        let report = case.report();
-        assert!(report.changed.contains(&"channels"));
-        assert_eq!(report.stages[0].hint.as_deref(), Some("44.1 kHz · 6 channels · 320 kbps"));
-        // A mono song on any other number of channels is mixed.
-        case.snapshot.song = Some((44_100, 1));
         case.snapshot.output.channels = 6;
-        assert!(case.report().changed.contains(&"channels"));
+        assert_eq!(says(&case.report().stages[4], "Format"), lit("32-bit float · 48 kHz · 5.1"));
     }
 
     #[test]
@@ -660,6 +704,7 @@ mod tests {
         assert_eq!(report.stages[0].hint.as_deref(), Some("44.1 kHz · 320 kbps"));
         assert_eq!(report.stages[2].value, "44.1 → 48 kHz");
         assert!(!report.changed.contains(&"channels"));
+        assert_eq!(says(&report.stages[1], "Channels"), dim("—"));
         case.track.sample_rate = None;
         case.track.bitrate = None;
         let report = case.report();

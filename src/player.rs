@@ -1,9 +1,10 @@
 //! Audio output and processing.
 //!
 //! Sound goes decoder → `Dsp` (levelling, equaliser, mono, balance) →
-//! `Resample` (to the output's rate) → `Limit` (nothing over full volume) →
-//! `Faded` (the deck's fade) → `Tap` (copy for the visualiser) → one of two
-//! decks → the output device.
+//! `Resample` (to the output's rate) → `Fit` (to the output's channels) →
+//! `Limit` (nothing over full volume) → `Faded` (the deck's fade) → `Tap`
+//! (copy for the visualiser) → one of two decks → the output device.
+//! rodio is so handed sound it has nothing to convert at normal speed.
 //! Two decks let one track fade out while the next fades in. The device
 //! stream lives on its own thread (it is not `Send` on every platform); the
 //! deck handles are used from the UI thread.
@@ -21,6 +22,7 @@ use rodio::cpal::{self, traits::HostTrait as _};
 use rodio::{DeviceSinkBuilder, DeviceSinkError, DeviceTrait as _, MixerDeviceSink};
 use serde::{Deserialize, Serialize};
 
+use crate::channels::{Fit, Surround, carrying};
 use crate::limiter::{Held, Limit};
 use crate::resample::{Layout, Resample, Resampling};
 
@@ -58,11 +60,21 @@ pub struct Effects {
     pub mono: bool,
     /// How songs at another rate than the output's are converted.
     pub resampling: Resampling,
+    /// How songs with more than two channels are mixed down.
+    pub surround: Surround,
 }
 
 impl Default for Effects {
     fn default() -> Self {
-        Self { eq_on: false, eq: [0.; 10], preamp: 0., balance: 0., mono: false, resampling: Resampling::default() }
+        Self {
+            eq_on: false,
+            eq: [0.; 10],
+            preamp: 0.,
+            balance: 0.,
+            mono: false,
+            resampling: Resampling::default(),
+            surround: Surround::default(),
+        }
     }
 }
 
@@ -444,7 +456,9 @@ impl<S: rodio::Source> Iterator for Tap<S> {
         self.frame.0 += sample;
         self.frame.1 += 1;
         if self.frame.1 >= channels {
-            let mono = self.frame.0 / channels as f32;
+            // The mean of the channels the song is on: the output may have more.
+            let song = self.layout.get().map_or(channels, |(_, song)| song);
+            let mono = self.frame.0 / carrying(song, channels) as f32;
             self.frame = (0., 0);
             // Never wait on the UI thread from the audio thread: skip if it is reading.
             if let Ok(mut recent) = self.recent.try_lock() {
@@ -596,6 +610,59 @@ fn open_output(moved: Arc<AtomicBool>) -> Result<(MixerDeviceSink, Output), Devi
     Ok((sink, output))
 }
 
+/// A sound with nothing in it, in the output's layout.
+struct Blank {
+    channels: rodio::ChannelCount,
+    rate: rodio::SampleRate,
+}
+
+impl Iterator for Blank {
+    type Item = rodio::Sample;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        None
+    }
+}
+
+impl rodio::Source for Blank {
+    fn current_span_len(&self) -> Option<usize> {
+        Some(0)
+    }
+
+    fn channels(&self) -> rodio::ChannelCount {
+        self.channels
+    }
+
+    fn sample_rate(&self) -> rodio::SampleRate {
+        self.rate
+    }
+
+    fn total_duration(&self) -> Option<Duration> {
+        Some(Duration::ZERO)
+    }
+}
+
+/// One of rodio's players for this output, and its sound for the mixer.
+///
+/// rodio reads a song's first 512 samples under the channels and the rate of
+/// what its queue played before, and between songs that is silence, which
+/// the queue makes in the layout of the last sound it held: mono at 48 kHz
+/// for a queue that has held none. So a sound with nothing in it goes through
+/// first, in the output's layout, and every silence after it is the output's.
+fn deck(output: &Output) -> (rodio::Player, rodio::queue::SourcesQueueOutput) {
+    let (player, mut sound) = rodio::Player::new();
+    if let (Some(channels), Some(rate)) = (rodio::ChannelCount::new(output.channels), rodio::SampleRate::new(output.rate)) {
+        player.append(Blank { channels, rate });
+        // The first sample asked for takes the queue past the empty sound and
+        // into its first stretch of silence. The rest of that stretch is read
+        // too, so that the mixer begins where a stretch does.
+        sound.next();
+        let rest = rodio::Source::current_span_len(&sound).unwrap_or(1).saturating_sub(1);
+        sound.by_ref().take(rest).for_each(drop);
+    }
+    (player, sound)
+}
+
 struct Deck {
     player: rodio::Player,
     fade: Arc<Fade>,
@@ -632,8 +699,11 @@ impl Player {
             match open_output(told) {
                 Ok((mut sink, output)) => {
                     sink.log_on_drop(false);
-                    let decks =
-                        [rodio::Player::connect_new(sink.mixer()), rodio::Player::connect_new(sink.mixer())];
+                    let decks = [(); 2].map(|()| {
+                        let (player, sound) = deck(&output);
+                        sink.mixer().add(sound);
+                        player
+                    });
                     let _ = tx.send(Ok((decks, output)));
                     // Keep the device open for the life of the app.
                     loop {
@@ -682,9 +752,11 @@ impl Player {
         gains.retain(|(_, gain)| Arc::strong_count(gain) > 1);
         gains.push((self.started.get(), gain.clone()));
         let processed = Dsp::new(audio.0, self.shared.clone(), gain);
-        let rate = self.output.borrow().rate;
+        let (rate, channels) = (self.output.borrow().rate, self.output.borrow().channels);
         let resampled = Resample::new(processed, rate, self.shared.clone(), layout.clone());
-        let limited = Limit::new(resampled, held.clone());
+        let channels = rodio::ChannelCount::new(channels).unwrap_or(rodio::ChannelCount::MIN);
+        let fitted = Fit::new(resampled, channels, self.shared.clone());
+        let limited = Limit::new(fitted, held.clone());
         Tap {
             source: Faded::new(limited, self.decks[deck].fade.clone(), start_level),
             recent: self.recent.clone(),
@@ -1111,7 +1183,8 @@ mod tests {
         assert_eq!(player.snapshot(), Snapshot { song: None, held_db: 0., output: output(48_000) });
         player.play(Audio::from_bytes(wav()).unwrap(), 0., 0.);
         assert_eq!(player.song_rate(), None, "not before it sounds");
-        sound.by_ref().take(48_000).for_each(drop);
+        // One second, on both of the output's channels.
+        sound.by_ref().take(48_000 * 2).for_each(drop);
         assert_eq!(player.recent().1, 48_000);
         assert_eq!(player.song_rate(), Some(8_000));
         assert_eq!(player.snapshot().song, Some((8_000, 1)));
@@ -1208,8 +1281,8 @@ mod tests {
         sound.by_ref().take(1_000).for_each(drop);
         player.set_gains(-6., -12.);
         assert_eq!(kept(), [-6., -12.]);
-        // 17,000 samples in all: the first song has run out into the second.
-        sound.by_ref().take(16_000).for_each(drop);
+        // 16,500 frames in all, on two channels: the first song has run out into the second.
+        sound.by_ref().take(32_000).for_each(drop);
         player.set_gains(-3., 0.);
         assert_eq!(kept(), [-3.]);
     }
@@ -1238,17 +1311,46 @@ mod tests {
         Audio(Box::new(rodio::buffer::SamplesBuffer::new(channels, rate, samples)))
     }
 
+    /// A player on two decks made as `open` makes them, and the first deck's
+    /// sound as the mixer reads it.
+    fn playing_into_the_mixer(rate: u32) -> (Player, Reader) {
+        let (first, sound) = deck(&output(rate));
+        let (second, _silent) = deck(&output(rate));
+        (Player::with_decks(first, second, output(rate)), as_the_mixer(sound, rate))
+    }
+
     /// Play a quarter of a second of the first layout with `second` queued
     /// behind it, and give what is heard of the second song.
     fn after_a_join(first: (u32, u16), second: Audio, frames: usize) -> Vec<f32> {
-        let (deck, sound) = rodio::Player::new();
-        let (other, _silent) = rodio::Player::new();
-        let player = Player::with_decks(deck, other, output(48_000));
+        let (player, heard) = playing_into_the_mixer(48_000);
         let (rate, channels) = first;
         player.play(audio(rate, channels, noise(channels, rate as usize / 4)), 0., 0.);
         player.queue(second, 0.);
         // The first song is 12,000 frames of the output's.
-        as_the_mixer(sound, 48_000).skip(12_000 * 2).take(frames * 2).collect()
+        heard.skip(12_000 * 2).take(frames * 2).collect()
+    }
+
+    /// What is heard from a song's first sound on, and how many samples of silence came before it.
+    fn from_its_first_sound(heard: impl Iterator<Item = f32>, frames: usize) -> (usize, Vec<f32>) {
+        let mut silent = 0;
+        let mut heard = heard.skip_while(|sample| {
+            silent += 1;
+            *sample == 0.
+        });
+        let song: Vec<f32> = heard.by_ref().take(frames * 2).collect();
+        (silent - 1, song)
+    }
+
+    /// A song at this rate as it should reach a stereo output of the same
+    /// rate: the stage that fits the channels and nothing else.
+    fn fitted(rate: u32, channels: u16, samples: Vec<f32>) -> Vec<f32> {
+        let (count, rate) = (NonZero::new(channels).unwrap(), NonZero::new(rate).unwrap());
+        let source = rodio::buffer::SamplesBuffer::new(count, rate, samples);
+        crate::channels::Fit::new(source, NonZero::new(2).unwrap(), Arc::default()).collect()
+    }
+
+    fn bits(samples: &[f32]) -> Vec<u32> {
+        samples.iter().map(|sample| sample.to_bits()).collect()
     }
 
     /// Bit for bit: no stage rounds a song at the output's rate.
@@ -1268,6 +1370,143 @@ mod tests {
         let stereo = noise(2, 20_000);
         let heard = after_a_join((48_000, 1), audio(48_000, 2, stereo.clone()), 20_000);
         assert!(heard == stereo, "{:?} for {:?}", &heard[..8], &stereo[..8]);
+    }
+
+    /// Mono, stereo and 5.1, each behind each: nothing of one song's layout
+    /// is left over for the next.
+    #[test]
+    fn a_gapless_join_is_exact_for_every_pair_of_layouts() {
+        for first in [1, 2, 6] {
+            for second in [1, 2, 6] {
+                let song = noise(second, 20_000);
+                let heard = after_a_join((48_000, first), audio(48_000, second, song.clone()), 20_000);
+                let wanted = fitted(48_000, second, song);
+                assert!(bits(&heard) == bits(&wanted), "{second} behind {first}: {:?} for {:?}", &heard[..8], &wanted[..8]);
+            }
+        }
+    }
+
+    /// A deck that has never played starts on silence of rodio's own making,
+    /// and rodio reads a song's first samples as it read what came before.
+    #[test]
+    fn the_first_song_a_deck_plays_is_exact_from_its_first_sample() {
+        for rate in [48_000, 44_100] {
+            for channels in [1, 2, 6] {
+                let (player, mut heard) = playing_into_the_mixer(rate);
+                assert!(player.finished() && player.loaded() == 0, "a new deck holds nothing");
+                // The output has been running on silence for a while, as after launch.
+                assert!(heard.by_ref().take(3_000).all(|sample| sample == 0.));
+                let song = noise(channels, 20_000);
+                player.play(audio(rate, channels, song.clone()), 0., 0.);
+                let (silent, heard) = from_its_first_sound(heard, 20_000);
+                let wanted = fitted(rate, channels, song);
+                assert_eq!(silent % 2, 0, "{channels} channels at {rate}: it starts on a whole frame");
+                assert!(
+                    bits(&heard) == bits(&wanted),
+                    "{channels} channels at {rate}: {:?} for {:?}",
+                    &heard[..8],
+                    &wanted[..8]
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_song_after_silence_on_a_deck_that_has_played_is_exact() {
+        for (before, channels) in [(1, 2), (2, 1), (2, 6), (6, 2), (6, 1), (1, 6)] {
+            let (player, mut heard) = playing_into_the_mixer(48_000);
+            player.play(audio(48_000, before, noise(before, 1_000)), 0., 0.);
+            // That song, and then silence for a while.
+            assert_eq!(heard.by_ref().take(9_000).filter(|sample| *sample != 0.).count(), 2_000);
+            assert!(player.finished());
+            let song = noise(channels, 20_000);
+            player.play(audio(48_000, channels, song.clone()), 0., 0.);
+            let (silent, heard) = from_its_first_sound(heard, 20_000);
+            assert_eq!(silent % 2, 0, "{channels} after {before}");
+            assert!(bits(&heard) == bits(&fitted(48_000, channels, song)), "{channels} after {before}");
+        }
+    }
+
+    /// What each channel of the six-channel test song holds, all the way
+    /// through: front left, front right, centre, LFE, and the two surrounds.
+    const SIX: [f32; 6] = [0.1, 0.2, 0.3, 0.4, 0.5, 0.6];
+
+    /// Half a second of `SIX` at the output's rate.
+    fn six_channels() -> Audio {
+        audio(48_000, 6, SIX.repeat(24_000))
+    }
+
+    /// The pairs of left and right in `heard`, each once, in the order they
+    /// first come, with silence left out.
+    fn pairs(heard: &[f32]) -> Vec<[f32; 2]> {
+        let mut pairs: Vec<[f32; 2]> = Vec::new();
+        for frame in heard.chunks_exact(2) {
+            let pair = [frame[0], frame[1]];
+            if pair != [0.; 2] && !pairs.contains(&pair) {
+                pairs.push(pair);
+            }
+        }
+        pairs
+    }
+
+    /// The one pair `SIX` should come to: each side its front channel, the
+    /// centre and its surround at 71%, and all of it 7.7 dB down. No LFE.
+    fn assert_the_mix_of_six(heard: &[f32]) {
+        let pairs = pairs(heard);
+        let part = std::f32::consts::FRAC_1_SQRT_2;
+        let wanted = [SIX[0] + part * (SIX[2] + SIX[4]), SIX[1] + part * (SIX[2] + SIX[5])].map(|side| side / (1. + 2. * part));
+        assert_eq!(pairs.len(), 1, "one pair of left and right all through: {pairs:?}, of {SIX:?}");
+        assert!(pairs[0].iter().zip(wanted).all(|(got, wanted)| (got - wanted).abs() < 1e-5), "{pairs:?}, not {wanted:?}");
+        assert!((pairs[0][0] - 0.2757).abs() < 1e-4 && (pairs[0][1] - 0.3464).abs() < 1e-4, "{pairs:?}");
+    }
+
+    #[test]
+    fn a_six_channel_song_after_silence_plays_its_mix() {
+        let (player, mut heard) = playing_into_the_mixer(48_000);
+        // The output has been running on silence for a while, as after launch.
+        assert!(heard.by_ref().take(3_000).all(|sample| sample == 0.));
+        player.play(six_channels(), 0., 0.);
+        let heard: Vec<f32> = heard.take(40_000).collect();
+        assert_the_mix_of_six(&heard);
+    }
+
+    #[test]
+    fn a_six_channel_song_behind_a_stereo_one_plays_its_mix() {
+        assert_the_mix_of_six(&after_a_join((48_000, 2), six_channels(), 20_000));
+    }
+
+    #[test]
+    fn the_chain_hands_over_sound_in_the_outputs_channels() {
+        let player = player(48_000);
+        for channels in [1, 2, 6] {
+            let mut chain = player.chain(audio(44_100, channels, noise(channels, 4_410)), 0, 0., 1.);
+            assert_eq!(chain.channels().get(), 2, "{channels} channels, before the first sample");
+            assert_eq!(chain.sample_rate().get(), 48_000);
+            let mut samples = 0;
+            while let Some(span) = chain.current_span_len().filter(|span| *span > 0) {
+                assert_eq!(span % 2, 0, "{channels} channels: a span of {span}");
+                assert_eq!(chain.channels().get(), 2);
+                samples += chain.by_ref().take(span).count();
+            }
+            assert!(samples.abs_diff(4_800 * 2) <= 4, "{channels} channels: {samples}");
+        }
+    }
+
+    /// The visualiser's copy is the mean of the channels the song is on, not
+    /// of all the output has.
+    #[test]
+    fn the_visualisers_copy_is_as_large_on_a_wider_output() {
+        for (song, wide) in [(1, 2), (2, 2), (1, 6), (2, 6), (6, 6)] {
+            let wider = Output { channels: wide, ..output(48_000) };
+            let (first, mut sound) = deck(&wider);
+            let (second, _silent) = deck(&wider);
+            let player = Player::with_decks(first, second, wider);
+            player.play(audio(48_000, song, vec![0.25; song as usize * 4_800]), 0., 0.);
+            sound.by_ref().take(4_800 * wide as usize).for_each(drop);
+            let (copy, rate) = player.recent();
+            assert_eq!(rate, 48_000);
+            assert!(copy.len() > 1_000 && copy.iter().all(|sample| *sample == 0.25), "{song} on {wide}: {:?}", &copy[..4]);
+        }
     }
 
     #[test]
@@ -1347,6 +1586,9 @@ mod tests {
             let (second, _silent) = rodio::Player::new();
             let player = Player::with_decks(first, second, output(rate));
             assert_a_seek_keeps_the_sides(player.chain(Audio(Box::new(sides())), 0, 0., 1.));
+            // Six channels whose mix is above nothing on the left and below it on the right.
+            let surround = (0..2 * RATE).flat_map(|_| [0.5, -0.5, 0.1, 0., 0.2, -0.3]).collect();
+            assert_a_seek_keeps_the_sides(player.chain(audio(RATE, 6, surround), 0, 0., 1.));
         }
     }
 

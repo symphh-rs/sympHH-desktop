@@ -7,6 +7,7 @@ mod artist;
 mod assets;
 mod audio_info;
 mod backdrop;
+mod channels;
 mod config;
 mod covers;
 mod dictionary;
