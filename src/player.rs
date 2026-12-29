@@ -1025,6 +1025,8 @@ mod tests {
     /// name (`join=...:map=0.0-FL|1.0-FR|...`) and encoded with `-c:a aac`.
     /// By the channel's name: FL 300 Hz, FR 500, FC 700, LFE 60, BL 900,
     /// BR 1100, and in 7.1 (wide) FLC 1300 and FRC 1500; in 4.0 the back centre has 900.
+    /// Those named `-fdk` hold the same tones encoded by Fraunhofer's encoder
+    /// (libfdk-aac, through a few lines of C), as raw AAC and once in M4A.
     const TONES: [f32; 8] = [300., 500., 700., 60., 900., 1100., 1300., 1500.];
 
     /// How strong a tone is in the middle half of one channel's samples.
@@ -1054,20 +1056,28 @@ mod tests {
     /// and right, the centre, the LFE, then the surrounds.
     #[test]
     fn surround_aac_plays_with_every_channel_in_its_place() {
-        let songs: [(&[u8], &[f32]); 3] = [
-            (include_bytes!("testdata/aac-3.0.m4a"), &[300., 500., 700.]),
-            (include_bytes!("testdata/aac-5.0.m4a"), &[300., 500., 700., 900., 1100.]),
-            (include_bytes!("testdata/aac-5.1.m4a"), &[300., 500., 700., 60., 900., 1100.]),
+        const THREE: &[f32] = &[300., 500., 700.];
+        const FIVE: &[f32] = &[300., 500., 700., 900., 1100.];
+        const SIX: &[f32] = &[300., 500., 700., 60., 900., 1100.];
+        // From two encoders, in M4A and as raw AAC.
+        let songs: [(&str, &[u8], &[f32]); 7] = [
+            ("ffmpeg's 3.0", include_bytes!("testdata/aac-3.0.m4a"), THREE),
+            ("ffmpeg's 5.0", include_bytes!("testdata/aac-5.0.m4a"), FIVE),
+            ("ffmpeg's 5.1", include_bytes!("testdata/aac-5.1.m4a"), SIX),
+            ("Fraunhofer's 3.0, raw", include_bytes!("testdata/aac-3.0-fdk.aac"), THREE),
+            ("Fraunhofer's 5.0, raw", include_bytes!("testdata/aac-5.0-fdk.aac"), FIVE),
+            ("Fraunhofer's 5.1, raw", include_bytes!("testdata/aac-5.1-fdk.aac"), SIX),
+            ("Fraunhofer's 5.1", include_bytes!("testdata/aac-5.1-fdk.m4a"), SIX),
         ];
-        for (song, wanted) in songs {
-            let decoder = decode(song.to_vec()).unwrap_or_else(|error| panic!("{} channels: {error}", wanted.len()));
+        for (name, song, wanted) in songs {
+            let decoder = decode(song.to_vec()).unwrap_or_else(|error| panic!("{name}: {error}"));
             let (channels, rate) = (decoder.channels().get() as usize, decoder.sample_rate().get());
-            assert_eq!(channels, wanted.len());
+            assert_eq!(channels, wanted.len(), "{name}");
             let samples: Vec<f32> = decoder.collect();
-            assert!(samples.len() > channels * 10_000, "{channels} channels: {} samples", samples.len());
+            assert!(samples.len() > channels * 10_000, "{name}: {} samples", samples.len());
             let found = tones_in(&samples, channels, rate);
             let wanted: Vec<Vec<f32>> = wanted.iter().map(|hz| vec![*hz]).collect();
-            assert_eq!(found, wanted, "{channels} channels");
+            assert_eq!(found, wanted, "{name}");
         }
     }
 

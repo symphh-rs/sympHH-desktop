@@ -33,7 +33,8 @@ line of ours is marked `// sympHH:`, and the first commit of this folder is
 the crate untouched. The files stay under the MPL, as their headers say.
 
 It is checked by the tests in `src/player.rs` named for AAC, on the short
-songs in `src/testdata`.
+songs in `src/testdata`, which come from two encoders (ffmpeg's and
+Fraunhofer's) and in two wrappings (M4A and raw AAC).
 
 When rodio moves to another Symphonia: see whether that decoder plays more
 than two channels by itself. If it does, and in the same order, this folder
