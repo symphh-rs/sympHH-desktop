@@ -2,7 +2,7 @@
 //! says, and what is changing the sound. Plain text worked out from the
 //! song, the settings and what the player reports, apart from the drawing.
 
-use crate::channels::{Plan, plan};
+use crate::channels::{Plan, paired, plan};
 use crate::config::{Levelled, Levelling, Playback};
 use crate::library::Track;
 use crate::player::{EQ_BANDS, EQ_PRESETS, Snapshot, band_runs};
@@ -70,10 +70,11 @@ pub fn report(facts: &Facts) -> Report {
     // On with no band running a filter, it changes nothing.
     let equalising = effects.eq_on && EQ_BANDS.iter().zip(effects.eq).any(|(hz, gain)| band_runs(*hz, gain, song_rate));
     let preamp = effects.preamp != 0.;
-    // Only two channels are balanced, and it takes more than one to mix to mono.
-    // A song of unknown channels counts as touched.
-    let balance = effects.balance != 0. && song_channels.is_none_or(|channels| channels == 2);
-    let mono = effects.mono && song_channels.is_none_or(|channels| channels > 1);
+    // Balance and Mono act on the left and right a song ends up as, and a mono
+    // song is one sound already. A song of unknown channels counts as touched.
+    let pair = song_channels.is_none_or(|song| paired(song, output.channels));
+    let balance = effects.balance != 0. && pair;
+    let mono = effects.mono && pair && song_channels.is_none_or(|song| song > 1);
     let speed = playback.speed != 1.;
     let resampling = song_rate.is_some_and(|rate| rate != output.rate);
     // What sympHH does to bring the song's channels to the output's. A song
@@ -594,32 +595,48 @@ mod tests {
 
     #[test]
     fn balance_and_mono_count_only_on_the_songs_they_touch() {
-        // Dsp mixes to mono only with more than one channel, and balances only two.
+        // A mono song is one sound already, so Mono has nothing to do with it.
         let mut case = untouched();
         case.snapshot.song = Some((48_000, 1));
         case.playback.effects.mono = true;
-        case.playback.effects.balance = -0.3;
         let report = case.report();
         assert_eq!(last_line(&report.changed), "Untouched by sympHH");
-        assert_eq!(says(&report.stages[1], "Balance, mono, speed"), dim("Left 30% · Mono"));
+        assert_eq!(says(&report.stages[1], "Balance, mono, speed"), dim("Mono"));
+        // Balance shifts it, as it is played on both sides.
+        case.playback.effects.balance = -0.3;
+        let report = case.report();
+        assert_eq!(report.changed, ["balance"]);
+        assert_eq!(says(&report.stages[1], "Balance, mono, speed"), lit("Left 30% · Mono"));
         // Speed touches any song.
+        case.playback.effects.balance = 0.;
         case.playback.speed = 1.25;
         let report = case.report();
-        assert_eq!(says(&report.stages[1], "Balance, mono, speed"), lit("Left 30% · Mono · 1.25×"));
+        assert_eq!(says(&report.stages[1], "Balance, mono, speed"), lit("Mono · 1.25×"));
         assert_eq!(report.changed, ["speed"]);
 
+        // The mix of a surround song has a left and a right for both.
         let mut case = untouched();
         case.snapshot.song = Some((48_000, 6));
         case.playback.effects.balance = -0.3;
-        let report = case.report();
-        assert!(!report.changed.contains(&"balance"));
-        assert_eq!(says(&report.stages[1], "Balance, mono, speed"), dim("Left 30%"));
+        assert_eq!(case.report().changed, ["balance", "channels"]);
         case.playback.effects.mono = true;
         let report = case.report();
-        assert!(report.changed.contains(&"mono") && !report.changed.contains(&"balance"));
+        assert_eq!(report.changed, ["balance", "mono", "channels"]);
         assert_eq!(says(&report.stages[1], "Balance, mono, speed"), lit("Left 30% · Mono"));
+        // Passed on channel for channel to as many channels, it has none.
+        case.snapshot.output.channels = 6;
+        let report = case.report();
+        assert_eq!(last_line(&report.changed), "Untouched by sympHH");
+        assert_eq!(says(&report.stages[1], "Balance, mono, speed"), dim("Left 30% · Mono"));
+        // Nor has anything on an output of one channel.
+        case.snapshot.song = Some((48_000, 2));
+        case.snapshot.output.channels = 1;
+        assert_eq!(case.report().changed, ["channels"]);
 
         // Stereo, and a song not yet sounding, whose channels are not known.
+        let mut case = untouched();
+        case.playback.effects.balance = -0.3;
+        case.playback.effects.mono = true;
         for song in [Some((48_000, 2)), None] {
             case.snapshot.song = song;
             let report = case.report();
@@ -673,11 +690,11 @@ mod tests {
         case.snapshot.held_db = 1.2;
         case.snapshot.output.float = false;
         case.snapshot.output.bits = 16;
-        // Balance needs a stereo song and "channels" one that is not, so no song has both.
         assert_eq!(
             case.report().changed,
             ["levelling", "equaliser", "pre-amp", "balance", "mono", "speed", "resampler", "volume", "limiter", "bit depth"]
         );
+        // A surround song has all of them.
         case.snapshot.song = Some((44_100, 6));
         assert_eq!(
             case.report().changed,
@@ -685,6 +702,7 @@ mod tests {
                 "levelling",
                 "equaliser",
                 "pre-amp",
+                "balance",
                 "mono",
                 "speed",
                 "resampler",

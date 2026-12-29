@@ -1,9 +1,9 @@
 //! Audio output and processing.
 //!
-//! Sound goes decoder → `Dsp` (levelling, equaliser, mono, balance) →
-//! `Resample` (to the output's rate) → `Fit` (to the output's channels) →
-//! `Limit` (nothing over full volume) → `Faded` (the deck's fade) → `Tap`
-//! (copy for the visualiser) → one of two decks → the output device.
+//! Sound goes decoder → `Dsp` (levelling, equaliser) → `Resample` (to the
+//! output's rate) → `Fit` (to the output's channels; balance, mono) → `Limit`
+//! (nothing over full volume) → `Faded` (the deck's fade) → `Tap` (copy for
+//! the visualiser) → one of two decks → the output device.
 //! rodio is so handed sound it has nothing to convert at normal speed.
 //! Two decks let one track fade out while the next fades in. The device
 //! stream lives on its own thread (it is not `Send` on every platform); the
@@ -45,7 +45,7 @@ pub const EQ_PRESETS: [(&str, [f32; 10]); 10] = [
     ("Electronic", [5., 4., 1., 0., -2., 1., 0., 1., 4., 5.]),
 ];
 
-/// Everything the processing stage can be told to do. Saved with the settings.
+/// Everything the stages of the chain can be told to do. Saved with the settings.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Effects {
@@ -56,7 +56,7 @@ pub struct Effects {
     pub preamp: f32,
     /// -1.0 (all left) to 1.0 (all right).
     pub balance: f32,
-    /// Play both channels as their average.
+    /// Play left and right as their average.
     pub mono: bool,
     /// How songs at another rate than the output's are converted.
     pub resampling: Resampling,
@@ -185,7 +185,8 @@ impl Gain {
 /// How long a change of a song's gain takes.
 const GAIN_GLIDE: f32 = 0.05;
 
-/// Applies levelling, the equaliser, mono and balance to a source.
+/// Applies levelling and the equaliser to a source. Balance and Mono come
+/// later, in `Fit`, once the song is a left and a right.
 struct Dsp<S> {
     source: S,
     shared: Arc<Shared>,
@@ -290,15 +291,6 @@ impl<S: rodio::Source> Dsp<S> {
             for band in bands {
                 *sample = band.run(*sample);
             }
-        }
-        if self.effects.mono && channels > 1 {
-            let mean = self.frame.iter().sum::<f32>() / channels as f32;
-            self.frame.fill(mean);
-        }
-        if channels == 2 && self.effects.balance != 0. {
-            let balance = self.effects.balance.clamp(-1., 1.);
-            self.frame[0] *= (1. - balance).min(1.);
-            self.frame[1] *= (1. + balance).min(1.);
         }
         true
     }
@@ -1081,23 +1073,42 @@ mod tests {
     }
 
     #[test]
-    fn gains_balance_and_mono() {
+    fn levelling_and_the_pre_amp_add_up() {
         // -6 dB of levelling plus -6 dB of pre-amp is a quarter of the amplitude.
         let quiet = process(1000., 1, Effects { preamp: -6.02, ..Effects::default() }, -6.02);
         assert!((peak(&quiet) / 0.2 - 0.25).abs() < 0.01);
+    }
 
-        let left_only = process(1000., 2, Effects { balance: -1., ..Effects::default() }, 0.);
-        let (left, right): (Vec<f32>, Vec<f32>) = left_only.chunks(2).map(|f| (f[0], f[1])).unzip();
-        assert!(peak(&left) > 0.19 && peak(&right) == 0.);
+    /// Balance and Mono act once, on the left and right a song ends up as:
+    /// a stereo song, a mono one put on both sides, and the mix of a 5.1 one.
+    #[test]
+    fn balance_and_mono_reach_every_song_through_the_chain() {
+        let player = player(48_000);
+        // Steady sound: stereo and 5.1 louder on the left, so that Mono shows.
+        let songs = [(1, vec![0.4]), (2, vec![0.4, 0.2]), (6, vec![0.4, 0.2, 0., 0., 0., 0.])];
+        let heard = |channels: u16, frame: &Vec<f32>| -> (f32, f32) {
+            let out: Vec<f32> = player.chain(audio(48_000, channels, frame.repeat(4_800)), 0, 0., 1.).collect();
+            assert_eq!(out.len(), 9_600, "{channels} channels");
+            let last = &out[out.len() - 2..];
+            assert!(out.chunks(2).all(|frame| frame == last), "{channels} channels: steady all through");
+            (last[0], last[1])
+        };
+        let plain: Vec<(f32, f32)> = songs.iter().map(|(channels, frame)| heard(*channels, frame)).collect();
+        assert_eq!(plain[..2], [(0.4, 0.4), (0.4, 0.2)]);
 
-        // Mono: a signal on one side only comes out equally on both, at half level.
-        let shared = Arc::new(Shared::default());
-        shared.effects.lock().unwrap().mono = true;
-        let one_sided: Vec<f32> = (0..2000).flat_map(|_| [0.4, 0.]).collect();
-        let source =
-            rodio::buffer::SamplesBuffer::new(NonZero::new(2).unwrap(), NonZero::new(RATE).unwrap(), one_sided);
-        let out: Vec<f32> = Dsp::new(source, shared, gain(0.)).collect();
-        assert!(out.iter().all(|v| (v - 0.2).abs() < 1e-6));
+        player.set_effects(&Effects { balance: 0.5, ..Effects::default() });
+        for ((channels, frame), (left, right)) in songs.iter().zip(&plain) {
+            let (got_left, got_right) = heard(*channels, frame);
+            assert!((got_left - left * 0.5).abs() < 1e-6, "{channels} channels: the left once at half, {got_left}");
+            assert_eq!(got_right, *right, "{channels} channels");
+        }
+
+        player.set_effects(&Effects { mono: true, ..Effects::default() });
+        for ((channels, frame), (left, right)) in songs.iter().zip(&plain) {
+            let (got_left, got_right) = heard(*channels, frame);
+            assert!((got_left - (left + right) / 2.).abs() < 1e-6, "{channels} channels: {got_left}");
+            assert_eq!(got_left, got_right, "{channels} channels");
+        }
     }
 
     #[test]
