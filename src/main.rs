@@ -5,7 +5,6 @@
 mod app;
 mod artist;
 mod assets;
-// Task 7, the Audio info panel, uses it.
 mod audio_info;
 mod backdrop;
 mod config;

@@ -22,7 +22,7 @@ use gpui_kit::component::kbd::Kbd;
 use gpui_kit::component::menu::{ContextMenuExt as _, DropdownMenu as _, PopupMenuItem};
 use gpui_kit::component::slider::{Slider, SliderEvent, SliderState, SliderValue};
 use gpui_kit::component::{
-    Disableable as _, Icon, IconName, InteractiveElementExt as _, Selectable as _, Sizable as _, Theme, TitleBar, h_flex, v_flex,
+    Disableable as _, Icon, IconName, InteractiveElementExt as _, Placement, Selectable as _, Sizable as _, Theme, TitleBar, h_flex, v_flex,
 };
 use gpui_kit::prelude::*;
 use gpui_kit::*;
@@ -5721,7 +5721,11 @@ impl Shell {
                 .h(px(32.))
                 .map(|button| if label.is_some() { button.pl_3().pr(px(10.)) } else { button.w(px(32.)).px_0() })
                 .selected(self.audio_info_open)
+                .aria_expanded(self.audio_info_open)
+                .cursor_pointer()
                 .tooltip("Audio info")
+                // Above it is the title bar's search field.
+                .tooltip_placement(Placement::Bottom)
                 .accessibility_label(name)
                 .on_click(cx.listener(|this, _, _, cx| this.toggle_audio_info(cx)))
                 .children(label.map(|label| div().text_xs().child(label)))
