@@ -287,6 +287,56 @@ mod tests {
         assert_eq!(held_at(hits, &[0.2, 0.4, 0.7, 1.2, 1.4, 1.9]), [3.52, 6.02, 6.02, 6.02, 3.52, 0.]);
     }
 
+    /// A tenth of a second at twice full volume, then quiet, read as far as
+    /// this many frames after the last loud one.
+    fn after_loud(frames: usize) -> Limit<SamplesBuffer> {
+        let loud = RATE as usize / 10;
+        let mut input = vec![2.; loud];
+        input.extend(vec![0.5; RATE as usize]);
+        let mut limited = Limit::new(buffer(1, input), Arc::new(Held::default()));
+        limited.by_ref().take(loud + frames).for_each(drop);
+        limited
+    }
+
+    const RELEASE_FRAMES: usize = (RELEASE * RATE as f32) as usize;
+
+    #[test]
+    fn still_holds_back_just_before_the_release_is_over() {
+        let gain = after_loud(RELEASE_FRAMES - 100).gain;
+        assert!((0.98..1.).contains(&gain), "{gain}");
+    }
+
+    #[test]
+    fn has_let_go_just_after_the_release() {
+        assert_eq!(after_loud(RELEASE_FRAMES + 1).gain, 1.);
+    }
+
+    #[test]
+    fn a_seek_lets_go() {
+        let mut limited = after_loud(0);
+        limited.try_seek(Duration::from_millis(500)).unwrap();
+        assert_eq!(limited.gain, 1.);
+    }
+
+    #[test]
+    fn the_end_lets_go() {
+        let mut limited = Limit::new(buffer(1, vec![2.; 100]), Arc::new(Held::default()));
+        limited.by_ref().for_each(drop);
+        assert_eq!(limited.gain, 1.);
+    }
+
+    /// The figure is of the last second of sound, on either side of a seek.
+    #[test]
+    fn the_figure_outlasts_a_seek_and_the_end() {
+        let mut limited = after_loud(0);
+        limited.try_seek(Duration::from_millis(500)).unwrap();
+        let mut read = vec![limited.held.db()];
+        // 0.6 s are left of the sound.
+        limited.by_ref().for_each(drop);
+        read.push(limited.held.db());
+        assert!(read.iter().all(|db| (db - 6.02).abs() < 0.01), "{read:?}");
+    }
+
     /// The barest trace over full volume still ends with the gain at exactly one.
     #[test]
     fn lets_go_of_the_slightest_overshoot() {
