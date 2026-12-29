@@ -301,6 +301,15 @@ impl Playback {
         if db.is_nan() { 0. } else { db.clamp(-Self::LEVEL_MOST, Self::LEVEL_MOST) }
     }
 
+    /// What a click on Reset makes of these settings: as they came, with what
+    /// they were kept for an Undo. Given what a reset kept, it is that again.
+    pub fn reset(&self, kept: Option<Playback>) -> (Playback, Option<Playback>) {
+        match kept {
+            Some(before) => (before, None),
+            None => (Playback::default(), Some(self.clone())),
+        }
+    }
+
     /// Settings read from the file, with what is out of range brought into it.
     pub fn tidied(mut self) -> Self {
         self.effects.resampling = self.effects.resampling.tidied();
@@ -1056,6 +1065,32 @@ mod tests {
         assert_eq!(playback.levelling, Levelling::Track);
         assert_eq!((playback.levelling_preamp, playback.unlevelled_gain), (0., 0.));
         assert_eq!(playback.effects.resampling, crate::resample::Resampling::default());
+        assert_eq!(playback.effects.surround, crate::channels::Surround::default());
+    }
+
+    #[test]
+    fn a_reset_puts_playback_back_and_an_undo_brings_it_again() {
+        let mut mine = Playback {
+            levelling: Levelling::Album,
+            levelling_preamp: 3.,
+            crossfade: 4.,
+            speed: 1.25,
+            gapless: false,
+            repeat: Repeat::All,
+            seek_step: 30,
+            ..Playback::default()
+        };
+        mine.effects.eq_on = true;
+        mine.effects.eq[3] = 6.;
+        mine.effects.surround.lfe = true;
+        // A click on Reset: everything as it came, and what was is kept.
+        let (now, kept) = mine.reset(None);
+        assert_eq!(now, Playback::default());
+        assert_eq!(kept.as_ref(), Some(&mine));
+        // A click on Undo: what was, and nothing more to undo.
+        let (now, kept) = now.reset(kept);
+        assert_eq!(now, mine);
+        assert_eq!(kept, None);
     }
 
     #[test]
