@@ -62,9 +62,15 @@ pub fn beside((width, height): (f32, f32)) -> Beside {
     Beside { art, column, pills_beside: column >= IN_A_ROW }
 }
 
+/// Whether the header of a pane this wide has room for the song's quality in
+/// words. `names`: its other buttons have their names on them.
+pub fn quality_fits(width: f32, names: bool) -> bool {
+    width >= if names { 900. } else { 720. }
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{Beside, beside, stacked};
+    use super::{Beside, beside, quality_fits, stacked};
 
     #[test]
     fn the_stack_tightens_in_a_short_pane_without_a_jump() {
@@ -106,5 +112,14 @@ mod tests {
         assert!(beside((1180., 600.)).pills_beside && !beside((1180., 620.)).pills_beside, "588 is the least");
         assert_eq!(beside((700., 200.)).art, 200.);
         assert_eq!(beside((3000., 2000.)).art, 720.);
+    }
+
+    #[test]
+    fn the_quality_gives_way_to_its_icon_in_a_narrow_header() {
+        assert!(quality_fits(720., false));
+        assert!(!quality_fits(719., false));
+        // With names on them, the header's own buttons are wider.
+        assert!(quality_fits(900., true));
+        assert!(!quality_fits(899., true));
     }
 }

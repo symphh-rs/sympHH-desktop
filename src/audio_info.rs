@@ -1,0 +1,681 @@
+//! The words of the Audio info panel: what each stage of the sound's way out
+//! says, and what is changing the sound. Plain text worked out from the
+//! song, the settings and what the player reports, apart from the drawing.
+
+use crate::config::{Levelled, Levelling, Playback};
+use crate::library::Track;
+use crate::player::{EQ_BANDS, EQ_PRESETS, Snapshot, band_runs};
+use crate::resample::Quality;
+
+/// What the Processing and Volume stages work in.
+const FLOAT: &str = "32-bit float";
+/// Between the parts of one line.
+const DOT: &str = " · ";
+/// A setting that is not in use.
+const OFF: &str = "Off";
+/// What has nothing to do: a resampler between equal rates, dither on a float stream.
+const NOT_NEEDED: &str = "Not needed";
+
+/// One small line under a stage: what it is about and how it stands.
+pub struct Line {
+    pub name: &'static str,
+    pub value: String,
+    /// It is not changing the sound.
+    pub dim: bool,
+}
+
+/// One of the five steps the sound goes through.
+pub struct Stage {
+    pub name: &'static str,
+    /// The one thing shown large.
+    pub value: String,
+    /// A line of words under the name.
+    pub hint: Option<String>,
+    pub lines: Vec<Line>,
+    /// The whole stage is doing nothing.
+    pub dim: bool,
+}
+
+/// All the panel says.
+pub struct Report {
+    /// Decoder, Processing, Resampler, Volume and Output, in that order.
+    pub stages: [Stage; 5],
+    /// What is changing the samples just now.
+    pub changed: Vec<&'static str>,
+}
+
+/// What a report is worked out from.
+pub struct Facts<'a> {
+    pub track: &'a Track,
+    pub playback: &'a Playback,
+    /// The sounding song's levelling under these settings.
+    pub levelled: Levelled,
+    /// 0.0..=1.0 as heard: 0.0 when muted.
+    pub volume: f32,
+    pub snapshot: &'a Snapshot,
+}
+
+/// The panel's words for the song as it sounds now.
+pub fn report(facts: &Facts) -> Report {
+    let Facts { track, playback, levelled, volume, snapshot } = *facts;
+    let effects = &playback.effects;
+    let output = &snapshot.output;
+    // The song as decoded; before it sounds, what the track says of itself.
+    let song_rate = snapshot.song.map(|(rate, _)| rate).or(track.sample_rate).filter(|rate| *rate > 0);
+    let song_channels = snapshot.song.map(|(_, channels)| channels);
+    let bit_depth = track.bit_depth.filter(|bits| *bits > 0);
+
+    let gain = if playback.levelling == Levelling::Off { 0. } else { levelled.db };
+    // On with no band running a filter, it changes nothing.
+    let equalising = effects.eq_on && EQ_BANDS.iter().zip(effects.eq).any(|(hz, gain)| band_runs(*hz, gain, song_rate));
+    let preamp = effects.preamp != 0.;
+    // Only two channels are balanced, and it takes more than one to mix to mono.
+    // A song of unknown channels counts as touched.
+    let balance = effects.balance != 0. && song_channels.is_none_or(|channels| channels == 2);
+    let mono = effects.mono && song_channels.is_none_or(|channels| channels > 1);
+    let speed = playback.speed != 1.;
+    let resampling = song_rate.is_some_and(|rate| rate != output.rate);
+    // A mono song played on both of two channels is not mixed.
+    let mixing = song_channels.is_some_and(|song| song != output.channels && !(song == 1 && output.channels == 2));
+    let quieter = volume < 1.;
+    // It counts while it has acted within the last second, so that the panel
+    // does not change its mind between one loud moment and the next.
+    let limiting = snapshot.held_db > 0.;
+    // rodio cuts to integers with no dither, so only a song known to fit them comes through whole.
+    let cutting = !output.float && !bit_depth.is_some_and(|bits| u32::from(bits) <= output.bits);
+
+    let changed = [
+        (gain != 0., "levelling"),
+        (equalising, "equaliser"),
+        (preamp, "pre-amp"),
+        (balance, "balance"),
+        (mono, "mono"),
+        (speed, "speed"),
+        (resampling, "resampler"),
+        (mixing, "channels"),
+        (quieter, "volume"),
+        (limiting, "limiter"),
+        (cutting, "bit depth"),
+    ]
+    .into_iter()
+    .filter_map(|(changes, name)| changes.then_some(name))
+    .collect();
+
+    let decoder_parts: Vec<String> = [
+        song_rate.map(|rate| format!("{} kHz", khz(rate))),
+        song_channels.map(channel_words),
+        bit_depth.map(|bits| format!("{bits} bit")),
+        track.bitrate.map(|kbps| format!("{kbps} kbps")),
+    ]
+    .into_iter()
+    .flatten()
+    .collect();
+    let decoder = Stage {
+        name: "Decoder",
+        value: track.format.clone().unwrap_or_else(|| "Unknown".into()),
+        hint: (!decoder_parts.is_empty()).then(|| decoder_parts.join(DOT)),
+        lines: Vec::new(),
+        dim: false,
+    };
+
+    let levelling = match playback.levelling {
+        Levelling::Off => OFF.into(),
+        mode => {
+            let mode = if mode == Levelling::Album { "Album" } else { "Track" };
+            let no_data = if levelled.data { None } else { Some("no data".into()) };
+            let parts: Vec<String> = [Some(mode.into()), no_data, Some(decibels(gain))].into_iter().flatten().collect();
+            parts.join(DOT)
+        }
+    };
+    let equaliser = if !effects.eq_on {
+        OFF
+    } else {
+        EQ_PRESETS.iter().find(|(_, gains)| *gains == effects.eq).map_or("Custom", |(name, _)| name)
+    };
+    // Names what is switched on, whether or not it touches this song.
+    let others: Vec<String> = [
+        (effects.balance != 0.).then(|| {
+            let side = if effects.balance < 0. { "Left" } else { "Right" };
+            format!("{side} {}", percent(effects.balance.abs()))
+        }),
+        effects.mono.then(|| "Mono".into()),
+        speed.then(|| format!("{:.2}×", playback.speed)),
+    ]
+    .into_iter()
+    .flatten()
+    .collect();
+    let limiter = match format!("{:.1}", snapshot.held_db) {
+        _ if !limiting => "Idle".into(),
+        // It has acted, so it never reads as nothing.
+        held if held == "0.0" => "Holding back under 0.1 dB".into(),
+        held => format!("Holding back {held} dB"),
+    };
+    let processing = Stage {
+        name: "Processing",
+        value: FLOAT.into(),
+        hint: None,
+        lines: vec![
+            Line { name: "Levelling", value: levelling, dim: gain == 0. },
+            Line { name: "Equaliser", value: equaliser.into(), dim: !equalising },
+            Line { name: "Pre-amp", value: decibels(effects.preamp), dim: !preamp },
+            Line {
+                name: "Balance, mono, speed",
+                value: if others.is_empty() { OFF.into() } else { others.join(DOT) },
+                dim: !(balance || mono || speed),
+            },
+            Line { name: "Limiter", value: limiter, dim: !limiting },
+        ],
+        dim: false,
+    };
+
+    let (value, hint) = match song_rate {
+        None => ("—".into(), None),
+        Some(rate) if rate == output.rate => {
+            (NOT_NEEDED.into(), Some(format!("Song and output are both {} kHz", khz(rate))))
+        }
+        Some(rate) => {
+            let quality = match effects.resampling.quality {
+                Quality::Fast => "Fast",
+                Quality::High => "High",
+                Quality::Best => "Best",
+            };
+            let cutoff = match effects.resampling.cutoff {
+                Some(cutoff) => format!("cutoff {}", percent(cutoff)),
+                None => "automatic cutoff".into(),
+            };
+            (format!("{} → {} kHz", khz(rate), khz(output.rate)), Some(format!("{quality} quality{DOT}{cutoff}")))
+        }
+    };
+    let resampler = Stage { name: "Resampler", value, hint, lines: Vec::new(), dim: !resampling };
+
+    let volume = Stage {
+        name: "Volume",
+        // Short of full never reads as full.
+        value: percent(if quieter { volume.min(0.99) } else { volume }),
+        hint: Some(format!("Set in sympHH, in {FLOAT}")),
+        lines: Vec::new(),
+        dim: false,
+    };
+
+    let kind = if output.float { " float" } else { "" };
+    let format = format!("{}-bit{kind}{DOT}{} kHz{DOT}{}", output.bits, khz(output.rate), channel_words(output.channels));
+    let mut lines = vec![Line { name: "Format", value: format, dim: false }];
+    if let Some(frames) = output.buffer_frames.filter(|_| output.rate > 0) {
+        let millis = (f64::from(frames) * 1000. / f64::from(output.rate)).round();
+        let value = format!("{} frames{DOT}{millis} ms", thousands(frames));
+        lines.push(Line { name: "Buffer asked for", value, dim: false });
+    }
+    // Neither word changes the sound: nothing is dithered.
+    let dither = if output.float { NOT_NEEDED } else { "None" };
+    lines.push(Line { name: "Dither", value: dither.into(), dim: true });
+    let output = Stage { name: "Output", value: output.host.clone(), hint: Some(output.device.clone()), lines, dim: false };
+
+    Report { stages: [decoder, processing, resampler, volume, output], changed }
+}
+
+/// The line under the rule at the foot of the panel.
+pub fn last_line(changed: &[&'static str]) -> String {
+    if changed.is_empty() { "Untouched by sympHH".into() } else { format!("Changed by sympHH: {}", changed.join(", ")) }
+}
+
+/// The song's quality on one line: "MP3 · 320 kbps · 44.1 kHz".
+pub fn quality_label(track: &Track, song_rate: Option<u32>) -> Option<String> {
+    let parts = track.quality_parts(song_rate);
+    (!parts.is_empty()).then(|| parts.join(DOT))
+}
+
+/// A rate in kHz, rounded as `Track::quality_parts` does: 44100 reads as 44.1.
+fn khz(hz: u32) -> String {
+    format!("{}", (hz as f32 / 100.).round() / 10.)
+}
+
+/// "−6.5 dB", "0.0 dB", "+3.0 dB".
+fn decibels(db: f32) -> String {
+    // Rounded first, so that what reads as nothing has no sign.
+    let tenths = (db * 10.).round() / 10.;
+    let sign = if tenths > 0. {
+        "+"
+    } else if tenths < 0. {
+        "−"
+    } else {
+        ""
+    };
+    format!("{sign}{:.1} dB", tenths.abs())
+}
+
+/// A share of 1.0 as a whole percent.
+fn percent(share: f32) -> String {
+    format!("{}%", (share * 100.).round())
+}
+
+fn channel_words(channels: u16) -> String {
+    match channels {
+        1 => "mono".into(),
+        2 => "stereo".into(),
+        more => format!("{more} channels"),
+    }
+}
+
+/// A whole number with a comma between each three digits.
+fn thousands(number: u32) -> String {
+    let digits = number.to_string();
+    let mut out = String::new();
+    for (i, digit) in digits.chars().enumerate() {
+        if i > 0 && (digits.len() - i).is_multiple_of(3) {
+            out.push(',');
+        }
+        out.push(digit);
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::library::Locator;
+    use crate::player::Output;
+
+    /// Everything a report is made from, to be changed one way per case.
+    struct Case {
+        track: Track,
+        playback: Playback,
+        levelled: Levelled,
+        volume: f32,
+        snapshot: Snapshot,
+    }
+
+    impl Case {
+        fn report(&self) -> Report {
+            report(&Facts {
+                track: &self.track,
+                playback: &self.playback,
+                levelled: self.levelled,
+                volume: self.volume,
+                snapshot: &self.snapshot,
+            })
+        }
+    }
+
+    fn preset(name: &str) -> [f32; 10] {
+        EQ_PRESETS.iter().find(|(known, _)| *known == name).unwrap().1
+    }
+
+    fn base() -> Case {
+        let track = Track {
+            source_id: "s".into(),
+            locator: Locator::Subsonic("t".into()),
+            title: "t".into(),
+            artist: "a".into(),
+            album: "b".into(),
+            album_artist: "a".into(),
+            disc: 1,
+            number: 1,
+            secs: 60,
+            added: 0,
+            cover: None,
+            cover_id: None,
+            bitrate: Some(320),
+            format: Some("MP3".into()),
+            bit_depth: None,
+            sample_rate: Some(44_100),
+            gain_track: None,
+            gain_album: None,
+            year: None,
+        };
+        let mut playback = Playback { levelling: Levelling::Track, ..Playback::default() };
+        playback.effects.eq_on = true;
+        playback.effects.eq = preset("Rock");
+        let output = Output {
+            host: "ALSA".into(),
+            device: "Default Audio Device".into(),
+            float: true,
+            bits: 32,
+            rate: 48_000,
+            channels: 2,
+            buffer_frames: Some(2_048),
+        };
+        Case {
+            track,
+            playback,
+            levelled: Levelled { db: -6.5, data: true },
+            volume: 0.8,
+            snapshot: Snapshot { song: Some((44_100, 2)), held_db: 0., output },
+        }
+    }
+
+    /// The base with nothing in the way of the sound.
+    fn untouched() -> Case {
+        let mut case = base();
+        case.track.format = Some("FLAC".into());
+        case.track.sample_rate = Some(48_000);
+        case.snapshot.song = Some((48_000, 2));
+        case.playback = Playback::default();
+        case.levelled = Levelled { db: 0., data: false };
+        case.volume = 1.;
+        case
+    }
+
+    fn line<'a>(stage: &'a Stage, name: &str) -> &'a Line {
+        stage.lines.iter().find(|line| line.name == name).unwrap_or_else(|| panic!("no {name} line"))
+    }
+
+    fn says(stage: &Stage, name: &str) -> (String, bool) {
+        let line = line(stage, name);
+        (line.value.clone(), line.dim)
+    }
+
+    fn lit(value: &str) -> (String, bool) {
+        (value.into(), false)
+    }
+
+    fn dim(value: &str) -> (String, bool) {
+        (value.into(), true)
+    }
+
+    fn lines(stage: &Stage) -> Vec<(&str, &str, bool)> {
+        stage.lines.iter().map(|line| (line.name, line.value.as_str(), line.dim)).collect()
+    }
+
+    fn head(stage: &Stage) -> (&str, &str, Option<&str>, bool) {
+        (stage.name, &stage.value, stage.hint.as_deref(), stage.dim)
+    }
+
+    #[test]
+    fn the_base_case_reads_as_the_mockup() {
+        let report = base().report();
+        let [decoder, processing, resampler, volume, output] = &report.stages;
+        assert_eq!(head(decoder), ("Decoder", "MP3", Some("44.1 kHz · stereo · 320 kbps"), false));
+        assert_eq!(head(processing), ("Processing", "32-bit float", None, false));
+        assert_eq!(
+            lines(processing),
+            [
+                ("Levelling", "Track · −6.5 dB", false),
+                ("Equaliser", "Rock", false),
+                ("Pre-amp", "0.0 dB", true),
+                ("Balance, mono, speed", "Off", true),
+                ("Limiter", "Idle", true),
+            ]
+        );
+        assert_eq!(head(resampler), ("Resampler", "44.1 → 48 kHz", Some("High quality · automatic cutoff"), false));
+        assert_eq!(head(volume), ("Volume", "80%", Some("Set in sympHH, in 32-bit float"), false));
+        assert_eq!(head(output), ("Output", "ALSA", Some("Default Audio Device"), false));
+        assert_eq!(
+            lines(output),
+            [
+                ("Format", "32-bit float · 48 kHz · stereo", false),
+                ("Buffer asked for", "2,048 frames · 43 ms", false),
+                ("Dither", "Not needed", true),
+            ]
+        );
+        assert!(decoder.lines.is_empty() && resampler.lines.is_empty() && volume.lines.is_empty());
+        assert_eq!(report.changed, ["levelling", "equaliser", "resampler", "volume"]);
+        assert_eq!(last_line(&report.changed), "Changed by sympHH: levelling, equaliser, resampler, volume");
+    }
+
+    #[test]
+    fn each_line_follows_its_setting() {
+        let mut case = base();
+        case.levelled = Levelled { db: -6., data: false };
+        assert_eq!(says(&case.report().stages[1], "Levelling"), lit("Track · no data · −6.0 dB"));
+        case.playback.levelling = Levelling::Album;
+        case.levelled = Levelled { db: 3., data: true };
+        assert_eq!(says(&case.report().stages[1], "Levelling"), lit("Album · +3.0 dB"));
+        // A gain of nothing changes nothing, and has no sign.
+        case.levelled = Levelled { db: 0., data: true };
+        assert_eq!(says(&case.report().stages[1], "Levelling"), dim("Album · 0.0 dB"));
+        assert!(!case.report().changed.contains(&"levelling"));
+        case.playback.levelling = Levelling::Off;
+        case.levelled = Levelled { db: 0., data: true };
+        assert_eq!(says(&case.report().stages[1], "Levelling"), dim("Off"));
+        assert!(!case.report().changed.contains(&"levelling"));
+
+        let mut case = base();
+        case.playback.effects.eq[0] += 1.;
+        assert_eq!(says(&case.report().stages[1], "Equaliser"), lit("Custom"));
+        case.playback.effects.eq = preset("Flat");
+        assert_eq!(says(&case.report().stages[1], "Equaliser"), dim("Flat"));
+        assert!(!case.report().changed.contains(&"equaliser"));
+        case.playback.effects.eq_on = false;
+        case.playback.effects.eq = preset("Rock");
+        assert_eq!(says(&case.report().stages[1], "Equaliser"), dim("Off"));
+        assert!(!case.report().changed.contains(&"equaliser"));
+
+        let mut case = base();
+        case.playback.effects.preamp = -2.5;
+        assert_eq!(says(&case.report().stages[1], "Pre-amp"), lit("−2.5 dB"));
+        assert!(case.report().changed.contains(&"pre-amp"));
+
+        let mut case = base();
+        case.playback.effects.mono = true;
+        case.playback.speed = 1.25;
+        let report = case.report();
+        assert_eq!(says(&report.stages[1], "Balance, mono, speed"), lit("Mono · 1.25×"));
+        assert!(report.changed.contains(&"mono") && report.changed.contains(&"speed"));
+        assert!(!report.changed.contains(&"balance"));
+
+        let mut case = base();
+        case.playback.effects.balance = -0.3;
+        let report = case.report();
+        assert_eq!(says(&report.stages[1], "Balance, mono, speed"), lit("Left 30%"));
+        assert!(report.changed.contains(&"balance"));
+        case.playback.effects.balance = 0.3;
+        case.playback.effects.mono = true;
+        assert_eq!(says(&case.report().stages[1], "Balance, mono, speed"), lit("Right 30% · Mono"));
+
+        let mut case = base();
+        case.snapshot.held_db = 1.2;
+        let report = case.report();
+        assert_eq!(says(&report.stages[1], "Limiter"), lit("Holding back 1.2 dB"));
+        assert!(report.changed.contains(&"limiter"));
+        case.snapshot.held_db = 0.06;
+        assert_eq!(says(&case.report().stages[1], "Limiter"), lit("Holding back 0.1 dB"));
+        // Too little to put a figure to, and still acting.
+        case.snapshot.held_db = 0.02;
+        let report = case.report();
+        assert_eq!(says(&report.stages[1], "Limiter"), lit("Holding back under 0.1 dB"));
+        assert!(report.changed.contains(&"limiter"));
+
+        let mut case = base();
+        case.playback.effects.resampling.cutoff = Some(0.95);
+        assert_eq!(case.report().stages[2].hint.as_deref(), Some("High quality · cutoff 95%"));
+        case.playback.effects.resampling.quality = Quality::Best;
+        assert_eq!(case.report().stages[2].hint.as_deref(), Some("Best quality · cutoff 95%"));
+        case.playback.effects.resampling.quality = Quality::Fast;
+        case.playback.effects.resampling.cutoff = None;
+        assert_eq!(case.report().stages[2].hint.as_deref(), Some("Fast quality · automatic cutoff"));
+
+        let mut case = base();
+        case.track.sample_rate = Some(48_000);
+        case.snapshot.song = Some((48_000, 2));
+        let report = case.report();
+        let said = head(&report.stages[2]);
+        assert_eq!(said, ("Resampler", "Not needed", Some("Song and output are both 48 kHz"), true));
+        assert!(!report.changed.contains(&"resampler"));
+
+        let mut case = base();
+        case.snapshot.output.buffer_frames = None;
+        let report = case.report();
+        let names: Vec<&str> = report.stages[4].lines.iter().map(|line| line.name).collect();
+        assert_eq!(names, ["Format", "Dither"]);
+
+        let mut case = base();
+        case.track.format = None;
+        case.track.bit_depth = Some(24);
+        let report = case.report();
+        assert_eq!(report.stages[0].value, "Unknown");
+        assert_eq!(report.stages[0].hint.as_deref(), Some("44.1 kHz · stereo · 24 bit · 320 kbps"));
+    }
+
+    #[test]
+    fn an_integer_output_says_so() {
+        let mut case = base();
+        case.snapshot.output.float = false;
+        case.snapshot.output.bits = 16;
+        let report = case.report();
+        assert_eq!(says(&report.stages[4], "Format"), lit("16-bit · 48 kHz · stereo"));
+        assert_eq!(says(&report.stages[4], "Dither"), dim("None"));
+        assert!(report.changed.contains(&"bit depth"), "a lossy song");
+        case.track.format = Some("FLAC".into());
+        case.track.bit_depth = Some(24);
+        assert!(case.report().changed.contains(&"bit depth"), "24 bits into 16");
+        case.track.bit_depth = Some(16);
+        assert!(!case.report().changed.contains(&"bit depth"), "16 bits into 16");
+        // On a float stream, never.
+        assert!(!base().report().changed.contains(&"bit depth"));
+    }
+
+    #[test]
+    fn channels_count_only_when_sound_is_mixed() {
+        let mut case = base();
+        case.snapshot.song = Some((44_100, 1));
+        let report = case.report();
+        assert!(!report.changed.contains(&"channels"), "a mono song on both of two channels");
+        assert_eq!(report.stages[0].hint.as_deref(), Some("44.1 kHz · mono · 320 kbps"));
+        case.snapshot.song = Some((44_100, 6));
+        let report = case.report();
+        assert!(report.changed.contains(&"channels"));
+        assert_eq!(report.stages[0].hint.as_deref(), Some("44.1 kHz · 6 channels · 320 kbps"));
+        // A mono song on any other number of channels is mixed.
+        case.snapshot.song = Some((44_100, 1));
+        case.snapshot.output.channels = 6;
+        assert!(case.report().changed.contains(&"channels"));
+    }
+
+    #[test]
+    fn nothing_in_the_way_reads_untouched() {
+        let report = untouched().report();
+        assert!(report.changed.is_empty(), "{:?}", report.changed);
+        assert_eq!(last_line(&report.changed), "Untouched by sympHH");
+    }
+
+    #[test]
+    fn balance_and_mono_count_only_on_the_songs_they_touch() {
+        // Dsp mixes to mono only with more than one channel, and balances only two.
+        let mut case = untouched();
+        case.snapshot.song = Some((48_000, 1));
+        case.playback.effects.mono = true;
+        case.playback.effects.balance = -0.3;
+        let report = case.report();
+        assert_eq!(last_line(&report.changed), "Untouched by sympHH");
+        assert_eq!(says(&report.stages[1], "Balance, mono, speed"), dim("Left 30% · Mono"));
+        // Speed touches any song.
+        case.playback.speed = 1.25;
+        let report = case.report();
+        assert_eq!(says(&report.stages[1], "Balance, mono, speed"), lit("Left 30% · Mono · 1.25×"));
+        assert_eq!(report.changed, ["speed"]);
+
+        let mut case = untouched();
+        case.snapshot.song = Some((48_000, 6));
+        case.playback.effects.balance = -0.3;
+        let report = case.report();
+        assert!(!report.changed.contains(&"balance"));
+        assert_eq!(says(&report.stages[1], "Balance, mono, speed"), dim("Left 30%"));
+        case.playback.effects.mono = true;
+        let report = case.report();
+        assert!(report.changed.contains(&"mono") && !report.changed.contains(&"balance"));
+        assert_eq!(says(&report.stages[1], "Balance, mono, speed"), lit("Left 30% · Mono"));
+
+        // Stereo, and a song not yet sounding, whose channels are not known.
+        for song in [Some((48_000, 2)), None] {
+            case.snapshot.song = song;
+            let report = case.report();
+            assert!(report.changed.contains(&"balance") && report.changed.contains(&"mono"), "{song:?}");
+            assert_eq!(says(&report.stages[1], "Balance, mono, speed"), lit("Left 30% · Mono"));
+        }
+    }
+
+    #[test]
+    fn the_equaliser_counts_only_when_a_band_runs() {
+        let mut case = untouched();
+        case.playback.effects.eq_on = true;
+        case.playback.effects.eq[9] = 3.;
+        case.snapshot.song = Some((22_050, 2));
+        let report = case.report();
+        assert!(!report.changed.contains(&"equaliser"), "16 kHz is above what 22.05 kHz carries");
+        assert_eq!(says(&report.stages[1], "Equaliser"), dim("Custom"));
+        case.snapshot.song = Some((44_100, 2));
+        let report = case.report();
+        assert!(report.changed.contains(&"equaliser"));
+        assert_eq!(says(&report.stages[1], "Equaliser"), lit("Custom"));
+        // With the rate unknown, only the gain is looked at.
+        case.snapshot.song = None;
+        case.track.sample_rate = None;
+        assert!(case.report().changed.contains(&"equaliser"));
+        // Too small a gain to run a filter.
+        case.playback.effects.eq[9] = 0.05;
+        assert!(!case.report().changed.contains(&"equaliser"));
+    }
+
+    #[test]
+    fn below_full_volume_never_reads_full() {
+        let mut case = untouched();
+        case.volume = 0.996;
+        let report = case.report();
+        assert_eq!(report.stages[3].value, "99%");
+        assert_eq!(report.changed, ["volume"]);
+        case.volume = 1.;
+        let report = case.report();
+        assert_eq!(report.stages[3].value, "100%");
+        assert!(report.changed.is_empty());
+    }
+
+    #[test]
+    fn the_changed_list_keeps_the_specs_order() {
+        let mut case = base();
+        case.playback.effects.preamp = 3.;
+        case.playback.effects.balance = 0.5;
+        case.playback.effects.mono = true;
+        case.playback.speed = 1.25;
+        case.snapshot.held_db = 1.2;
+        case.snapshot.output.float = false;
+        case.snapshot.output.bits = 16;
+        // Balance needs a stereo song and "channels" one that is not, so no song has both.
+        assert_eq!(
+            case.report().changed,
+            ["levelling", "equaliser", "pre-amp", "balance", "mono", "speed", "resampler", "volume", "limiter", "bit depth"]
+        );
+        case.snapshot.song = Some((44_100, 6));
+        assert_eq!(
+            case.report().changed,
+            [
+                "levelling",
+                "equaliser",
+                "pre-amp",
+                "mono",
+                "speed",
+                "resampler",
+                "channels",
+                "volume",
+                "limiter",
+                "bit depth",
+            ]
+        );
+    }
+
+    #[test]
+    fn a_song_not_yet_sounding_uses_the_tracks_own_facts() {
+        let mut case = base();
+        case.snapshot.song = None;
+        let report = case.report();
+        assert_eq!(report.stages[0].hint.as_deref(), Some("44.1 kHz · 320 kbps"));
+        assert_eq!(report.stages[2].value, "44.1 → 48 kHz");
+        assert!(!report.changed.contains(&"channels"));
+        case.track.sample_rate = None;
+        case.track.bitrate = None;
+        let report = case.report();
+        assert_eq!(report.stages[0].hint, None);
+        assert_eq!(head(&report.stages[2]), ("Resampler", "—", None, true));
+        assert!(!report.changed.contains(&"resampler"));
+    }
+
+    #[test]
+    fn the_quality_label_joins_with_dots() {
+        let mut case = base();
+        assert_eq!(quality_label(&case.track, None).as_deref(), Some("MP3 · 320 kbps · 44.1 kHz"));
+        case.track.sample_rate = None;
+        assert_eq!(quality_label(&case.track, Some(48_000)).as_deref(), Some("MP3 · 320 kbps · 48 kHz"));
+        case.track.format = None;
+        case.track.bitrate = None;
+        assert_eq!(quality_label(&case.track, None), None);
+    }
+}

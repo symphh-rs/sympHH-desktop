@@ -12,7 +12,7 @@ use std::time::Duration;
 
 use gpui_kit::assets::IconName as Lucide;
 use gpui_kit::base::ScrollBounce;
-use gpui_kit::component::button::{Button, ButtonRounded, ButtonVariants as _};
+use gpui_kit::component::button::{Button, ButtonCustomVariant, ButtonRounded, ButtonVariants as _};
 use gpui_kit::component::checkbox::Checkbox;
 use gpui_kit::component::radio::Radio;
 use gpui_kit::component::scroll::{ScrollableElement as _, Scrollbar, ScrollbarMode};
@@ -22,16 +22,17 @@ use gpui_kit::component::kbd::Kbd;
 use gpui_kit::component::menu::{ContextMenuExt as _, DropdownMenu as _, PopupMenuItem};
 use gpui_kit::component::slider::{Slider, SliderEvent, SliderState, SliderValue};
 use gpui_kit::component::{
-    Disableable as _, Icon, IconName, InteractiveElementExt as _, Selectable as _, Sizable as _, Theme, TitleBar, h_flex, v_flex,
+    Disableable as _, Icon, IconName, InteractiveElementExt as _, Placement, Selectable as _, Sizable as _, Theme, TitleBar, h_flex, v_flex,
 };
 use gpui_kit::prelude::*;
 use gpui_kit::*;
 
+use crate::audio_info;
 use crate::backdrop::{self, Mood};
 use crate::dictionary::{self, Dictionary};
 use crate::drawing::{self, Motion};
 use crate::covers::Covers;
-use crate::config::{self, Across, Collections, LyricPlace, Levelling, LyricsChoice, Playlist, Repeat, ColorStyle, LyricsSize, PlayerLayout, PlayerPanel, VisualLayout, Visualizer, Settings, SourceConfig, SourceKind, ThemeChoice};
+use crate::config::{self, Across, Collections, LyricPlace, Levelling, LyricsChoice, Playback, Playlist, Repeat, ColorStyle, LyricsSize, PlayerLayout, PlayerPanel, VisualLayout, Visualizer, Settings, SourceConfig, SourceKind, ThemeChoice};
 use crate::library::{
     Library, LyricLine, LyricsTiming, Locator, SourceArtist, Track, TrackKey, current_lyric, format_time, hue_of, lyric_move,
     parse_lyrics, until_next_lyric,
@@ -39,6 +40,7 @@ use crate::library::{
 use crate::media::{self, Media};
 use crate::material::{self, DISPLAY_FONT, Material as _, Palette, art};
 use crate::player::{Audio, EQ_BANDS, EQ_PRESETS, EQ_RANGE, Player};
+use crate::resample::{Quality, Resampling};
 use crate::scrobble::{Listening, Reporter};
 use crate::sources::subsonic::{PlaylistInfo, ServerLibrary};
 use crate::sources::{self, ServerKind};
@@ -49,6 +51,8 @@ const ROW: Pixels = px(56.);
 const STILL_PLAYING_EVERY: Duration = Duration::from_secs(30);
 /// Width of the navigation rail.
 const RAIL: Pixels = px(88.);
+/// Where the Cutoff slider rests, in percent, while the cutoff is automatic.
+const CUTOFF_RESTING: f32 = 95.;
 
 actions!(
     symphh,
@@ -152,7 +156,7 @@ const ABOUT_BUILT_WITH: [Credit; 15] = [
     Credit { role: "Interface", name: "GPUI", what: "The interface framework from the Zed editor.", url: "https://github.com/zed-industries/gpui", icon: Lucide::AppWindow, picture: Some("credits/gpui.png") },
     Credit { role: "Widgets", name: "GPUI Kit", what: "Buttons, sliders, menus and the rest of the widgets, from Longbridge.", url: "https://github.com/longbridge/gpui-kit", icon: Lucide::Blocks, picture: Some("credits/gpui-kit.png") },
     Credit { role: "Icons", name: "Lucide", what: "The icons.", url: "https://lucide.dev", icon: Lucide::Shapes, picture: Some("credits/lucide.png") },
-    Credit { role: "Audio", name: "rodio and Symphonia", what: "Decoding and playing audio.", url: "https://github.com/RustAudio/rodio", icon: Lucide::AudioWaveform, picture: Some("credits/rodio.png") },
+    Credit { role: "Audio", name: "rodio, Symphonia and rubato", what: "Decoding, resampling and playing audio.", url: "https://github.com/RustAudio/rodio", icon: Lucide::AudioWaveform, picture: Some("credits/rodio.png") },
     Credit { role: "Tags", name: "Lofty", what: "Reading tags and embedded covers from music files.", url: "https://github.com/Serial-ATA/lofty-rs", icon: Lucide::Tags, picture: None },
     Credit { role: "Japanese words", name: "Lindera and IPADIC", what: "Splitting Japanese into words and finding their readings, with the IPA dictionary.", url: "https://github.com/lindera/lindera", icon: Lucide::Scissors, picture: Some("credits/lindera.png") },
     Credit { role: "Japanese dictionary", name: "SudachiDict", what: "A larger dictionary for Japanese readings, from Works Applications.", url: "https://github.com/WorksApplications/SudachiDict", icon: Lucide::BookA, picture: Some("credits/sudachidict.png") },
@@ -1109,6 +1113,8 @@ pub struct Shell {
     lyric_longer: bool,
     /// Whether the dialog that sets them is open, over the Lyrics panel.
     timing_open: bool,
+    /// Whether the Audio info panel is open, over the now-playing page.
+    audio_info_open: bool,
     lyric_delay_slider: Entity<SliderState>,
     lyric_speed_slider: Entity<SliderState>,
     /// The Ctrl+/ shortcuts overlay is open.
@@ -1214,6 +1220,11 @@ pub struct Shell {
     /// Sliders of the Playback settings.
     eq_sliders: Vec<Entity<SliderState>>,
     preamp_slider: Entity<SliderState>,
+    levelling_preamp_slider: Entity<SliderState>,
+    unlevelled_slider: Entity<SliderState>,
+    cutoff_slider: Entity<SliderState>,
+    /// The cutoff in percent while its slider is held: it is set on release.
+    cutoff_dragged: Option<f32>,
     balance_slider: Entity<SliderState>,
     crossfade_slider: Entity<SliderState>,
     speed_slider: Entity<SliderState>,
@@ -1246,6 +1257,19 @@ impl Shell {
             .collect();
         let preamp_slider = cx.new(|_| {
             SliderState::new().min(-EQ_RANGE).max(EQ_RANGE).step(0.5).default_value(playback.effects.preamp)
+        });
+        let level_slider = |db: f32, cx: &mut Context<Self>| {
+            let most = Playback::LEVEL_MOST;
+            cx.new(|_| SliderState::new().min(-most).max(most).step(0.5).default_value(db))
+        };
+        let levelling_preamp_slider = level_slider(playback.levelling_preamp, cx);
+        let unlevelled_slider = level_slider(playback.unlevelled_gain, cx);
+        let cutoff_slider = cx.new(|_| {
+            SliderState::new()
+                .min(Resampling::CUTOFF_LEAST * 100.)
+                .max(Resampling::CUTOFF_MOST * 100.)
+                .step(1.)
+                .default_value(playback.effects.resampling.cutoff.map_or(CUTOFF_RESTING, |cutoff| cutoff * 100.))
         });
         let balance_slider =
             cx.new(|_| SliderState::new().min(-1.).max(1.).step(0.05).default_value(playback.effects.balance));
@@ -1423,6 +1447,7 @@ impl Shell {
             lyric_timing: LyricsTiming::default(),
             lyric_longer: false,
             timing_open: false,
+            audio_info_open: false,
             lyric_delay_slider,
             lyric_speed_slider,
             lyric_target: None,
@@ -1486,6 +1511,10 @@ impl Shell {
             sleep_choice: 0,
             eq_sliders,
             preamp_slider,
+            levelling_preamp_slider,
+            unlevelled_slider,
+            cutoff_slider,
+            cutoff_dragged: None,
             balance_slider,
             crossfade_slider,
             speed_slider,
@@ -2354,6 +2383,7 @@ impl Shell {
         if self.timing_open {
             self.close_lyric_timing(cx);
         } else {
+            self.audio_info_open = false;
             self.timing_open = true;
             self.show_lyric_timing(window, cx);
         }
@@ -2525,6 +2555,161 @@ impl Shell {
                                 ))),
                         ),
                 )
+    }
+
+    /// The song's quality in the now-playing page's header: open the Audio
+    /// info panel, or close it.
+    fn toggle_audio_info(&mut self, cx: &mut Context<Self>) {
+        self.audio_info_open = !self.audio_info_open;
+        if self.audio_info_open {
+            self.close_lyric_timing(cx);
+        }
+        cx.notify();
+    }
+
+    /// What happens to the playing song's sound on its way out, stage by
+    /// stage, as it plays. It stays until closed: by its cross, the button,
+    /// Escape, or leaving the page. Never taller than the room it is given:
+    /// in less, it scrolls.
+    fn audio_info_dialog(&self, p: Palette, cx: &mut Context<Self>) -> Stateful<Div> {
+        /// How strongly what is not changing the sound is drawn.
+        const DIM: f32 = 0.45;
+        const ICONS: [Lucide; 5] =
+            [Lucide::FileMusic, Lucide::SlidersHorizontal, Lucide::AudioWaveform, Lucide::Volume2, Lucide::Speaker];
+        let panel = v_flex()
+            .id("audio-info-dialog")
+            .w(px(364.))
+            .max_w_full()
+            .max_h_full()
+            .overflow_y_scroll()
+            .px_5()
+            .pt_4()
+            .pb_4()
+            .rounded(px(24.))
+            .bg(p.surface_container_high)
+            .border_1()
+            .border_color(p.outline_variant)
+            .shadow_lg()
+            // The page under it is not hovered or clicked through it.
+            .occlude()
+            .child(
+                h_flex()
+                    .flex_none()
+                    .mb(px(10.))
+                    .justify_between()
+                    .items_center()
+                    .child(div().font_family(DISPLAY_FONT).text_lg().font_weight(FontWeight::MEDIUM).child("Audio info"))
+                    .child(icon_button("audio-info-close", IconName::Close, "Close (Esc)").on_click(cx.listener(
+                        |this, _, _, cx| {
+                            this.audio_info_open = false;
+                            cx.notify();
+                        },
+                    ))),
+            );
+        let (Some(track), Some(player)) = (self.current(), &self.player) else { return panel };
+        let report = audio_info::report(&audio_info::Facts {
+            track,
+            playback: &self.settings.playback,
+            levelled: self.settings.playback.levelling_of(track),
+            volume: if self.muted.is_some() { 0. } else { single(self.volume.read(cx).value()) },
+            snapshot: &player.snapshot(),
+        });
+        let last = report.stages.len() - 1;
+        let stages = report.stages.into_iter().zip(ICONS).enumerate().map(|(n, (stage, icon))| {
+            let dim = stage.dim;
+            // The stage's badge, and the line that joins it to the next one's.
+            let badge = v_flex()
+                .flex_none()
+                .w(px(28.))
+                .items_center()
+                .child(
+                    h_flex()
+                        .flex_none()
+                        .size(px(28.))
+                        .justify_center()
+                        .rounded_full()
+                        .bg(p.secondary_container)
+                        .text_color(p.on_secondary_container)
+                        .child(Icon::new(icon).with_size(px(15.))),
+                )
+                .when(n < last, |d| d.child(div().flex_1().w(px(2.)).my(px(4.)).bg(p.outline_variant)));
+            let head = h_flex()
+                .h(px(28.))
+                .gap_3()
+                .justify_between()
+                .items_center()
+                .child(div().flex_none().text_sm().font_weight(FontWeight::MEDIUM).child(stage.name))
+                .child(
+                    div()
+                        .min_w_0()
+                        .truncate()
+                        .font_family(DISPLAY_FONT)
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_size(px(20.))
+                        .line_height(px(24.))
+                        .text_color(p.primary)
+                        .when(dim, |d| d.opacity(DIM))
+                        .child(stage.value),
+                );
+            let hint = stage.hint.map(|hint| {
+                div()
+                    .text_xs()
+                    .line_height(px(16.))
+                    .text_color(p.on_surface_variant)
+                    .when(dim, |d| d.opacity(DIM))
+                    .child(hint)
+            });
+            let has_lines = !stage.lines.is_empty();
+            let lines = stage.lines.into_iter().map(|line| {
+                h_flex()
+                    .h(px(20.))
+                    .gap_3()
+                    .justify_between()
+                    .items_center()
+                    .text_xs()
+                    .when(line.dim, |d| d.opacity(DIM))
+                    .child(div().flex_none().text_color(p.on_surface_variant).child(line.name))
+                    .child(div().min_w_0().truncate().text_color(p.on_surface).child(line.value))
+            });
+            div()
+                .flex()
+                .flex_none()
+                .gap_3()
+                .child(badge)
+                .child(
+                    v_flex()
+                        .flex_1()
+                        .min_w_0()
+                        .pb(px(15.))
+                        .child(head)
+                        .children(hint)
+                        .when(has_lines, |d| d.child(v_flex().pt(px(2.)).children(lines))),
+                )
+        });
+        let line = audio_info::last_line(&report.changed);
+        // Its first words stand out from the list after them.
+        let lead = line.find(':').map_or(line.len(), |colon| colon + 1);
+        let strong =
+            HighlightStyle { color: Some(p.on_surface.into()), font_weight: Some(FontWeight::MEDIUM), ..Default::default() };
+        panel.children(stages).child(
+            div()
+                .flex()
+                .flex_none()
+                .pt_3()
+                .gap(px(10.))
+                .border_t_1()
+                .border_color(p.outline_variant)
+                .child(div().flex_none().mt(px(4.)).size(px(8.)).rounded_full().bg(p.primary))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .text_xs()
+                        .line_height(px(16.))
+                        .text_color(p.on_surface_variant)
+                        .child(StyledText::new(line).with_highlights([(0..lead, strong)])),
+                ),
+        )
     }
 
     /// Where the song is in the lyrics' own time: its position, by the delay
@@ -3474,12 +3659,7 @@ impl Shell {
 
     /// Volume-levelling gain for a track under the current setting, in decibels.
     fn gain_of(&self, track: &Track) -> f32 {
-        let gain = match self.settings.playback.levelling {
-            Levelling::Off => None,
-            Levelling::Track => track.gain_track.or(track.gain_album),
-            Levelling::Album => track.gain_album.or(track.gain_track),
-        };
-        gain.unwrap_or(0.).clamp(-18., 12.)
+        self.settings.playback.levelling_of(track).db
     }
 
     /// Song-cache files that must not be removed: the one playing and the one lined up.
@@ -3895,9 +4075,13 @@ impl Shell {
                 player.fade_to(0., 0.15);
                 cx.spawn(async move |this, cx| {
                     cx.background_executor().timer(Duration::from_millis(170)).await;
-                    this.update(cx, |this, _| {
+                    this.update(cx, |this, cx| {
                         if let (Some(player), false) = (&this.player, this.playing) {
                             player.pause();
+                            // Only now does the limiter rest, and no tick tells of it.
+                            if this.audio_info_open {
+                                cx.notify();
+                            }
                         }
                     })
                     .ok();
@@ -3973,6 +4157,29 @@ impl Shell {
             this.settings.playback.effects.preamp = gain;
             this.playback_changed(released, cx);
         }));
+        watching.push(cx.subscribe(&self.levelling_preamp_slider, |this, _, event: &SliderEvent, cx| {
+            let (db, released) = value(event);
+            this.settings.playback.levelling_preamp = db;
+            this.playback_changed(released, cx);
+        }));
+        watching.push(cx.subscribe(&self.unlevelled_slider, |this, _, event: &SliderEvent, cx| {
+            let (db, released) = value(event);
+            this.settings.playback.unlevelled_gain = db;
+            this.playback_changed(released, cx);
+        }));
+        watching.push(cx.subscribe(&self.cutoff_slider, |this, _, event: &SliderEvent, cx| {
+            let (percent, released) = value(event);
+            // Every new cutoff makes the player build a new filter, so only the
+            // one it is let go at is set.
+            if released {
+                this.cutoff_dragged = None;
+                this.settings.playback.effects.resampling.cutoff = Some(percent / 100.);
+                this.playback_changed(true, cx);
+            } else {
+                this.cutoff_dragged = Some(percent);
+                cx.notify();
+            }
+        }));
         watching.push(cx.subscribe(&self.balance_slider, |this, _, event: &SliderEvent, cx| {
             let (balance, released) = value(event);
             // Snap to the middle when close, so centre is easy to find.
@@ -4016,6 +4223,10 @@ impl Shell {
         if let Some(player) = &self.player {
             player.set_effects(&self.settings.playback.effects);
             player.set_speed(self.settings.playback.speed);
+            let current = self.current().map_or(0., |track| self.gain_of(track));
+            let next = self.next_up.and_then(|n| self.queue.get(n)).map(|track| self.gain_of(track));
+            let (playing, lined_up) = gains_to_set(current, next, self.gapless_queued, player.loaded());
+            player.set_gains(playing, lined_up);
         }
         if save {
             self.save_settings();
@@ -4110,12 +4321,27 @@ impl Shell {
                 p,
             ));
 
-        // ---- Sound
-        let sound = card("Sound")
+        // ---- Volume levelling
+        let level_row = |label: &'static str, detail: &'static str, db: f32, slider: &Entity<SliderState>| {
+            let off = playback.levelling == Levelling::Off;
+            setting_row(
+                label,
+                detail,
+                h_flex()
+                    .gap_3()
+                    .items_center()
+                    // A disabled slider keeps its look, so the control is dimmed here.
+                    .when(off, |row| row.opacity(0.5))
+                    .child(div().w(px(72.)).text_sm().text_right().child(signed(db)))
+                    .child(div().w(px(220.)).child(Slider::new(slider).accessibility_label(label).disabled(off))),
+                p,
+            )
+        };
+        let levelling = card("Volume levelling")
             .child(setting_row(
-                "Volume levelling",
+                "Levelling",
                 "Evens out loudness using ReplayGain data. Track makes every song equally loud; \
-                 Album keeps an album's own quiet and loud songs. Songs without the data are left alone.",
+                 Album keeps an album's own quiet and loud songs.",
                 segmented(
                     "levelling",
                     &["Off", "Track", "Album"],
@@ -4135,6 +4361,74 @@ impl Shell {
                 ),
                 p,
             ))
+            .child(level_row(
+                "Pre-amp",
+                "Added to every song that has ReplayGain data. Raise it if levelled music is too quiet.",
+                playback.levelling_preamp,
+                &self.levelling_preamp_slider,
+            ))
+            .child(level_row(
+                "Songs without ReplayGain",
+                "The level for songs that carry no data, so they do not jump out as louder than the rest.",
+                playback.unlevelled_gain,
+                &self.unlevelled_slider,
+            ));
+
+        // ---- Resampling
+        let cutoff = effects.resampling.cutoff;
+        let cutoff_shown = self.cutoff_dragged.or(cutoff.map(|cutoff| cutoff * 100.));
+        let resampling = card("Resampling")
+            .child(setting_row(
+                "Quality",
+                "Used when a song's sample rate is not the output's. Best takes a little more of the processor.",
+                segmented(
+                    "resampler-quality",
+                    &["Fast", "High", "Best"],
+                    match effects.resampling.quality {
+                        Quality::Fast => 0,
+                        Quality::High => 1,
+                        Quality::Best => 2,
+                    },
+                    cx.listener(|this, picked: &Vec<usize>, _, cx| {
+                        this.settings.playback.effects.resampling.quality = match picked.first() {
+                            Some(0) => Quality::Fast,
+                            Some(2) => Quality::Best,
+                            _ => Quality::High,
+                        };
+                        this.playback_changed(true, cx);
+                    }),
+                ),
+                p,
+            ))
+            .child(setting_row(
+                "Cutoff",
+                "How much of the top of the range is kept before the filter closes. Automatic suits nearly everything.",
+                h_flex()
+                    .gap_3()
+                    .items_center()
+                    .child(div().w(px(72.)).text_sm().text_right().child(match cutoff_shown {
+                        Some(percent) => format!("{percent:.0}%"),
+                        None => "Automatic".to_string(),
+                    }))
+                    .child(div().w(px(220.)).child(Slider::new(&self.cutoff_slider).accessibility_label("Cutoff")))
+                    .child(
+                        Button::new("cutoff-reset")
+                            .ghost()
+                            .rounded(ButtonRounded::Size(px(20.)))
+                            .label("Reset")
+                            .disabled(cutoff.is_none())
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.settings.playback.effects.resampling.cutoff = None;
+                                this.cutoff_slider
+                                    .update(cx, |slider, cx| slider.set_value(CUTOFF_RESTING, window, cx));
+                                this.playback_changed(true, cx);
+                            })),
+                    ),
+                p,
+            ));
+
+        // ---- Sound
+        let sound = card("Sound")
             .child(setting_row(
                 "Speed",
                 "Slower or faster playback. Pitch moves with it.",
@@ -4294,7 +4588,15 @@ impl Shell {
                 p,
             ));
 
-        v_flex().gap_8().child(equaliser).child(sound).child(transitions).child(queue).into_any_element()
+        v_flex()
+            .gap_8()
+            .child(equaliser)
+            .child(levelling)
+            .child(resampling)
+            .child(sound)
+            .child(transitions)
+            .child(queue)
+            .into_any_element()
     }
 
     /// Off, then all, then one.
@@ -4456,6 +4758,7 @@ impl Shell {
             return;
         }
         self.close_lyric_timing(cx);
+        self.audio_info_open = false;
         self.visualizer_open = true;
         self.visual_lyric_at = None;
         self.visual_ring_at = across(self.settings.visual_layout.ring);
@@ -4520,6 +4823,10 @@ impl Shell {
             return;
         }
         let on_player = self.view == View::Player && self.search.read(cx).value().trim().is_empty();
+        if on_player && std::mem::take(&mut self.audio_info_open) {
+            cx.notify();
+            return;
+        }
         if timing_on_screen(self.timing_open, on_player, self.visualizer_open, self.settings.player_panel) {
             self.close_lyric_timing(cx);
             cx.notify();
@@ -4810,6 +5117,10 @@ impl Shell {
         // Only the seek bar and the time beside it have changed.
         self.bar_seek.update(cx, |_, cx| cx.notify());
         self.page_seek.update(cx, |_, cx| cx.notify());
+        // And what the Audio info panel tells of the sound.
+        if self.audio_info_open {
+            cx.notify();
+        }
     }
 
     // ---- Chrome --------------------------------------------------------
@@ -4957,8 +5268,9 @@ impl Shell {
     }
 
     fn show(&mut self, place: Place, window: &mut Window, cx: &mut Context<Self>) {
-        // The dialog for the lyrics' timing belongs to the page being left.
+        // These belong to the page being left.
         self.close_lyric_timing(cx);
+        self.audio_info_open = false;
         // One position serves every list of this kind, so one that is opened
         // anew starts at its top. Back from the now-playing page it stays.
         if self.view == View::Playlists
@@ -5417,6 +5729,33 @@ impl Shell {
                 .tooltip(tip)
         };
         let seek = self.page_seek.clone();
+        // The song's quality, which opens the Audio info panel: in words
+        // where the header has room for them, else the icon alone.
+        let quality = self.player.as_ref().map(|player| {
+            let label = audio_info::quality_label(track, player.song_rate())
+                .filter(|_| crate::now_playing::quality_fits(self.pane.0, names));
+            let surface = p.surface_container_high.into();
+            let look = ButtonCustomVariant::new(cx)
+                .foreground(p.on_surface_variant.into())
+                .hover(surface)
+                .active(surface);
+            let name = label.as_ref().map_or("Audio info".into(), |label| format!("Audio info: {label}"));
+            Button::new("audio-info")
+                .custom(look)
+                .rounded(ButtonRounded::Size(px(16.)))
+                .h(px(32.))
+                .map(|button| if label.is_some() { button.pl_3().pr(px(10.)) } else { button.w(px(32.)).px_0() })
+                .selected(self.audio_info_open)
+                .aria_expanded(self.audio_info_open)
+                .cursor_pointer()
+                .tooltip("Audio info")
+                // Above it is the title bar's search field.
+                .tooltip_placement(Placement::Bottom)
+                .accessibility_label(name)
+                .on_click(cx.listener(|this, _, _, cx| this.toggle_audio_info(cx)))
+                .children(label.map(|label| div().text_xs().child(label)))
+                .child(Icon::new(Lucide::Info).with_size(px(15.)))
+        });
 
         let header = h_flex()
             .flex_none()
@@ -5437,7 +5776,7 @@ impl Shell {
                 h_flex()
                     .gap_3()
                     .items_center()
-                    .when_some(source, |d, (label, local)| {
+                    .child(h_flex().gap_2().items_center().children(quality).when_some(source, |d, (label, local)| {
                         d.child(
                             h_flex()
                                 .gap_1p5()
@@ -5447,7 +5786,7 @@ impl Shell {
                                 .child(Icon::new(if local { Lucide::HardDrive } else { Lucide::Server }).small())
                                 .child(label),
                         )
-                    })
+                    }))
                     // One track for what can sit beside the player. The one
                     // that does is filled; the visualiser is a view of its
                     // own, so it never is.
@@ -5794,7 +6133,34 @@ impl Shell {
             }
         };
 
-        v_flex().flex_1().min_h_0().w_full().min_w_0().child(header).child(body).into_any_element()
+        // Over the right of the page with the cover on top. With the cover on
+        // the left the controls are there, so it lies over the cover: from the
+        // cover's top where the page is high enough for that, else further up.
+        let info = self.audio_info_open.then(|| {
+            let layer = div().absolute().top_0().bottom(px(12.)).left(px(18.)).right(px(18.)).flex();
+            let dialog = self.audio_info_dialog(p, cx);
+            match layout {
+                PlayerLayout::Stacked => layer.justify_end().items_start().child(dialog),
+                PlayerLayout::Beside => {
+                    // The header is 72 high, and 24 are kept free under the cover.
+                    let cover_top = ((self.pane.1 - 72. - 24. - art) / 2.).max(0.);
+                    layer
+                        .flex_col()
+                        .items_start()
+                        .pl(px(18.))
+                        .child(div().h(px(cover_top + 12.)).min_h_0())
+                        .child(dialog.flex_shrink_0())
+                }
+            }
+        });
+        v_flex()
+            .flex_1()
+            .min_h_0()
+            .w_full()
+            .min_w_0()
+            .child(header)
+            .child(body.relative().children(info))
+            .into_any_element()
     }
 
     /// The queue or the lyrics, beside the player on the now-playing page.
@@ -6191,7 +6557,7 @@ impl Shell {
     /// artist and album under it, then the audio's quality, either as one
     /// line of strong type (FLAC / 16 BIT / 989 KBPS / 44.1 KHZ) or as pills.
     fn visual_info(&self, track: &Track, p: Palette) -> AnyElement {
-        let rate = self.player.as_ref().map(|player| player.recent().1).filter(|rate| *rate > 0);
+        let rate = self.player.as_ref().and_then(Player::song_rate);
         let source = self.source(&track.source_id).map(|s| s.label().to_string());
         let length = (track.secs > 0).then(|| format_time(track.secs));
         // The circular styles already show the cover in their middle; the
@@ -10339,6 +10705,10 @@ impl Render for Shell {
         if self.visualizer_open && self.current().is_none() {
             self.visualizer_open = false;
         }
+        // Nor anything to tell of.
+        if self.audio_info_open && self.current().is_none() {
+            self.audio_info_open = false;
+        }
         // Keep the screen on while the visualiser shows music playing, and only then.
         let watching = self.visualizer_open && self.playing;
         if watching && self.awake.is_none() && !self.awake_unavailable {
@@ -11534,6 +11904,18 @@ fn colour_pieces(length: f32) -> Vec<(f32, f32)> {
     (0..pieces as usize).map(|n| (at(n as f32), at(n as f32 + 1.))).collect()
 }
 
+/// The levelling gains for the song that is sounding and for the one lined up
+/// behind it, 0 where there is none. `loaded` is how many songs the deck holds:
+/// after a gapless join, and until the app notices it, only the lined-up one is
+/// left. Both gains are then its own: until its first sound the player still
+/// counts the song before it as sounding, and takes it for the one behind.
+fn gains_to_set(current: f32, next: Option<f32>, queued: bool, loaded: usize) -> (f32, f32) {
+    match next.filter(|_| queued) {
+        Some(next) if loaded <= 1 => (next, next),
+        next => (current, next.unwrap_or(0.)),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     // Not `super::*`: GPUI has a `test` attribute of its own.
@@ -11545,8 +11927,20 @@ mod tests {
         readings_of,
         ring_turn, ruby_spread, should_fetch,
         artist_tracks, colour_pieces, drifted, held_tracks, mixed, no_rows_text, seek_redraw, server_playlist_detail, thin_out,
-        unknown_tracks, wanted_pictures,
+        unknown_tracks, wanted_pictures, gains_to_set,
     };
+
+    #[test]
+    fn the_new_gains_go_to_the_song_that_is_sounding() {
+        // Arguments: current track's gain, the next one's, whether it is queued, songs on the deck.
+        // Nothing lined up, though the next one may be planned.
+        assert_eq!(gains_to_set(-6., None, false, 1), (-6., 0.));
+        assert_eq!(gains_to_set(-6., Some(-12.), false, 1), (-6., 0.));
+        // Lined up, not yet joined.
+        assert_eq!(gains_to_set(-6., Some(-12.), true, 2), (-6., -12.));
+        // Joined, before the app has noticed.
+        assert_eq!(gains_to_set(-6., Some(-12.), true, 1), (-12., -12.));
+    }
 
     #[test]
     fn every_credit_says_what_for_and_where() {

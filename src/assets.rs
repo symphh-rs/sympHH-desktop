@@ -65,6 +65,9 @@ gpui_kit::assets::icon_assets!(
         RotateCcw,
         SlidersHorizontal,
         Sparkles,
+        FileMusic,
+        Info,
+        Speaker,
     ]
 );
 

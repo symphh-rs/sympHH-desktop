@@ -7,7 +7,7 @@ use anyhow::{Context as _, Result};
 use serde::{Deserialize, Serialize};
 
 use crate::dictionary::Dictionary;
-use crate::library::LyricsTiming;
+use crate::library::{LyricsTiming, Track};
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "lowercase")]
@@ -248,6 +248,10 @@ pub struct Playback {
     /// Equaliser, pre-amp, balance and mono.
     pub effects: crate::player::Effects,
     pub levelling: Levelling,
+    /// Decibels added to songs that have ReplayGain data, while levelling.
+    pub levelling_preamp: f32,
+    /// The decibels songs without the data are played at, while levelling.
+    pub unlevelled_gain: f32,
     /// Seconds one track overlaps the next; 0 turns crossfade off.
     pub crossfade: f32,
     /// Also crossfade when skipping by hand.
@@ -268,6 +272,8 @@ impl Default for Playback {
         Self {
             effects: crate::player::Effects::default(),
             levelling: Levelling::Off,
+            levelling_preamp: 0.,
+            unlevelled_gain: 0.,
             crossfade: 0.,
             crossfade_on_skip: false,
             gapless: true,
@@ -276,6 +282,46 @@ impl Default for Playback {
             repeat: Repeat::Off,
             seek_step: 5,
         }
+    }
+}
+
+/// A song's levelling: the decibels, and whether it has ReplayGain data.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Levelled {
+    pub db: f32,
+    pub data: bool,
+}
+
+impl Playback {
+    /// How far either levelling level goes, up or down, in decibels.
+    pub const LEVEL_MOST: f32 = 15.;
+
+    /// A levelling level in range; one that is not a number becomes 0.
+    fn level(db: f32) -> f32 {
+        if db.is_nan() { 0. } else { db.clamp(-Self::LEVEL_MOST, Self::LEVEL_MOST) }
+    }
+
+    /// Settings read from the file, with what is out of range brought into it.
+    pub fn tidied(mut self) -> Self {
+        self.effects.resampling = self.effects.resampling.tidied();
+        self.levelling_preamp = Self::level(self.levelling_preamp);
+        self.unlevelled_gain = Self::level(self.unlevelled_gain);
+        self
+    }
+
+    /// The levelling of a song under the current settings.
+    pub fn levelling_of(&self, track: &Track) -> Levelled {
+        // Album levelling falls back to the song's own tag, and the other way round.
+        let tag = match self.levelling {
+            Levelling::Album => track.gain_album.or(track.gain_track),
+            Levelling::Off | Levelling::Track => track.gain_track.or(track.gain_album),
+        };
+        let db = match (self.levelling, tag) {
+            (Levelling::Off, _) => 0.,
+            (_, Some(tag)) => tag.clamp(-18., 12.) + Self::level(self.levelling_preamp),
+            (_, None) => Self::level(self.unlevelled_gain),
+        };
+        Levelled { db, data: tag.is_some() }
     }
 }
 
@@ -447,7 +493,8 @@ pub fn load_settings() -> Settings {
     let Ok(dir) = config_dir() else { return Settings::default() };
     std::fs::read_to_string(dir.join("settings.json"))
         .ok()
-        .and_then(|text| serde_json::from_str(&text).ok())
+        .and_then(|text| serde_json::from_str::<Settings>(&text).ok())
+        .map(|settings| Settings { playback: settings.playback.clone().tidied(), ..settings })
         .unwrap_or_default()
 }
 
@@ -944,5 +991,82 @@ mod tests {
         );
         let folder = SourceConfig::new("f".into(), SourceKind::Local { path: "/music".into() });
         assert_eq!(folder.host(), None);
+    }
+
+    /// A song with these ReplayGain tags.
+    fn tagged(gain_track: Option<f32>, gain_album: Option<f32>) -> Track {
+        Track {
+            source_id: "s".into(),
+            locator: crate::library::Locator::Subsonic("a".into()),
+            title: String::new(),
+            artist: String::new(),
+            album: String::new(),
+            album_artist: String::new(),
+            disc: 1,
+            number: 1,
+            secs: 60,
+            added: 0,
+            cover: None,
+            cover_id: None,
+            bitrate: None,
+            format: None,
+            bit_depth: None,
+            sample_rate: None,
+            gain_track,
+            gain_album,
+            year: None,
+        }
+    }
+
+    #[test]
+    fn levelling_follows_the_mode_the_data_and_both_levels() {
+        let playback = |levelling, levelling_preamp, unlevelled_gain| Playback {
+            levelling,
+            levelling_preamp,
+            unlevelled_gain,
+            ..Playback::default()
+        };
+        let both = tagged(Some(-6.5), Some(-4.0));
+        let of = |playback: Playback, track: &Track| playback.levelling_of(track);
+        assert_eq!(of(playback(Levelling::Off, 3., 0.), &both), Levelled { db: 0., data: true });
+        assert_eq!(of(playback(Levelling::Track, 3., 0.), &both), Levelled { db: -3.5, data: true });
+        assert_eq!(of(playback(Levelling::Album, 3., 0.), &both), Levelled { db: -1.0, data: true });
+        // The other kind stands in for a missing one.
+        let album_only = tagged(None, Some(-4.0));
+        assert_eq!(of(playback(Levelling::Track, 0., 0.), &album_only), Levelled { db: -4.0, data: true });
+        let track_only = tagged(Some(-6.5), None);
+        assert_eq!(of(playback(Levelling::Album, 0., 0.), &track_only), Levelled { db: -6.5, data: true });
+        let bare = tagged(None, None);
+        assert_eq!(of(playback(Levelling::Track, 3., -6.), &bare), Levelled { db: -6., data: false });
+        assert_eq!(of(playback(Levelling::Off, 3., -6.), &bare), Levelled { db: 0., data: false });
+        // A tag is kept within -18 to +12, and the pre-amp comes after.
+        assert_eq!(of(playback(Levelling::Track, 0., 0.), &tagged(Some(-30.), None)).db, -18.);
+        assert_eq!(of(playback(Levelling::Track, 3., 0.), &tagged(Some(30.), None)).db, 15.);
+        // Both levels are read within range.
+        assert_eq!(of(playback(Levelling::Track, 99., 0.), &both).db, -6.5 + 15.);
+        assert_eq!(of(playback(Levelling::Track, f32::NAN, 0.), &both).db, -6.5);
+        assert_eq!(of(playback(Levelling::Track, 0., -99.), &bare).db, -15.);
+        assert_eq!(of(playback(Levelling::Track, 0., f32::NAN), &bare).db, 0.);
+    }
+
+    #[test]
+    fn settings_from_before_load_with_both_levels_at_rest() {
+        let settings: Settings = serde_json::from_str(r#"{"playback":{"levelling":"track"}}"#).unwrap();
+        let playback = settings.playback.tidied();
+        assert_eq!(playback.levelling, Levelling::Track);
+        assert_eq!((playback.levelling_preamp, playback.unlevelled_gain), (0., 0.));
+        assert_eq!(playback.effects.resampling, crate::resample::Resampling::default());
+    }
+
+    #[test]
+    fn settings_out_of_range_are_tidied_on_load() {
+        let json = r#"{"playback":{"levelling_preamp":99,"unlevelled_gain":-40,
+            "effects":{"resampling":{"cutoff":5.0}}}}"#;
+        let playback = serde_json::from_str::<Settings>(json).unwrap().playback.tidied();
+        assert_eq!(playback.levelling_preamp, 15.);
+        assert_eq!(playback.unlevelled_gain, -15.);
+        assert_eq!(playback.effects.resampling.cutoff, Some(0.99));
+        assert!(!playback.effects.eq_on);
+        assert!(playback.gapless);
     }
 }
