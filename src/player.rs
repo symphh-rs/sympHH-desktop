@@ -1020,6 +1020,75 @@ mod tests {
         assert!(decode(b"<html>not audio</html>".to_vec()).is_err());
     }
 
+    /// The tones of the AAC test songs in `testdata`, one to a channel. Each
+    /// song is 0.3 s made with ffmpeg: a `sine` for every channel, joined by
+    /// name (`join=...:map=0.0-FL|1.0-FR|...`) and encoded with `-c:a aac`.
+    /// By the channel's name: FL 300 Hz, FR 500, FC 700, LFE 60, BL 900,
+    /// BR 1100, and in 7.1 (wide) FLC 1300 and FRC 1500; in 4.0 the back centre has 900.
+    const TONES: [f32; 8] = [300., 500., 700., 60., 900., 1100., 1300., 1500.];
+
+    /// How strong a tone is in the middle half of one channel's samples.
+    fn tone_level(samples: &[f32], rate: u32, hz: f32) -> f32 {
+        let middle = &samples[samples.len() / 4..samples.len() * 3 / 4];
+        let (mut re, mut im) = (0f32, 0f32);
+        for (i, sample) in middle.iter().enumerate() {
+            let turn = std::f32::consts::TAU * hz * i as f32 / rate as f32;
+            re += sample * turn.cos();
+            im += sample * turn.sin();
+        }
+        2. * (re * re + im * im).sqrt() / middle.len() as f32
+    }
+
+    /// For each channel of interleaved sound, the tones that are in it.
+    fn tones_in(samples: &[f32], channels: usize, rate: u32) -> Vec<Vec<f32>> {
+        (0..channels)
+            .map(|channel| {
+                let own: Vec<f32> = samples.iter().skip(channel).step_by(channels).copied().collect();
+                TONES.into_iter().filter(|hz| tone_level(&own, rate, *hz) > 0.01).collect()
+            })
+            .collect()
+    }
+
+    /// The decoder is a copy kept in `vendor/` that plays more than two
+    /// channels, and gives them in the order FLAC and Vorbis have: front left
+    /// and right, the centre, the LFE, then the surrounds.
+    #[test]
+    fn surround_aac_plays_with_every_channel_in_its_place() {
+        let songs: [(&[u8], &[f32]); 3] = [
+            (include_bytes!("testdata/aac-3.0.m4a"), &[300., 500., 700.]),
+            (include_bytes!("testdata/aac-5.0.m4a"), &[300., 500., 700., 900., 1100.]),
+            (include_bytes!("testdata/aac-5.1.m4a"), &[300., 500., 700., 60., 900., 1100.]),
+        ];
+        for (song, wanted) in songs {
+            let decoder = decode(song.to_vec()).unwrap_or_else(|error| panic!("{} channels: {error}", wanted.len()));
+            let (channels, rate) = (decoder.channels().get() as usize, decoder.sample_rate().get());
+            assert_eq!(channels, wanted.len());
+            let samples: Vec<f32> = decoder.collect();
+            assert!(samples.len() > channels * 10_000, "{channels} channels: {} samples", samples.len());
+            let found = tones_in(&samples, channels, rate);
+            let wanted: Vec<Vec<f32>> = wanted.iter().map(|hz| vec![*hz]).collect();
+            assert_eq!(found, wanted, "{channels} channels");
+        }
+    }
+
+    /// Four channels in AAC are left, right, centre and back centre, which
+    /// by the count alone would be taken for four corners. And 7.1 comes with
+    /// a description of its channels that the decoder does not read.
+    #[test]
+    fn four_and_eight_channel_aac_are_not_played_rather_than_played_wrong() {
+        assert!(decode(include_bytes!("testdata/aac-4.0.m4a").to_vec()).is_err());
+        assert!(decode(include_bytes!("testdata/aac-7.1.m4a").to_vec()).is_err());
+    }
+
+    #[test]
+    fn a_surround_aac_song_is_mixed_like_any_other() {
+        let player = player(48_000);
+        let song = Audio::from_bytes(include_bytes!("testdata/aac-5.1.m4a").to_vec()).unwrap();
+        let out: Vec<f32> = player.chain(song, 0, 0., 1.).collect();
+        // Each side has its front, the centre and its surround, and no LFE.
+        assert_eq!(tones_in(&out, 2, 48_000), [[300., 700., 900.], [500., 700., 1100.]]);
+    }
+
     const RATE: u32 = 44_100;
 
     /// One second of a tone, on `channels` channels.

@@ -301,8 +301,31 @@ pub struct AacDecoder {
     buf: AudioBuffer<f32>,
 }
 
+// sympHH: the plane each channel of the stream is written to, for the channel counts that are
+// played. AAC has the centre first and the LFE last. The planes are in the order of the mask
+// `map_channels` gives, which is the order FLAC and Vorbis have: front left and right, centre,
+// LFE, then the surrounds. A pair's two channels are neighbours in both orders. Four channels
+// are left out: they are left, right, centre and back centre, which a player that goes by the
+// count alone, as sympHH does, would take for four corners. So are eight: encoders describe
+// those with a program config element, which this decoder does not read, so there was no
+// song to try an order on.
+fn planes(channels: usize) -> Option<&'static [usize]> {
+    match channels {
+        1 => Some(&[0]),
+        2 => Some(&[0, 1]),
+        3 => Some(&[2, 0, 1]),
+        5 => Some(&[2, 0, 1, 3, 4]),
+        6 => Some(&[2, 0, 1, 4, 5, 3]),
+        _ => None,
+    }
+}
+
 impl AacDecoder {
     fn set_pair(&mut self, pair_no: usize, channel: usize, pair: bool) -> Result<()> {
+        // sympHH: the channel's place among the planes, not its place in the stream.
+        let planes = planes(self.m4ainfo.channels).unwrap_or(&[]);
+        validate!(channel < planes.len());
+        let channel = planes[channel];
         if self.pairs.len() <= pair_no {
             self.pairs.push(cpe::ChannelPair::new(pair, channel, self.sbinfo));
         }
@@ -453,7 +476,12 @@ impl Decoder for AacDecoder {
 
         //print!("edata:"); for s in edata.iter() { print!(" {:02X}", *s);}println!("");
 
-        if (m4ainfo.otype != M4AType::Lc) || (m4ainfo.channels > 2) || (m4ainfo.samples != 1024) {
+        // sympHH: was `m4ainfo.channels > 2`. More channels are played where `planes` knows
+        // their places.
+        if (m4ainfo.otype != M4AType::Lc)
+            || planes(m4ainfo.channels).is_none()
+            || (m4ainfo.samples != 1024)
+        {
             return unsupported_error("aac: aac too complex");
         }
 

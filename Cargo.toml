@@ -68,3 +68,6 @@ embed-resource = "3.0"
 # gpui_platform = { git = "https://github.com/<us>/gpui", branch = "symphh" }
 [patch.crates-io]
 gpui_platform_windows = { path = "vendor/gpui_platform_windows" }
+# Symphonia's AAC decoder with one change: songs with more than two channels
+# are played, their channels in the order FLAC has (see vendor/README.md).
+symphonia-codec-aac = { path = "vendor/symphonia-codec-aac" }
