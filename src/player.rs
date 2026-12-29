@@ -889,8 +889,12 @@ impl Player {
         Some(Mark { song, at: at + read.saturating_sub(given).mul_f32(self.speed.get()), read })
     }
 
-    /// Jump to a point in the track.
+    /// Jump to a point in the track. Refused with nothing loaded: the deck
+    /// would keep the seek and carry it out on the next song it is given.
     pub fn seek(&self, to: Duration) -> Result<()> {
+        if self.finished() {
+            return Err(anyhow!("Nothing is loaded to seek in"));
+        }
         // The deck takes the present speed before it seeks.
         let read = to.div_f32(self.speed.get());
         self.deck().player.try_seek(read).map_err(|e| anyhow!("Can't seek in this track: {e}"))?;
@@ -1507,6 +1511,34 @@ mod tests {
         player.set_speed(1.);
         hear(&mut heard, 1.);
         assert_at(&player, 13., 0.1);
+    }
+
+    /// rodio keeps a seek it has no song for, and carries it out on the next
+    /// one it is given.
+    #[test]
+    fn a_seek_with_nothing_loaded_is_not_left_for_the_next_song() {
+        let (first, sound) = rodio::Player::new();
+        let (second, _) = rodio::Player::new();
+        let player = Player::with_decks(first, second, output(48_000));
+        let mut heard = as_the_mixer(sound, 48_000);
+        // A song whose every sample tells how many seconds in it is, over 32.
+        let song = || audio(48_000, 2, (0..48_000 * 16).flat_map(|i| [i as f32 / 48_000. / 32.; 2]).collect());
+        let mut hear_a_second = || heard.by_ref().take(48_000 * 2).last().unwrap() * 32.;
+
+        // Before anything has played, and once a song has been stopped.
+        for stopped in [false, true] {
+            let refused = player.seek(Duration::from_secs(7));
+            player.play(song(), 0., 0.);
+            let last = hear_a_second();
+            assert!((last - 1.).abs() < 0.01, "heard the song {last} s in");
+            assert_at(&player, 1., 0.01);
+            assert!(refused.is_err());
+            if !stopped {
+                player.stop();
+                hear_a_second();
+                assert!(player.finished());
+            }
+        }
     }
 
     #[test]
