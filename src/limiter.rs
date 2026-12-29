@@ -5,7 +5,9 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::Duration;
 
-/// Decibels the limiter is holding back just now; 0.0 while it is idle.
+/// The most the limiter has held back within the last second of the sound it
+/// has processed, in decibels; 0.0 once it has been idle for all of that second.
+/// Each time it acts is short, and a figure that followed it would flicker.
 /// The audio thread writes it and the interface reads it.
 #[derive(Default)]
 pub struct Held(AtomicU32);
@@ -21,6 +23,37 @@ impl Held {
     }
 }
 
+/// How many parts the last second is kept in.
+const PARTS: usize = 20;
+
+/// The lowest gain within the last second, to a part of it: a part is
+/// forgotten whole, as the next one begins.
+struct LastSecond {
+    /// The lowest gain in each part, used in turn.
+    lowest: [f32; PARTS],
+    /// The part being filled, and the frames it still takes.
+    now: usize,
+    left: u32,
+}
+
+impl LastSecond {
+    fn new() -> Self {
+        Self { lowest: [1.; PARTS], now: 0, left: 0 }
+    }
+
+    /// Take in one frame's gain and give the lowest there is.
+    fn lowest_with(&mut self, gain: f32, rate: u32) -> f32 {
+        if self.left == 0 {
+            self.left = (rate / PARTS as u32).max(1);
+            self.now = (self.now + 1) % PARTS;
+            self.lowest[self.now] = 1.;
+        }
+        self.left -= 1;
+        self.lowest[self.now] = self.lowest[self.now].min(gain);
+        self.lowest.iter().fold(1f32, |lowest, gain| lowest.min(*gain))
+    }
+}
+
 /// Seconds the limiter takes to let go after a loud passage.
 pub const RELEASE: f32 = 0.2;
 
@@ -30,6 +63,8 @@ pub const RELEASE: f32 = 0.2;
 pub struct Limit<S> {
     source: S,
     held: Arc<Held>,
+    /// What `held` is worked out from.
+    recent: LastSecond,
     /// The gain right now; exactly 1.0 while idle.
     gain: f32,
     /// What the gain climbs by each frame while it lets go.
@@ -45,14 +80,13 @@ pub struct Limit<S> {
 impl<S: rodio::Source> Limit<S> {
     pub fn new(source: S, held: Arc<Held>) -> Self {
         held.set(1.);
-        Self { source, held, gain: 1., step: 0., left: 0, frame: Vec::new(), given: 0 }
+        Self { source, held, recent: LastSecond::new(), gain: 1., step: 0., left: 0, frame: Vec::new(), given: 0 }
     }
 
-    /// Back to idle, holding nothing back.
+    /// Back to idle, holding nothing back. `held` still tells of the sound so far.
     fn reset(&mut self) {
         self.gain = 1.;
         self.left = 0;
-        self.held.set(1.);
     }
 
     /// Read and limit the next frame (one sample per channel). False at the end.
@@ -81,7 +115,7 @@ impl<S: rodio::Source> Limit<S> {
             self.left = (RELEASE * self.source.sample_rate().get() as f32).round().max(1.) as u32;
             self.step = (1. - self.gain) / self.left as f32;
         }
-        self.held.set(self.gain);
+        self.held.set(self.recent.lowest_with(self.gain, self.source.sample_rate().get()));
 
         for sample in &mut self.frame {
             if !sample.is_finite() {
@@ -203,7 +237,7 @@ mod tests {
     #[test]
     fn lets_go_after_a_loud_passage() {
         let mut input: Vec<f32> = tone(1000., 2., 1, 0.1).collect();
-        input.extend(tone(1000., 0.5, 1, 1.));
+        input.extend(tone(1000., 0.5, 1, 1.5));
         let held = Arc::new(Held::default());
         let mut limited = Limit::new(buffer(1, input.clone()), held.clone());
         limited.by_ref().take(4_410).for_each(drop);
@@ -214,11 +248,50 @@ mod tests {
         assert_eq!(held.db(), 0.);
     }
 
+    /// Whole seconds of a quiet tone with these frames put in, each at its time.
+    fn with_hits(secs: f32, hits: &[(f32, f32)]) -> SamplesBuffer {
+        let mut samples: Vec<f32> = tone(1000., 0.5, 1, secs).collect();
+        for (at, level) in hits {
+            samples[(at * RATE as f32) as usize] = *level;
+        }
+        buffer(1, samples)
+    }
+
+    /// What the limiter says it holds back at each of these times.
+    fn held_at(source: SamplesBuffer, times: &[f32]) -> Vec<f32> {
+        let held = Arc::new(Held::default());
+        let mut limited = Limit::new(source, held.clone());
+        let mut taken = 0;
+        let mut read = Vec::new();
+        for time in times {
+            let to = (time * RATE as f32) as usize;
+            limited.by_ref().take(to - taken).for_each(drop);
+            taken = to;
+            read.push((held.db() * 100.).round() / 100.);
+        }
+        read
+    }
+
+    #[test]
+    fn the_figure_holds_for_a_second() {
+        // The gain is back at 1.0 after 0.2 s, and a second later it reads as idle.
+        let read = held_at(with_hits(2., &[(0., 2.)]), &[0.01, 0.5, 0.9, 1.2, 1.3]);
+        assert_eq!(read, [6.02, 6.02, 6.02, 0., 0.]);
+    }
+
+    #[test]
+    fn the_figure_is_the_most_within_the_second() {
+        let hits = with_hits(3., &[(0., 1.5), (0.3, 2.), (0.6, 1.5)]);
+        // The larger replaces the smaller, not the other way round; the last
+        // small one is what is left once the larger is more than a second ago.
+        assert_eq!(held_at(hits, &[0.2, 0.4, 0.7, 1.2, 1.4, 1.9]), [3.52, 6.02, 6.02, 6.02, 3.52, 0.]);
+    }
+
     /// The barest trace over full volume still ends with the gain at exactly one.
     #[test]
     fn lets_go_of_the_slightest_overshoot() {
         let mut input = vec![1. + f32::EPSILON];
-        input.extend(tone(1000., 0.5, 1, 0.5));
+        input.extend(tone(1000., 0.5, 1, 1.5));
         let (out, held) = limit(buffer(1, input.clone()));
         assert_eq!(out[out.len() - 4_410..], input[input.len() - 4_410..]);
         assert_eq!(held.db(), 0.);

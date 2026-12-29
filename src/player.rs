@@ -532,7 +532,8 @@ pub struct Output {
 pub struct Snapshot {
     /// The sounding song's rate and channels as decoded.
     pub song: Option<(u32, u16)>,
-    /// Decibels the sounding song's limiter is holding back.
+    /// The most the sounding song's limiter has held back within the last
+    /// second, in decibels; 0.0 while paused.
     pub held_db: f32,
     pub output: Output,
 }

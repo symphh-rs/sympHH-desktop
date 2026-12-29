@@ -78,6 +78,8 @@ pub fn report(facts: &Facts) -> Report {
     // A mono song played on both of two channels is not mixed.
     let mixing = song_channels.is_some_and(|song| song != output.channels && !(song == 1 && output.channels == 2));
     let quieter = volume < 1.;
+    // It counts while it has acted within the last second, so that the panel
+    // does not change its mind between one loud moment and the next.
     let limiting = snapshot.held_db > 0.;
     // rodio cuts to integers with no dither, so only a song known to fit them comes through whole.
     let cutting = !output.float && !bit_depth.is_some_and(|bits| u32::from(bits) <= output.bits);
@@ -144,7 +146,7 @@ pub fn report(facts: &Facts) -> Report {
     .collect();
     let limiter = match format!("{:.1}", snapshot.held_db) {
         _ if !limiting => "Idle".into(),
-        // It acts, so it never reads as nothing.
+        // It has acted, so it never reads as nothing.
         held if held == "0.0" => "Holding back under 0.1 dB".into(),
         held => format!("Holding back {held} dB"),
     };
