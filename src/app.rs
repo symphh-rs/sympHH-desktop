@@ -40,6 +40,7 @@ use crate::library::{
 use crate::media::{self, Media};
 use crate::material::{self, DISPLAY_FONT, Material as _, Palette, art};
 use crate::player::{Audio, EQ_BANDS, EQ_PRESETS, EQ_RANGE, Player};
+use crate::channels::MixLevel;
 use crate::resample::{Quality, Resampling};
 use crate::scrobble::{Listening, Reporter};
 use crate::sources::subsonic::{PlaylistInfo, ServerLibrary};
@@ -1115,6 +1116,8 @@ pub struct Shell {
     timing_open: bool,
     /// Whether the Audio info panel is open, over the now-playing page.
     audio_info_open: bool,
+    /// The Playback settings before they were reset, while Undo is on offer.
+    playback_undo: Option<Playback>,
     lyric_delay_slider: Entity<SliderState>,
     lyric_speed_slider: Entity<SliderState>,
     /// The Ctrl+/ shortcuts overlay is open.
@@ -1448,6 +1451,7 @@ impl Shell {
             lyric_longer: false,
             timing_open: false,
             audio_info_open: false,
+            playback_undo: None,
             lyric_delay_slider,
             lyric_speed_slider,
             lyric_target: None,
@@ -4220,6 +4224,8 @@ impl Shell {
 
     /// Apply the Playback settings to the sound; `save` also writes them to disk.
     fn playback_changed(&mut self, save: bool, cx: &mut Context<Self>) {
+        // A reset can be undone only until something else is set.
+        self.playback_undo = None;
         if let Some(player) = &self.player {
             player.set_effects(&self.settings.playback.effects);
             player.set_speed(self.settings.playback.speed);
@@ -4232,6 +4238,33 @@ impl Shell {
             self.save_settings();
         }
         cx.notify();
+    }
+
+    /// Put every Playback setting back to how it came or, right after that,
+    /// back to how it was.
+    fn reset_playback(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let (now, undo) = self.settings.playback.reset(self.playback_undo.take());
+        self.settings.playback = now;
+        // The sliders keep their own place and say nothing when moved from here.
+        let playback = &self.settings.playback;
+        let cutoff = playback.effects.resampling.cutoff.map_or(CUTOFF_RESTING, |cutoff| cutoff * 100.);
+        let singles = [
+            (&self.preamp_slider, playback.effects.preamp),
+            (&self.levelling_preamp_slider, playback.levelling_preamp),
+            (&self.unlevelled_slider, playback.unlevelled_gain),
+            (&self.cutoff_slider, cutoff),
+            (&self.balance_slider, playback.effects.balance),
+            (&self.crossfade_slider, playback.crossfade),
+            (&self.speed_slider, playback.speed),
+        ];
+        let bands = self.eq_sliders.iter().zip(playback.effects.eq);
+        for (slider, value) in bands.chain(singles) {
+            slider.update(cx, |slider, cx| slider.set_value(value, window, cx));
+        }
+        self.cutoff_dragged = None;
+        self.playback_changed(true, cx);
+        self.playback_undo = undo;
+        self.plan_next(cx);
     }
 
     /// Set every equaliser band at once (a preset, or a reset).
@@ -4427,6 +4460,38 @@ impl Shell {
                 p,
             ));
 
+        // ---- Surround songs
+        let surround = card("Surround songs")
+            .child(setting_row(
+                "Mix level",
+                "How far songs with more than two channels are turned down for stereo. Safe never goes over full \
+                 volume; the others lean on the limiter.",
+                segmented(
+                    "mix-level",
+                    &["Safe", "Louder", "Loudest"],
+                    match effects.surround.level {
+                        MixLevel::Safe => 0,
+                        MixLevel::Louder => 1,
+                        MixLevel::Loudest => 2,
+                    },
+                    cx.listener(|this, picked: &Vec<usize>, _, cx| {
+                        this.settings.playback.effects.surround.level = match picked.first() {
+                            Some(1) => MixLevel::Louder,
+                            Some(2) => MixLevel::Loudest,
+                            _ => MixLevel::Safe,
+                        };
+                        this.playback_changed(true, cx);
+                    }),
+                ),
+                p,
+            ))
+            .child(setting_row(
+                "Subwoofer channel",
+                "Add the LFE channel (the .1 of 5.1) to the mix. Most music has its bass in the main channels as well.",
+                toggle("surround-lfe", effects.surround.lfe, |this, on| this.settings.playback.effects.surround.lfe = on, cx),
+                p,
+            ));
+
         // ---- Sound
         let sound = card("Sound")
             .child(setting_row(
@@ -4588,14 +4653,34 @@ impl Shell {
                 p,
             ));
 
+        // ---- Reset
+        let undo = self.playback_undo.is_some();
+        let reset = v_flex().p_5().rounded(px(16.)).bg(p.surface_container_low).child(setting_row(
+            "Reset playback settings",
+            if undo {
+                "Everything on this page is back to how it came. Undo brings back what you had."
+            } else {
+                "Puts everything on this page back to how it came, the equaliser included."
+            },
+            Button::new("playback-reset")
+                .outline()
+                .rounded(ButtonRounded::Size(px(20.)))
+                .label(if undo { "Undo" } else { "Reset" })
+                .disabled(!undo && *playback == Playback::default())
+                .on_click(cx.listener(|this, _, window, cx| this.reset_playback(window, cx))),
+            p,
+        ));
+
         v_flex()
             .gap_8()
             .child(equaliser)
             .child(levelling)
             .child(resampling)
+            .child(surround)
             .child(sound)
             .child(transitions)
             .child(queue)
+            .child(reset)
             .into_any_element()
     }
 
@@ -4606,6 +4691,7 @@ impl Shell {
             Repeat::All => Repeat::One,
             Repeat::One => Repeat::Off,
         };
+        self.playback_undo = None;
         self.save_settings();
         self.plan_next(cx);
         cx.notify();
@@ -5271,6 +5357,7 @@ impl Shell {
         // These belong to the page being left.
         self.close_lyric_timing(cx);
         self.audio_info_open = false;
+        self.playback_undo = None;
         // One position serves every list of this kind, so one that is opened
         // anew starts at its top. Back from the now-playing page it stays.
         if self.view == View::Playlists
@@ -7978,6 +8065,7 @@ impl Shell {
                     tab,
                     cx.listener(|this, picked: &Vec<usize>, _, cx| {
                         this.settings_tab = picked.first().copied().unwrap_or(0);
+                        this.playback_undo = None;
                         cx.notify();
                     }),
                 ))),
