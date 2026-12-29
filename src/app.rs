@@ -591,9 +591,16 @@ fn ruby_spread(pieces: &[crate::romanize::Ruby], size: f32) -> f32 {
 /// They are as wide as that line, so that it needs no second row while there
 /// is room for it, and stand in the middle, so that a song of short lines
 /// does not hug one side and one of long lines does not run off the other.
-fn lyric_block(longest: f32, room: f32) -> (f32, f32) {
+///
+/// Their width is whole device pixels at `scale`, which is what GPUI draws a
+/// box on whatever width it is given. Each line's rows are counted at this
+/// width to make room for them: set between two pixels, the lines would be
+/// drawn a little narrower than that, and one that only just fitted would
+/// wrap into a row it had no room for, cut off by the line below.
+fn lyric_block(longest: f32, room: f32, scale: f32) -> (f32, f32) {
     // A little to spare: measured a hair short, a line would wrap after all.
     let width = (longest * 1.03 + 4.).min(room);
+    let width = (width * scale).floor() / scale;
     ((room - width) / 2., width)
 }
 
@@ -6839,7 +6846,7 @@ impl Shell {
                 text + ruby.map_or(0., |pieces| ruby_spread(pieces, size))
             };
             let longest = (0..lines.len()).map(on_one_row).fold(0., f32::max);
-            let (from, block) = lyric_block(longest, width + spare);
+            let (from, block) = lyric_block(longest, width + spare, window.scale_factor());
             // On the right the spare room lies before their own.
             (if layout.lyrics == LyricPlace::Right { from - spare } else { from }, block)
         } else {
@@ -12422,13 +12429,35 @@ mod tests {
     #[test]
     fn lyrics_beside_the_drawing_stand_in_the_middle_of_their_room() {
         // A song of short lines: as wide as its longest, with as much room left as right.
-        let (from, width) = lyric_block(500., 1000.);
+        let (from, width) = lyric_block(500., 1000., 1.);
         assert!(width >= 500. && width < 540., "{width}");
         assert!((from - (1000. - width) / 2.).abs() < 1e-3);
         // A song of long lines gets all of the room, from its start.
-        assert_eq!(lyric_block(1500., 1000.), (0., 1000.));
+        assert_eq!(lyric_block(1500., 1000., 1.), (0., 1000.));
         // The longer the lines, the further towards the start they begin.
-        assert!(lyric_block(800., 1000.).0 < lyric_block(300., 1000.).0);
+        assert!(lyric_block(800., 1000., 1.).0 < lyric_block(300., 1000., 1.).0);
+    }
+
+    #[test]
+    fn lyrics_beside_the_drawing_are_as_wide_as_they_are_drawn() {
+        // GPUI draws a box on whole device pixels. Lyrics set between two
+        // would be drawn narrower than the width their rows were counted
+        // at, and a line that only just fitted would wrap into a row it
+        // was given no room for.
+        for scale in [1., 1.125, 1.25, 1.5, 1.75, 2.] {
+            for room in [664.44446, 771.2, 1000., 1000.3] {
+                for longest in [300.7, 2000.] {
+                    let (from, width) = lyric_block(longest, room, scale);
+                    let drawn = width * scale;
+                    assert!((drawn - drawn.round()).abs() < 1e-3, "{width} wide at {scale} is {drawn} device pixels");
+                    assert!(from >= 0. && width <= room, "{width} wide from {from} in a room of {room}");
+                }
+            }
+        }
+        // As it was seen: 664.44 wide at 112.5% is 747.5 device pixels, which GPUI drew as 747.
+        assert_eq!(lyric_block(2000., 664.44446, 1.125).1, 747. / 1.125);
+        // All of the room is still theirs, but for less than a device pixel.
+        assert!(1000.3 - lyric_block(2000., 1000.3, 1.25).1 < 1. / 1.25);
     }
 
     #[test]
