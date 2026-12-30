@@ -156,8 +156,9 @@ impl Client {
         Ok(about.overview.as_deref().and_then(super::biography::clean))
     }
 
-    /// The original audio file, untranscoded.
-    pub fn download(&self, item_id: &str) -> Result<Vec<u8>> {
+    /// The original audio file, untranscoded. A `copy` is not asked for yet:
+    /// songs from a Jellyfin server are fetched as they are.
+    pub fn download(&self, item_id: &str, _copy: Option<super::Conversion>) -> Result<Vec<u8>> {
         self.get(&format!("/Audio/{}/stream?static=true", encode(item_id)), MAX_STREAM_BYTES)
     }
 

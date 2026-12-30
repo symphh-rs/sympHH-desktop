@@ -226,14 +226,14 @@ pub(crate) fn read_whole(body: &mut ureq::Body, limit: u64) -> std::io::Result<V
     Ok(bytes)
 }
 
-/// Download a remote track's audio.
-pub fn download(source: &SourceConfig, locator: &Locator) -> Result<Vec<u8>> {
+/// Download a remote track's audio: its own file, or the `copy` asked for.
+pub fn download(source: &SourceConfig, locator: &Locator, copy: Option<Conversion>) -> Result<Vec<u8>> {
     match (&source.kind, locator) {
         (SourceKind::Subsonic { url, username }, Locator::Subsonic(id)) => {
-            subsonic::Client::for_source(&source.id, url, username)?.download(id)
+            subsonic::Client::for_source(&source.id, url, username)?.download(id, copy)
         }
         (SourceKind::Jellyfin { url, user_id, .. }, Locator::Jellyfin(id)) => {
-            jellyfin::Client::for_source(&source.id, url, user_id)?.download(id)
+            jellyfin::Client::for_source(&source.id, url, user_id)?.download(id, copy)
         }
         _ => bail!("This track does not belong to its source any more. Rescan the source."),
     }
@@ -689,7 +689,7 @@ pub const SONG_MEMORY_BUDGET: usize = 256 * 1024 * 1024;
 pub fn song(source: &SourceConfig, locator: &Locator, cache_mb: Option<u32>, keep: &[PathBuf]) -> Result<Song> {
     match cache_mb {
         Some(limit) => song_file(source, locator, limit, keep).map(Song::File),
-        None => download(source, locator).map(Song::Memory),
+        None => download(source, locator, None).map(Song::Memory),
     }
 }
 
@@ -714,7 +714,7 @@ fn song_file(
         }
         return Ok(path);
     }
-    let bytes = download(source, locator)?;
+    let bytes = download(source, locator, None)?;
     write_atomically(&path, &bytes)?;
     drop(bytes);
     let mut staying = keep.to_vec();
