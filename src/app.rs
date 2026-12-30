@@ -3760,8 +3760,10 @@ impl Shell {
     /// The copy to ask a track's server for in place of the song's own file,
     /// under the streaming settings as they stand. `None`: fetch it as it is.
     fn conversion_for(&self, track: &Track) -> Option<Conversion> {
-        // Subsonic servers are asked. A Jellyfin server is not, yet.
-        let server = self.source(&track.source_id).is_some_and(|source| matches!(source.kind, SourceKind::Subsonic { .. }));
+        // A server is asked; a folder on this computer has no one to ask.
+        let server = self
+            .source(&track.source_id)
+            .is_some_and(|source| matches!(source.kind, SourceKind::Subsonic { .. } | SourceKind::Jellyfin { .. }));
         copy_to_ask(self.settings.conversion(), track, server, self.unconvertible.contains(&track.key()))
     }
 

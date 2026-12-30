@@ -74,17 +74,16 @@ is untested and there is no macOS build yet.
   itself from where the song stopped. A switch in Settings, under Library,
   turns it off.
 - **Smaller copies from your server.** In Settings, under Library, Streaming
-  format has a Navidrome or other Subsonic server send each song as Opus, AAC
-  or MP3 in place of the song's own file, at a bitrate you choose from 64 to
-  320 kbps. A copy starts sooner and uses less data, which matters away from
+  format has a Navidrome, other Subsonic or Jellyfin server send each song as
+  Opus, AAC or MP3 in place of the song's own file, at a bitrate you choose
+  from 64 to 320 kbps. A copy starts sooner and uses less data, which matters away from
   home. The server makes it, so the server needs ffmpeg and a converter for
-  the format (Navidrome comes with all three), and its own limits come before
-  what sympHH asks for. A song that is small already is fetched as it is, and
+  the format (Navidrome and Jellyfin come with all three), and its own limits
+  come before what sympHH asks for. A song that is small already is fetched as it is, and
   so is one whose copy does not come or cannot be played. The now-playing
   page says what is playing, "FLAC → Opus · 151 kbps · 48 kHz", and Audio
   info what it was converted from. Opus runs from one song into the next
-  with no gap; AAC and MP3 copies can leave a small one. Songs from a
-  Jellyfin server are fetched as they are.
+  with no gap; AAC and MP3 copies can leave a small one.
 - **Now-playing page** with the queue, lyrics, or the player alone.
 - **Lyrics** from files beside local tracks (`.lrc`, `.txt`), embedded tags,
   or your server. Timed lyrics follow the song, and clicking a line seeks to it.
