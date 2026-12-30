@@ -119,6 +119,10 @@ path = "examples/getting-started.rs"
 [dependencies.lazy_static]
 version = "1.4.0"
 
+# sympHH: the Opus decoder, which Symphonia has none of.
+[dependencies.symphh-opus]
+path = "../symphh-opus"
+
 [dependencies.symphonia-bundle-flac]
 version = "0.5.5"
 optional = true

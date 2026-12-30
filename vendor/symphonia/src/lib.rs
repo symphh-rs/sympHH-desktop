@@ -256,6 +256,10 @@ pub mod default {
 
         #[cfg(feature = "vorbis")]
         registry.register_all::<codecs::VorbisDecoder>();
+
+        // sympHH: Opus, which Symphonia has no decoder for. Under no feature:
+        // rodio chooses Symphonia's features and cannot choose one of ours.
+        registry.register_all::<symphh_opus::OpusDecoder>();
     }
 
     /// Registers all the formats selected by the `feature` flags in the includer's `Cargo.toml` on
