@@ -106,8 +106,11 @@ jobs:
             # The oldest runner, so the build works on older distributions too.
             os: ubuntu-22.04
           - name: macos-arm64
-            # Pinned: macos-latest moves between versions and has left jobs waiting.
-            os: macos-15
+            # Pinned, so that the system it is built on changes when we say.
+            # macos-26, because jobs asking for macos-15 were often never
+            # given a machine from late December 2026 and were cancelled
+            # unrun (github.com/actions/runner-images/issues/15291).
+            os: macos-26
           - name: windows-x86_64
             os: windows-latest
     steps:
