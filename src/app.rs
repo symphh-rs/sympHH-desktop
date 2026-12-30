@@ -32,7 +32,7 @@ use crate::backdrop::{self, Mood};
 use crate::dictionary::{self, Dictionary};
 use crate::drawing::{self, Motion};
 use crate::covers::Covers;
-use crate::config::{self, Across, Collections, LyricPlace, Levelling, LyricsChoice, Playback, Playlist, Repeat, ColorStyle, LyricsSize, PlayerLayout, PlayerPanel, VisualLayout, Visualizer, Settings, SourceConfig, SourceKind, ThemeChoice};
+use crate::config::{self, Across, Collections, LyricPlace, Levelling, LyricsChoice, Playback, Playlist, Repeat, ColorStyle, LyricsSize, PlayerLayout, PlayerPanel, VisualLayout, Visualizer, Settings, SourceConfig, SourceKind, StreamingFormat, ThemeChoice, STREAMING_BITRATES};
 use crate::library::{
     Library, LyricLine, LyricsTiming, Locator, SourceArtist, Track, TrackKey, current_lyric, format_time, hue_of, lyric_move,
     parse_lyrics, until_next_lyric,
@@ -1218,6 +1218,8 @@ pub struct Shell {
     /// The song-cache file the playing track is read from, so it isn't removed.
     playing_file: Option<PathBuf>,
     song_cache_slider: Entity<SliderState>,
+    /// The streaming bitrate: one place for each of `STREAMING_BITRATES`.
+    streaming_slider: Entity<SliderState>,
     /// The track being fetched to follow the playing one, and as what copy.
     preloading: Option<(TrackKey, Option<Conversion>)>,
     /// The next track is already lined up in the player for a gapless join.
@@ -1295,6 +1297,10 @@ impl Shell {
             cx.new(|_| SliderState::new().min(-1.).max(1.).step(0.05).default_value(playback.effects.balance));
         let song_cache_slider = cx.new(|_| {
             SliderState::new().min(0.).max(1.).step(0.005).default_value(cache_slider_position(settings.song_cache_mb))
+        });
+        let streaming_slider = cx.new(|_| {
+            let last = (STREAMING_BITRATES.len() - 1) as f32;
+            SliderState::new().min(0.).max(last).step(1.).default_value(bitrate_place(settings.streaming_bitrate) as f32)
         });
         let crossfade_slider = cx.new(|_| SliderState::new().min(0.).max(12.).step(0.5).default_value(playback.crossfade));
         let speed_slider = cx.new(|_| SliderState::new().min(0.5).max(2.).step(0.05).default_value(playback.speed));
@@ -1522,6 +1528,7 @@ impl Shell {
             playing_file: None,
             playing_bytes: 0,
             song_cache_slider,
+            streaming_slider,
             preloading: None,
             gapless_queued: false,
             blend_next: None,
@@ -2294,6 +2301,54 @@ impl Shell {
         if let Err(err) = config::save_settings(&self.settings) {
             self.notice = Some(format!("Could not save settings: {err:#}"));
         }
+    }
+
+    /// The Streaming bitrate row's control: the number, and a slider that
+    /// stops at the eight bitrates and nowhere else, each marked by a dot.
+    /// Under Original there is nothing for it to set: it is dimmed and still.
+    fn streaming_bitrate_control(&self, p: Palette) -> Div {
+        let original = self.settings.streaming_format == StreamingFormat::Original;
+        let at = bitrate_place(self.settings.streaming_bitrate);
+        let last = (STREAMING_BITRATES.len() - 1) as f32;
+        // The thumb is 16 across and stands with its middle on its place, so
+        // the places are set in by half of it at both ends.
+        let dots = (0..STREAMING_BITRATES.len()).filter(move |place| *place != at).map(move |place| {
+            div()
+                .absolute()
+                .top(px(10.))
+                .left(relative(place as f32 / last))
+                .ml(px(-2.))
+                .size(px(4.))
+                .rounded_full()
+                // On the filled part of the track, and on the rest of it.
+                .bg(if place < at { p.surface } else { p.outline })
+        });
+        h_flex()
+            .gap_3()
+            .items_center()
+            .when(original, |d| d.opacity(0.5))
+            .child(
+                div()
+                    .w(px(120.))
+                    .flex()
+                    .justify_end()
+                    .text_sm()
+                    .child(format!("{} kbps", self.settings.streaming_bitrate)),
+            )
+            .child(
+                div().w(px(266.)).px(px(8.)).child(
+                    div()
+                        .relative()
+                        .w_full()
+                        .h(px(24.))
+                        .child(
+                            Slider::new(&self.streaming_slider)
+                                .disabled(original)
+                                .accessibility_label("Streaming bitrate"),
+                        )
+                        .children(dots),
+                ),
+            )
     }
 
     /// Re-apply colours after the palette or style setting changed.
@@ -4292,6 +4347,16 @@ impl Shell {
                 // A smaller limit takes effect at once.
                 let (limit, keep) = (this.settings.song_cache_mb, this.songs_in_use());
                 cx.background_executor().spawn(async move { sources::shrink_song_cache(limit, &keep) }).detach();
+            }
+            cx.notify();
+        }));
+        watching.push(cx.subscribe(&self.streaming_slider, |this, _, event: &SliderEvent, cx| {
+            let (place, released) = value(event);
+            let last = STREAMING_BITRATES.len() - 1;
+            this.settings.streaming_bitrate = STREAMING_BITRATES[(place.round().max(0.) as usize).min(last)];
+            // The number follows the thumb; the songs follow once it is let go.
+            if released {
+                this.streaming_changed(cx);
             }
             cx.notify();
         }));
@@ -8494,6 +8559,34 @@ impl Shell {
                         p,
                     ))
                     .child(setting_row(
+                        "Streaming format",
+                        "Original fetches each song's own file. The others ask the server for a smaller copy, \
+                         which starts sooner and uses less data. Opus sounds best for its size. Files on this \
+                         computer are never converted.",
+                        choices(
+                            "streaming-format",
+                            &[
+                                (StreamingFormat::Original, "Original"),
+                                (StreamingFormat::Opus, "Opus"),
+                                (StreamingFormat::Aac, "AAC"),
+                                (StreamingFormat::Mp3, "MP3"),
+                            ],
+                            self.settings.streaming_format,
+                            true,
+                            cx.listener(|this, format: &StreamingFormat, _, cx| {
+                                this.settings.streaming_format = *format;
+                                this.streaming_changed(cx);
+                            }),
+                        ),
+                        p,
+                    ))
+                    .child(setting_row(
+                        "Streaming bitrate",
+                        "A song that is already this small is fetched as it is.",
+                        self.streaming_bitrate_control(p),
+                        p,
+                    ))
+                    .child(setting_row(
                         "Keep played songs on disk",
                         "Off: a song from a server is held in memory while it plays, with the next one \
                          beside it when both fit in 256 MB, and is gone afterwards. On: songs are saved \
@@ -11593,6 +11686,11 @@ impl Drawing {
 }
 
 /// A size in megabytes as people write it: "850 MB", "1 GB", "2.5 GB".
+/// Which of `STREAMING_BITRATES` a bitrate is: its place on the slider.
+fn bitrate_place(kbps: u32) -> usize {
+    STREAMING_BITRATES.iter().position(|stop| *stop == kbps).unwrap_or(3)
+}
+
 /// The copy to ask a track's server for in place of the song's own file.
 /// `wanted` is what the streaming settings ask for; `server` says the track's
 /// source is one that converts; `failed` that a copy of this song was no use
