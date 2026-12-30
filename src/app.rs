@@ -3781,7 +3781,7 @@ impl Shell {
         let generation = self.generation;
         let (limit, keep) = (self.song_cache_limit(), self.songs_in_use());
         let task =
-            cx.background_executor().spawn(async move { sources::song(&source, &track.locator, limit, &keep) });
+            cx.background_executor().spawn(async move { sources::song(&source, &track.locator, None, limit, &keep).map(|fetched| fetched.song) });
         cx.spawn(async move |this, cx| {
             let result = task.await;
             this.update(cx, |this, cx| {
@@ -3877,7 +3877,7 @@ impl Shell {
         }
         self.preloading = Some(key.clone());
         let task =
-            cx.background_executor().spawn(async move { sources::song(&source, &track.locator, limit, &keep) });
+            cx.background_executor().spawn(async move { sources::song(&source, &track.locator, None, limit, &keep).map(|fetched| fetched.song) });
         cx.spawn(async move |this, cx| {
             let result = task.await;
             this.update(cx, |this, _| {

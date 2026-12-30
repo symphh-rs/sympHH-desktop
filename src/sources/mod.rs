@@ -684,43 +684,173 @@ pub enum Song {
 /// room to spare, and two very large ones don't pile up.
 pub const SONG_MEMORY_BUDGET: usize = 256 * 1024 * 1024;
 
-/// Fetch a remote track's audio: into the song cache when `cache_mb` gives
-/// its size, otherwise into memory.
-pub fn song(source: &SourceConfig, locator: &Locator, cache_mb: Option<u32>, keep: &[PathBuf]) -> Result<Song> {
-    match cache_mb {
-        Some(limit) => song_file(source, locator, limit, keep).map(Song::File),
-        None => download(source, locator, None).map(Song::Memory),
+/// What a fetched song turned out to be.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Arrived {
+    /// Its format, told from its first bytes. `None` when they are none that
+    /// sympHH knows.
+    pub codec: Option<Codec>,
+    pub bytes: u64,
+    /// It is the copy that was asked for, and not the song's own file.
+    pub converted: bool,
+    /// A copy was asked for and was no use, so the song's own file was
+    /// fetched after it.
+    pub fell_back: bool,
+}
+
+impl Arrived {
+    /// The bitrate in kbps as measured: the bytes that arrived over the
+    /// song's length. `None` for a song of unknown length.
+    pub fn kbps(&self, secs: u32) -> Option<u32> {
+        (secs > 0).then(|| (self.bytes as f64 * 8. / secs as f64 / 1000.).round() as u32)
     }
 }
 
-/// A remote track's audio as a file on this computer, downloading it first
-/// if it is not in the song cache. Playing from the file keeps a whole
-/// track's audio out of memory, and a track played again needs no download.
+/// A fetched song and what it turned out to be.
+pub struct Fetched {
+    pub song: Song,
+    pub arrived: Arrived,
+}
+
+/// The format of audio that begins with `head`, or `None` when it begins
+/// like nothing sympHH knows: an error page, say, or a server's complaint in
+/// JSON. Some sixty bytes are enough.
+pub fn sniff(head: &[u8]) -> Option<Codec> {
+    if head.starts_with(b"OggS") {
+        // The first packet follows the page's 27 bytes and its table of
+        // pieces, and says what the stream holds.
+        let packet = head.get(27 + *head.get(26)? as usize..)?;
+        return [(&b"OpusHead"[..], Codec::Opus), (b"\x01vorbis", Codec::Vorbis), (b"\x7FFLAC", Codec::Flac)]
+            .into_iter()
+            .find_map(|(mark, codec)| packet.starts_with(mark).then_some(codec));
+    }
+    if head.starts_with(b"fLaC") {
+        return Some(Codec::Flac);
+    }
+    if head.starts_with(b"RIFF") && head.get(8..12) == Some(b"WAVE") {
+        return Some(Codec::Wav);
+    }
+    // M4A. What it holds is nearly always AAC, and is taken for it.
+    if head.get(4..8) == Some(b"ftyp") {
+        return Some(Codec::Aac);
+    }
+    if head.starts_with(b"ID3") {
+        return Some(Codec::Mp3);
+    }
+    match head {
+        // Twelve bits set begin a frame of raw AAC or of MPEG audio; the
+        // two after the next tell them apart, and are 00 only in AAC.
+        [0xFF, second, _, _, ..] if second & 0xF6 == 0xF0 => Some(Codec::Aac),
+        [0xFF, second, _, _, ..] if second & 0xE0 == 0xE0 && second & 0x06 != 0 => Some(Codec::Mp3),
+        _ => None,
+    }
+}
+
+/// Fetch a remote track's audio: its own file, or the `copy` asked for. It
+/// goes into the song cache when `cache_mb` gives the cache's size, otherwise
+/// into memory.
 ///
-/// The cache is kept under `limit_mb` by removing the songs played longest
-/// ago; `keep` names files that must stay (the ones playing or about to).
-fn song_file(
+/// A copy that does not come, or is no audio, gives way to the song's own
+/// file. The cache is kept under its size by removing the songs played
+/// longest ago; `keep` names files that must stay (the ones playing or about
+/// to).
+pub fn song(
     source: &SourceConfig,
     locator: &Locator,
-    limit_mb: u32,
+    copy: Option<Conversion>,
+    cache_mb: Option<u32>,
     keep: &[PathBuf],
-) -> Result<PathBuf> {
-    let dir = song_cache_dir()?;
-    let path = dir.join(format!("{:x}.audio", md5::compute(format!("{}\n{locator:?}", source.id))));
-    if path.is_file() {
-        // Played again: it becomes the newest, so the last to be removed.
-        if let Ok(file) = std::fs::OpenOptions::new().write(true).open(&path) {
-            let _ = file.set_modified(std::time::SystemTime::now());
+) -> Result<Fetched> {
+    let key = format!("{}\n{locator:?}", source.id);
+    let fetch = |copy: Option<Conversion>| download(source, locator, copy);
+    match cache_mb {
+        Some(limit_mb) => {
+            let dir = song_cache_dir()?;
+            song_with(&fetch, Some(Cache { dir: &dir, limit_mb, keep }), &key, copy)
         }
-        return Ok(path);
+        None => song_with(&fetch, None, &key, copy),
     }
-    let bytes = download(source, locator, None)?;
+}
+
+/// The song cache as `song_with` needs it: its folder, its size in megabytes
+/// and the files that must stay.
+struct Cache<'a> {
+    dir: &'a Path,
+    limit_mb: u32,
+    keep: &'a [PathBuf],
+}
+
+/// The name a song has in the song cache. `key` names the song. Its own file
+/// is named by that alone; a copy by its format and bitrate as well, so that
+/// each kind is kept apart from the others.
+fn song_name(key: &str, copy: Option<Conversion>) -> String {
+    match copy {
+        None => format!("{:x}.audio", md5::compute(key)),
+        Some(copy) => format!("{:x}.audio", md5::compute(format!("{key}\n{}\n{}", copy.codec.name(), copy.kbps))),
+    }
+}
+
+/// `song`, with the fetching and the cache handed in.
+///
+/// Playing from a file in the cache keeps a whole track's audio out of
+/// memory, and a track played again needs no download. When a copy is wanted
+/// the cache is looked in for that copy and then for the song's own file,
+/// which costs no data and sounds better; only then is the copy fetched.
+fn song_with(
+    fetch: &dyn Fn(Option<Conversion>) -> Result<Vec<u8>>,
+    cache: Option<Cache>,
+    key: &str,
+    copy: Option<Conversion>,
+) -> Result<Fetched> {
+    if let Some(cache) = &cache {
+        for kept_as in [copy, None].into_iter().take(if copy.is_some() { 2 } else { 1 }) {
+            let path = cache.dir.join(song_name(key, kept_as));
+            let Ok(meta) = std::fs::metadata(&path) else { continue };
+            if !meta.is_file() {
+                continue;
+            }
+            let mut head = [0u8; 64];
+            let read = std::fs::File::open(&path).and_then(|mut file| std::io::Read::read(&mut file, &mut head)).unwrap_or(0);
+            // Played again: it becomes the newest, so the last to be removed.
+            if let Ok(file) = std::fs::OpenOptions::new().write(true).open(&path) {
+                let _ = file.set_modified(std::time::SystemTime::now());
+            }
+            // Only a copy that was one is kept under a copy's name.
+            let arrived =
+                Arrived { codec: sniff(&head[..read]), bytes: meta.len(), converted: kept_as.is_some(), fell_back: false };
+            return Ok(Fetched { song: Song::File(path), arrived });
+        }
+    }
+    let mut fell_back = false;
+    let bytes = match copy {
+        None => fetch(None)?,
+        Some(asked) => match fetch(Some(asked)) {
+            Ok(bytes) if sniff(&bytes).is_some() => bytes,
+            no_use => {
+                match no_use {
+                    Ok(_) => log::warn!("a copy asked for as {} was not audio; fetching the song itself", asked.codec.name()),
+                    Err(err) => log::warn!("a copy asked for as {} did not come ({err:#}); fetching the song itself", asked.codec.name()),
+                }
+                fell_back = true;
+                fetch(None)?
+            }
+        },
+    };
+    let codec = sniff(&bytes);
+    // A server with no converter for the format sends the song's own file.
+    // (One sent as it is in the very format asked for cannot be told from a
+    // copy; its measured bitrate still says what it is.)
+    let converted = !fell_back && copy.is_some_and(|asked| codec == Some(asked.codec));
+    let arrived = Arrived { codec, bytes: bytes.len() as u64, converted, fell_back };
+    let Some(cache) = cache else { return Ok(Fetched { song: Song::Memory(bytes), arrived }) };
+    // What is the song's own file is kept as that, whatever was asked for.
+    let path = cache.dir.join(song_name(key, copy.filter(|_| converted)));
     write_atomically(&path, &bytes)?;
     drop(bytes);
-    let mut staying = keep.to_vec();
+    let mut staying = cache.keep.to_vec();
     staying.push(path.clone());
-    trim_songs(&dir, limit_mb as u64 * 1024 * 1024, &staying);
-    Ok(path)
+    trim_songs(cache.dir, cache.limit_mb as u64 * 1024 * 1024, &staying);
+    Ok(Fetched { song: Song::File(path), arrived })
 }
 
 /// Delete the least recently played songs in `dir` until what is left fits
@@ -1157,6 +1287,151 @@ mod tests {
             assert!(!cached.exists() && !wants_cover(&cached));
             std::fs::remove_file(cached.with_extension(NO_COVER_MARK)).unwrap();
         }
+    }
+
+    const OPUS: &[u8] = include_bytes!("../testdata/opus-stereo.opus");
+    /// What stands for a song's own file, and how the tests name the song.
+    const OWN: &[u8] = b"fLaC original";
+    const KEY: &str = "src\nSubsonic(\"1\")";
+
+    fn as_opus(kbps: u32) -> Option<Conversion> {
+        Some(Conversion { codec: Codec::Opus, kbps })
+    }
+
+    /// The song files in a cache folder.
+    fn songs_in(dir: &Path) -> Vec<String> {
+        let mut names: Vec<String> =
+            std::fs::read_dir(dir).unwrap().flatten().map(|entry| entry.file_name().to_string_lossy().into_owned()).collect();
+        names.sort();
+        names
+    }
+
+    #[test]
+    fn each_format_is_told_from_its_first_bytes() {
+        let head = |bytes: &[u8]| sniff(&bytes[..bytes.len().min(64)]);
+        assert_eq!(head(OPUS), Some(Codec::Opus));
+        assert_eq!(head(include_bytes!("../testdata/aac-5.1-fdk.aac")), Some(Codec::Aac), "raw AAC");
+        assert_eq!(head(include_bytes!("../testdata/aac-5.1.m4a")), Some(Codec::Aac), "AAC in M4A");
+        assert_eq!(sniff(b"fLaC\0\0\0\x22"), Some(Codec::Flac));
+        assert_eq!(sniff(b"ID3\x04\0\0\0\0\0\0"), Some(Codec::Mp3), "MP3 behind a tag");
+        assert_eq!(sniff(&[0xFF, 0xFB, 0x90, 0x00]), Some(Codec::Mp3), "MP3 from its first frame");
+        assert_eq!(sniff(b"RIFF\0\0\0\0WAVEfmt "), Some(Codec::Wav));
+        // An Ogg page of one piece whose packet is Vorbis's first header.
+        let mut vorbis = b"OggS".to_vec();
+        vorbis.extend([0u8; 22]);
+        vorbis.extend([1, 30]);
+        vorbis.extend(b"\x01vorbis");
+        assert_eq!(sniff(&vorbis), Some(Codec::Vorbis));
+        let unknown: [&[u8]; 5] =
+            [br#"{"subsonic-response":{"status":"failed"}}"#, b"", b"fLa", b"<html><body>502</body></html>", &vorbis[..30]];
+        for bytes in unknown {
+            assert_eq!(sniff(bytes), None, "{:?}", String::from_utf8_lossy(bytes));
+        }
+    }
+
+    #[test]
+    fn the_bitrate_is_measured() {
+        let arrived = Arrived { codec: Some(Codec::Opus), bytes: 3_532_500, converted: true, fell_back: false };
+        assert_eq!(arrived.kbps(180), Some(157));
+        // A song of unknown length has no bitrate to show, and nothing is divided by nothing.
+        assert_eq!(arrived.kbps(0), None);
+    }
+
+    #[test]
+    fn a_copy_has_a_cache_name_of_its_own() {
+        let dir = scratch("songs-names-test");
+        let cache = || Some(Cache { dir: &dir, limit_mb: 100, keep: &[] });
+        let fetch = |copy: Option<Conversion>| -> Result<Vec<u8>> {
+            Ok(match copy.map(|copy| copy.codec) {
+                None => OWN.to_vec(),
+                Some(Codec::Mp3) => b"ID3\x04 a copy".to_vec(),
+                Some(_) => OPUS.to_vec(),
+            })
+        };
+        // The copies first: once the song's own file is kept, it is what plays.
+        let mp3 = Some(Conversion { codec: Codec::Mp3, kbps: 160 });
+        for copy in [as_opus(160), as_opus(224), mp3, None] {
+            let fetched = song_with(&fetch, cache(), KEY, copy).unwrap();
+            assert_eq!(fetched.arrived.converted, copy.is_some(), "{copy:?}");
+        }
+        let own = format!("{:x}.audio", md5::compute(KEY));
+        let names = songs_in(&dir);
+        assert_eq!(names.len(), 4, "{names:?}");
+        assert!(names.contains(&own), "the song's own file is named as it always was: {names:?}");
+        // Each is found again under its own name, and nothing is fetched for it.
+        let none = |_: Option<Conversion>| -> Result<Vec<u8>> { bail!("nothing should be fetched") };
+        let again = song_with(&none, cache(), KEY, as_opus(224)).unwrap();
+        assert_eq!(again.arrived, Arrived { codec: Some(Codec::Opus), bytes: OPUS.len() as u64, converted: true, fell_back: false });
+        let again = song_with(&none, cache(), KEY, None).unwrap();
+        assert!(matches!(&again.song, Song::File(path) if *path == dir.join(&own)));
+        assert_eq!(again.arrived, Arrived { codec: Some(Codec::Flac), bytes: OWN.len() as u64, converted: false, fell_back: false });
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_copy_is_called_converted_only_when_it_is_one() {
+        let got = song_with(&|_| Ok(OPUS.to_vec()), None, KEY, as_opus(160)).unwrap();
+        assert_eq!(got.arrived, Arrived { codec: Some(Codec::Opus), bytes: OPUS.len() as u64, converted: true, fell_back: false });
+        assert!(matches!(&got.song, Song::Memory(bytes) if bytes == OPUS));
+        // A server with no converter sends the song's own file, whatever it was asked for.
+        let got = song_with(&|_| Ok(OWN.to_vec()), None, KEY, as_opus(160)).unwrap();
+        assert_eq!(got.arrived, Arrived { codec: Some(Codec::Flac), bytes: OWN.len() as u64, converted: false, fell_back: false });
+        // Kept, it is kept as the song's own file.
+        let dir = scratch("songs-unconverted-test");
+        song_with(&|_| Ok(OWN.to_vec()), Some(Cache { dir: &dir, limit_mb: 100, keep: &[] }), KEY, as_opus(160)).unwrap();
+        assert_eq!(songs_in(&dir), [format!("{:x}.audio", md5::compute(KEY))]);
+        std::fs::remove_dir_all(&dir).unwrap();
+        // A song's own file is never a conversion, also when it is Opus.
+        let got = song_with(&|_| Ok(OPUS.to_vec()), None, KEY, None).unwrap();
+        assert_eq!(got.arrived, Arrived { codec: Some(Codec::Opus), bytes: OPUS.len() as u64, converted: false, fell_back: false });
+    }
+
+    #[test]
+    fn an_original_in_the_cache_is_played_and_no_copy_asked_for() {
+        let dir = scratch("songs-original-kept-test");
+        let cache = || Some(Cache { dir: &dir, limit_mb: 100, keep: &[] });
+        let asked = std::cell::RefCell::new(Vec::new());
+        let fetch = |copy: Option<Conversion>| -> Result<Vec<u8>> {
+            asked.borrow_mut().push(copy);
+            Ok(if copy.is_some() { OPUS.to_vec() } else { OWN.to_vec() })
+        };
+        let first = song_with(&fetch, cache(), KEY, None).unwrap();
+        let again = song_with(&fetch, cache(), KEY, as_opus(160)).unwrap();
+        assert_eq!(*asked.borrow(), [None], "the copy is not asked for");
+        assert!(matches!((&first.song, &again.song), (Song::File(a), Song::File(b)) if a == b));
+        assert_eq!(again.arrived, Arrived { codec: Some(Codec::Flac), bytes: OWN.len() as u64, converted: false, fell_back: false });
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_copy_that_is_no_use_gives_way_to_the_original() {
+        for (kept, bad) in [(false, "an error"), (false, "no audio"), (true, "an error"), (true, "no audio")] {
+            let dir = scratch("songs-fallback-test");
+            let asked = std::cell::RefCell::new(Vec::new());
+            let fetch = |copy: Option<Conversion>| -> Result<Vec<u8>> {
+                asked.borrow_mut().push(copy);
+                match (copy, bad) {
+                    (None, _) => Ok(OWN.to_vec()),
+                    (Some(_), "an error") => bail!("the server said no"),
+                    (Some(_), _) => Ok(br#"{"subsonic-response":{"status":"failed"}}"#.to_vec()),
+                }
+            };
+            let cache = kept.then_some(Cache { dir: &dir, limit_mb: 100, keep: &[] });
+            let got = song_with(&fetch, cache, KEY, as_opus(160)).unwrap();
+            assert_eq!(*asked.borrow(), [as_opus(160), None], "{bad}, kept: {kept}");
+            let own = Arrived { codec: Some(Codec::Flac), bytes: OWN.len() as u64, converted: false, fell_back: true };
+            assert_eq!(got.arrived, own, "{bad}, kept: {kept}");
+            if kept {
+                // Nothing is left under the copy's name.
+                assert_eq!(songs_in(&dir), [format!("{:x}.audio", md5::compute(KEY))], "{bad}");
+                assert!(matches!(&got.song, Song::File(path) if std::fs::read(path).unwrap() == OWN));
+            } else {
+                assert!(matches!(&got.song, Song::Memory(bytes) if bytes == OWN), "{bad}");
+            }
+            std::fs::remove_dir_all(&dir).unwrap();
+        }
+        // When the song's own file cannot be had either, that is the error.
+        assert!(song_with(&|_| bail!("the server is down"), None, KEY, as_opus(160)).is_err());
     }
 
     #[test]
