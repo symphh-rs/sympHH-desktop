@@ -7,6 +7,7 @@ use crate::config::{Levelled, Levelling, Playback};
 use crate::library::Track;
 use crate::player::{EQ_BANDS, EQ_PRESETS, Snapshot, band_runs};
 use crate::resample::Quality;
+use crate::sources::{Arrived, Codec};
 
 /// What the Processing and Volume stages work in.
 const FLOAT: &str = "32-bit float";
@@ -54,15 +55,50 @@ pub struct Facts<'a> {
     /// 0.0..=1.0 as heard: 0.0 when muted.
     pub volume: f32,
     pub snapshot: &'a Snapshot,
+    /// The copy that plays in place of the song's own file, when its server
+    /// converted it.
+    pub converted: Option<Converted>,
+}
+
+/// A song as its server converted it for streaming: what is decoded in place
+/// of the song's own file.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Converted {
+    pub codec: Codec,
+    /// Its bitrate as measured from what arrived. `None` when the song's
+    /// length is not known, and then none is shown.
+    pub kbps: Option<u32>,
+}
+
+impl Converted {
+    /// The copy that arrived when a song of `secs` seconds was fetched, or
+    /// `None` if what arrived is the song's own file.
+    pub fn of(arrived: &Arrived, secs: u32) -> Option<Self> {
+        let codec = arrived.codec.filter(|_| arrived.converted)?;
+        Some(Self { codec, kbps: arrived.kbps(secs) })
+    }
+
+    /// The rate the copy plays at: the one it is decoded at once it sounds.
+    /// Before that, Opus is known to come at 48 kHz, and any other format is
+    /// taken to keep the song's own rate.
+    fn rate(&self, decoded: Option<u32>, track: &Track) -> Option<u32> {
+        let expected = if self.codec == Codec::Opus { Some(48_000) } else { track.sample_rate };
+        decoded.or(expected).filter(|rate| *rate > 0)
+    }
 }
 
 /// The panel's words for the song as it sounds now.
 pub fn report(facts: &Facts) -> Report {
-    let Facts { track, playback, levelled, volume, snapshot } = *facts;
+    let Facts { track, playback, levelled, volume, snapshot, converted } = *facts;
     let effects = &playback.effects;
     let output = &snapshot.output;
-    // The song as decoded; before it sounds, what the track says of itself.
-    let song_rate = snapshot.song.map(|(rate, _)| rate).or(track.sample_rate).filter(|rate| *rate > 0);
+    // The song as decoded; before it sounds, what the track says of itself,
+    // or what is known of the copy that will play in its place.
+    let decoded_rate = snapshot.song.map(|(rate, _)| rate);
+    let song_rate = match converted {
+        Some(copy) => copy.rate(decoded_rate, track),
+        None => decoded_rate.or(track.sample_rate).filter(|rate| *rate > 0),
+    };
     let song_channels = snapshot.song.map(|(_, channels)| channels);
     let bit_depth = track.bit_depth.filter(|bits| *bits > 0);
 
@@ -105,20 +141,37 @@ pub fn report(facts: &Facts) -> Report {
     .filter_map(|(changes, name)| changes.then_some(name))
     .collect();
 
+    // A copy has no bit depth, and its bitrate is the one measured.
     let decoder_parts: Vec<String> = [
         song_rate.map(|rate| format!("{} kHz", khz(rate))),
         song_channels.map(channel_words),
-        bit_depth.map(|bits| format!("{bits} bit")),
-        track.bitrate.map(|kbps| format!("{kbps} kbps")),
+        bit_depth.filter(|_| converted.is_none()).map(|bits| format!("{bits} bit")),
+        converted.map_or(track.bitrate, |copy| copy.kbps).map(|kbps| format!("{kbps} kbps")),
     ]
     .into_iter()
     .flatten()
     .collect();
+    // What the server converted: the song's own file, as far as the library
+    // knows it.
+    let own_parts: Vec<String> = [
+        track.format.clone(),
+        bit_depth.map(|bits| format!("{bits} bit")),
+        track.sample_rate.filter(|rate| *rate > 0).map(|rate| format!("{} kHz", khz(rate))),
+    ]
+    .into_iter()
+    .flatten()
+    .collect();
+    let converted_from = converted
+        .filter(|_| !own_parts.is_empty())
+        .map(|_| Line { name: "Converted from", value: own_parts.join(DOT), dim: false });
     let decoder = Stage {
         name: "Decoder",
-        value: track.format.clone().unwrap_or_else(|| "Unknown".into()),
+        value: match converted {
+            Some(copy) => copy.codec.name().into(),
+            None => track.format.clone().unwrap_or_else(|| "Unknown".into()),
+        },
         hint: (!decoder_parts.is_empty()).then(|| decoder_parts.join(DOT)),
-        lines: Vec::new(),
+        lines: converted_from.into_iter().collect(),
         dim: false,
     };
 
@@ -232,9 +285,27 @@ pub fn last_line(changed: &[&'static str]) -> String {
     if changed.is_empty() { "Untouched by sympHH".into() } else { format!("Changed by sympHH: {}", changed.join(", ")) }
 }
 
-/// The song's quality on one line: "MP3 · 320 kbps · 44.1 kHz".
-pub fn quality_label(track: &Track, song_rate: Option<u32>) -> Option<String> {
-    let parts = track.quality_parts(song_rate);
+/// The pieces of the playing song's quality, in order. For a song fetched as
+/// it is they are `Track::quality_parts`: file type, bit depth, bitrate and
+/// rate. For a copy its server converted: the file type with an arrow to the
+/// format that plays ("FLAC → Opus"), then the bitrate and the rate that play.
+pub fn playing_parts(track: &Track, song_rate: Option<u32>, converted: Option<&Converted>) -> Vec<String> {
+    let Some(copy) = converted else { return track.quality_parts(song_rate) };
+    let playing = copy.codec.name();
+    [
+        Some(track.format.as_ref().map_or_else(|| playing.into(), |own| format!("{own} → {playing}"))),
+        copy.kbps.map(|kbps| format!("{kbps} kbps")),
+        copy.rate(song_rate, track).map(|rate| format!("{} kHz", khz(rate))),
+    ]
+    .into_iter()
+    .flatten()
+    .collect()
+}
+
+/// The playing song's quality on one line: "MP3 · 320 kbps · 44.1 kHz", or
+/// for a converted copy "FLAC → Opus · 157 kbps · 48 kHz".
+pub fn quality_label(track: &Track, song_rate: Option<u32>, converted: Option<&Converted>) -> Option<String> {
+    let parts = playing_parts(track, song_rate, converted);
     (!parts.is_empty()).then(|| parts.join(DOT))
 }
 
@@ -305,6 +376,7 @@ mod tests {
         levelled: Levelled,
         volume: f32,
         snapshot: Snapshot,
+        converted: Option<Converted>,
     }
 
     impl Case {
@@ -315,8 +387,80 @@ mod tests {
                 levelled: self.levelled,
                 volume: self.volume,
                 snapshot: &self.snapshot,
+                converted: self.converted,
             })
         }
+    }
+
+    /// The base case's song as a FLAC that its server sends as Opus, decoded
+    /// at 48 kHz; and what that copy is.
+    fn a_copy() -> (Case, Converted) {
+        let mut case = base();
+        (case.track.format, case.track.bit_depth, case.track.bitrate) = (Some("FLAC".into()), Some(16), Some(1021));
+        case.snapshot.song = Some((48_000, 2));
+        (case, Converted { codec: Codec::Opus, kbps: Some(157) })
+    }
+
+    #[test]
+    fn the_quality_label_shows_a_copy_with_an_arrow() {
+        let (mut case, copy) = a_copy();
+        let label = |case: &Case, rate, copy: Option<&Converted>| quality_label(&case.track, rate, copy);
+        assert_eq!(label(&case, Some(48_000), Some(&copy)).as_deref(), Some("FLAC → Opus · 157 kbps · 48 kHz"));
+        // Before it sounds: Opus is decoded at 48 kHz whatever the song's own rate.
+        assert_eq!(label(&case, None, Some(&copy)).as_deref(), Some("FLAC → Opus · 157 kbps · 48 kHz"));
+        // Another format before it sounds: the song's own rate is the best guess.
+        let mp3 = Converted { codec: Codec::Mp3, kbps: Some(160) };
+        assert_eq!(label(&case, None, Some(&mp3)).as_deref(), Some("FLAC → MP3 · 160 kbps · 44.1 kHz"));
+        // A song of unknown length has no measured bitrate, and none is made up.
+        let unmeasured = Converted { kbps: None, ..copy };
+        assert_eq!(label(&case, Some(48_000), Some(&unmeasured)).as_deref(), Some("FLAC → Opus · 48 kHz"));
+        // Fetched as it is, the label is as it always was.
+        assert_eq!(label(&case, Some(48_000), None).as_deref(), Some("FLAC · 16 bit · 1021 kbps · 44.1 kHz"));
+        case.track.format = None;
+        assert_eq!(label(&case, Some(48_000), Some(&copy)).as_deref(), Some("Opus · 157 kbps · 48 kHz"));
+    }
+
+    #[test]
+    fn a_converted_song_reads_from_what_arrived() {
+        let (mut case, copy) = a_copy();
+        // Fetched as it is, the Decoder stage names the file and has no line.
+        let own = case.report();
+        assert_eq!((own.stages[0].value.as_str(), own.stages[0].lines.len()), ("FLAC", 0));
+        case.converted = Some(copy);
+        let report = case.report();
+        assert_eq!(head(&report.stages[0]), ("Decoder", "Opus", Some("48 kHz · stereo · 157 kbps"), false));
+        assert_eq!(lines(&report.stages[0]), [("Converted from", "FLAC · 16 bit · 44.1 kHz", false)]);
+        // The rest goes by what is decoded: 48 kHz into a 48 kHz output.
+        assert!(!report.changed.contains(&"resampler"));
+        // Not yet sounding, it is known all the same that Opus comes at 48 kHz.
+        case.snapshot.song = None;
+        let report = case.report();
+        assert_eq!(report.stages[0].hint.as_deref(), Some("48 kHz · 157 kbps"));
+        assert!(!report.changed.contains(&"resampler"));
+        // What the library does not know of the song's own file is left out.
+        (case.track.bit_depth, case.track.sample_rate) = (None, None);
+        assert_eq!(lines(&case.report().stages[0]), [("Converted from", "FLAC", false)]);
+        case.track.format = None;
+        assert!(case.report().stages[0].lines.is_empty());
+        // No bitrate is shown for a copy of a song of unknown length.
+        case.converted = Some(Converted { kbps: None, ..copy });
+        assert_eq!(case.report().stages[0].hint.as_deref(), Some("48 kHz"));
+    }
+
+    #[test]
+    fn the_conversion_is_not_symphhs_doing() {
+        let (mut case, copy) = a_copy();
+        let as_it_is = case.report().changed;
+        case.converted = Some(copy);
+        assert_eq!(case.report().changed, as_it_is);
+    }
+
+    #[test]
+    fn only_a_copy_counts_as_converted() {
+        let arrived = |converted| crate::sources::Arrived { codec: Some(Codec::Opus), bytes: 3_532_500, converted, fell_back: false };
+        assert_eq!(Converted::of(&arrived(true), 180), Some(Converted { codec: Codec::Opus, kbps: Some(157) }));
+        assert_eq!(Converted::of(&arrived(true), 0), Some(Converted { codec: Codec::Opus, kbps: None }));
+        assert_eq!(Converted::of(&arrived(false), 180), None);
     }
 
     fn preset(name: &str) -> [f32; 10] {
@@ -363,6 +507,7 @@ mod tests {
             levelled: Levelled { db: -6.5, data: true },
             volume: 0.8,
             snapshot: Snapshot { song: Some((44_100, 2)), held_db: 0., output },
+            converted: None,
         }
     }
 
@@ -734,11 +879,11 @@ mod tests {
     #[test]
     fn the_quality_label_joins_with_dots() {
         let mut case = base();
-        assert_eq!(quality_label(&case.track, None).as_deref(), Some("MP3 · 320 kbps · 44.1 kHz"));
+        assert_eq!(quality_label(&case.track, None, None).as_deref(), Some("MP3 · 320 kbps · 44.1 kHz"));
         case.track.sample_rate = None;
-        assert_eq!(quality_label(&case.track, Some(48_000)).as_deref(), Some("MP3 · 320 kbps · 48 kHz"));
+        assert_eq!(quality_label(&case.track, Some(48_000), None).as_deref(), Some("MP3 · 320 kbps · 48 kHz"));
         case.track.format = None;
         case.track.bitrate = None;
-        assert_eq!(quality_label(&case.track, None), None);
+        assert_eq!(quality_label(&case.track, None, None), None);
     }
 }

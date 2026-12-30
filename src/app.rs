@@ -2691,6 +2691,7 @@ impl Shell {
             levelled: self.settings.playback.levelling_of(track),
             volume: if self.muted.is_some() { 0. } else { single(self.volume.read(cx).value()) },
             snapshot: &player.snapshot(),
+            converted: self.playing_converted(),
         });
         let last = report.stages.len() - 1;
         let stages = report.stages.into_iter().zip(ICONS).enumerate().map(|(n, (stage, icon))| {
@@ -3766,6 +3767,12 @@ impl Shell {
     /// for a file on this computer, and while nothing plays.
     fn playing_arrived(&self) -> Option<&sources::Arrived> {
         self.arrived.get(&self.current()?.key())
+    }
+
+    /// The copy that is playing in place of the song's own file, when the
+    /// playing song's server converted it.
+    fn playing_converted(&self) -> Option<audio_info::Converted> {
+        audio_info::Converted::of(self.playing_arrived()?, self.current()?.secs)
     }
 
     /// The streaming format or bitrate was changed. The playing song carries
@@ -5988,7 +5995,7 @@ impl Shell {
         // The song's quality, which opens the Audio info panel: in words
         // where the header has room for them, else the icon alone.
         let quality = self.player.as_ref().map(|player| {
-            let label = audio_info::quality_label(track, player.song_rate())
+            let label = audio_info::quality_label(track, player.song_rate(), self.playing_converted().as_ref())
                 .filter(|_| crate::now_playing::quality_fits(self.pane.0, names));
             let surface = p.surface_container_high.into();
             let look = ButtonCustomVariant::new(cx)
@@ -6814,6 +6821,10 @@ impl Shell {
     /// line of strong type (FLAC / 16 BIT / 989 KBPS / 44.1 KHZ) or as pills.
     fn visual_info(&self, track: &Track, p: Palette) -> AnyElement {
         let rate = self.player.as_ref().and_then(Player::song_rate);
+        // What is playing, where the song's server converted it.
+        let playing = self.current().is_some_and(|current| current.key() == track.key());
+        let converted = self.playing_converted().filter(|_| playing);
+        let quality = audio_info::playing_parts(track, rate, converted.as_ref());
         let source = self.source(&track.source_id).map(|s| s.label().to_string());
         let length = (track.secs > 0).then(|| format_time(track.secs));
         // The circular styles already show the cover in their middle; the
@@ -6861,7 +6872,12 @@ impl Shell {
             .child(format!("{} · {}", track.artist, track.album));
 
         if self.settings.visual_info_pills {
-            let facts: Vec<String> = [track.quality(rate), length, source].into_iter().flatten().collect();
+            // Fetched as it is, the song reads here as `Track::quality` has it.
+            let quality = match converted {
+                Some(_) => (!quality.is_empty()).then(|| quality.join(" / ")),
+                None => track.quality(rate),
+            };
+            let facts: Vec<String> = [quality, length, source].into_iter().flatten().collect();
             return frame(band.child(h_flex().gap_4().items_center().child(credit).child(
                     h_flex().flex_none().gap_2().children(facts.into_iter().map(|fact| {
                         div()
@@ -6889,7 +6905,7 @@ impl Shell {
             .text_size(px(22.))
             .line_height(px(28.))
             .font_weight(FontWeight::SEMIBOLD);
-        for (n, part) in track.quality_parts(rate).into_iter().enumerate() {
+        for (n, part) in quality.into_iter().enumerate() {
             if n > 0 {
                 readout = readout.child(div().font_weight(FontWeight::NORMAL).text_color(p.outline).child("/"));
             }
