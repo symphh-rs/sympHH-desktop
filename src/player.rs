@@ -500,20 +500,85 @@ impl<S: rodio::Source> rodio::Source for Tap<S> {
     }
 }
 
+/// How much of an Opus song is decoded and thrown away before a place that
+/// is sought. Its decoder builds each stretch of sound on the ones before,
+/// and after a jump needs this long to be right again.
+const OPUS_RUN_UP: Duration = Duration::from_millis(80);
+
+/// An Opus song. A seek in it starts decoding a little before the place
+/// sought and drops the sound up to it; begun at the place itself, the first
+/// few milliseconds come out too quiet.
+struct RunUp<S: rodio::Source>(S);
+
+impl<S: rodio::Source> Iterator for RunUp<S> {
+    type Item = rodio::Sample;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        self.0.next()
+    }
+
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        self.0.size_hint()
+    }
+}
+
+impl<S: rodio::Source> rodio::Source for RunUp<S> {
+    fn current_span_len(&self) -> Option<usize> {
+        self.0.current_span_len()
+    }
+
+    fn channels(&self) -> rodio::ChannelCount {
+        self.0.channels()
+    }
+
+    fn sample_rate(&self) -> rodio::SampleRate {
+        self.0.sample_rate()
+    }
+
+    fn total_duration(&self) -> Option<Duration> {
+        self.0.total_duration()
+    }
+
+    fn try_seek(&mut self, pos: Duration) -> Result<(), rodio::source::SeekError> {
+        let run_up = OPUS_RUN_UP.min(pos);
+        self.0.try_seek(pos - run_up)?;
+        let frames = (run_up.as_secs_f64() * self.0.sample_rate().get() as f64).round() as usize;
+        for _ in 0..frames * self.0.channels().get() as usize {
+            if self.0.next().is_none() {
+                break;
+            }
+        }
+        Ok(())
+    }
+}
+
 /// Decoded audio, ready to hand to the player.
 pub struct Audio(Box<dyn rodio::Source + Send>);
 
 impl Audio {
     pub fn from_file(path: &Path) -> Result<Self> {
-        let file = std::fs::File::open(path).with_context(|| format!("opening {}", path.display()))?;
+        use std::io::{Read as _, Seek as _};
+        let mut file = std::fs::File::open(path).with_context(|| format!("opening {}", path.display()))?;
+        let mut head = [0u8; 64];
+        let read = file.read(&mut head).unwrap_or(0);
+        file.rewind().with_context(|| format!("reading {}", path.display()))?;
         let decoder =
             rodio::Decoder::try_from(file).map_err(|e| anyhow!("Can't play {}: {e}", path.display()))?;
-        Ok(Self(Box::new(decoder)))
+        Ok(Self::of(decoder, &head[..read]))
     }
 
     /// Audio held in memory (a downloaded track), with seeking enabled.
     pub fn from_bytes(bytes: Vec<u8>) -> Result<Self> {
-        Ok(Self(Box::new(decode(bytes)?)))
+        let head = bytes[..bytes.len().min(64)].to_vec();
+        Ok(Self::of(decode(bytes)?, &head))
+    }
+
+    /// A decoder as the player takes it. `head` is how its song begins.
+    fn of(decoder: impl rodio::Source + Send + 'static, head: &[u8]) -> Self {
+        match crate::sources::sniff(head) {
+            Some(crate::sources::Codec::Opus) => Self(Box::new(RunUp(decoder))),
+            _ => Self(Box::new(decoder)),
+        }
     }
 }
 
@@ -1133,6 +1198,100 @@ mod tests {
             assert_eq!(channels, wanted.len(), "{name}");
             let samples: Vec<f32> = decoder.collect();
             assert!(samples.len() > channels * 10_000, "{name}: {} samples", samples.len());
+            let found = tones_in(&samples, channels, rate);
+            let wanted: Vec<Vec<f32>> = wanted.iter().map(|hz| vec![*hz]).collect();
+            assert_eq!(found, wanted, "{name}");
+        }
+    }
+
+    /// The Opus test songs in `testdata`, made with ffmpeg's libopus at 48 kHz.
+    /// Stereo and mono are one second exactly: 440 Hz on the left and 880 Hz
+    /// on the right, 440 Hz in mono. The surround ones are 0.3 s with the AAC
+    /// songs' tones by the channel's name, and in 7.1 the sides (SL, SR) have
+    /// 1300 and 1500 Hz. The 5.0 was made with its last three tones handed to
+    /// ffmpeg as FC 1100, BL 700, BR 900: ffmpeg's encoder for libopus turns
+    /// those three about in 5.0, and so writes the centre at 700 and the back
+    /// pair at 900 and 1100, which is how libopus's own decoder reads the file.
+    const OPUS_STEREO: &[u8] = include_bytes!("testdata/opus-stereo.opus");
+
+    /// How loud a stretch of sound is.
+    fn rms(samples: &[f32]) -> f32 {
+        (samples.iter().map(|sample| sample * sample).sum::<f32>() / samples.len() as f32).sqrt()
+    }
+
+    /// Opus is decoded by `opus1` through a small crate kept in `vendor/`,
+    /// which also cuts off what is not the song: the encoder's lead-in before
+    /// it and the padding after it.
+    #[test]
+    fn opus_decodes_to_its_exact_length() {
+        let decoder = decode(OPUS_STEREO.to_vec()).unwrap();
+        assert_eq!((decoder.sample_rate().get(), decoder.channels().get()), (48_000, 2));
+        // The stream's own length counts the lead-in, 6.5 ms, with the song.
+        let total = decoder.total_duration().unwrap();
+        assert!(total.abs_diff(Duration::from_secs(1)) <= Duration::from_millis(10), "{total:?}");
+        assert_eq!(decoder.count(), 96_000, "one second in two channels, nothing before it and nothing after");
+    }
+
+    #[test]
+    fn opus_starts_without_the_encoders_lead_in() {
+        let samples: Vec<f32> = decode(OPUS_STEREO.to_vec()).unwrap().collect();
+        let (first, middle) = (rms(&samples[..480]), rms(&samples[48_000..48_480]));
+        assert!(first >= 0.8 * middle, "the first 5 ms are at {first}, the middle of the song at {middle}");
+        // Each side has its own tone and not the other's.
+        let side = |n: usize| -> Vec<f32> { samples.iter().skip(n).step_by(2).copied().collect() };
+        let (left, right) = (side(0), side(1));
+        assert!(tone_level(&left, 48_000, 440.) > 0.05 && tone_level(&left, 48_000, 880.) < 0.01);
+        assert!(tone_level(&right, 48_000, 880.) > 0.05 && tone_level(&right, 48_000, 440.) < 0.01);
+    }
+
+    #[test]
+    fn opus_seeks_without_a_burst() {
+        let mut song = Audio::from_bytes(OPUS_STEREO.to_vec()).unwrap().0;
+        song.try_seek(Duration::from_millis(500)).unwrap();
+        let after: Vec<f32> = song.collect();
+        // Half a second is left. The place sought is counted with the
+        // lead-in, so it is up to 6.5 ms early, and never late.
+        assert!((48_000..=48_960).contains(&after.len()), "{} samples after the seek", after.len());
+        // The tone goes straight on: no silence and no burst while the decoder finds its feet.
+        let (first, later) = (rms(&after[..480]), rms(&after[9_600..10_080]));
+        assert!((first / later - 1.).abs() <= 0.2, "the first 5 ms after the seek are at {first}, later ones at {later}");
+    }
+
+    #[test]
+    fn mono_opus_plays() {
+        let decoder = decode(include_bytes!("testdata/opus-mono.opus").to_vec()).unwrap();
+        assert_eq!(decoder.channels().get(), 1);
+        assert_eq!(decoder.count(), 48_000);
+    }
+
+    #[test]
+    fn an_opus_file_on_this_computer_plays() {
+        let path = std::env::temp_dir().join(format!("symphh-opus-file-test-{}.opus", std::process::id()));
+        std::fs::write(&path, OPUS_STEREO).unwrap();
+        let audio = Audio::from_file(&path);
+        std::fs::remove_file(&path).unwrap();
+        assert_eq!(audio.unwrap().0.count(), 96_000);
+    }
+
+    /// Opus has Vorbis's order of channels (in 5.1: left, centre, right, the
+    /// back pair, LFE). They are given in the order the other decoders have.
+    #[test]
+    fn surround_opus_plays_with_every_channel_in_its_place() {
+        // With each, how many frames libopus itself decodes it to. They are so
+        // short that all their sound is on one Ogg page, where the padding
+        // after the song is told another way than in a longer file.
+        let songs: [(&str, &[u8], &[f32], usize); 4] = [
+            ("3.0", include_bytes!("testdata/opus-3.0.opus"), &[300., 500., 700.], 14_400),
+            ("5.0", include_bytes!("testdata/opus-5.0.opus"), &[300., 500., 700., 900., 1100.], 14_336),
+            ("5.1", include_bytes!("testdata/opus-5.1.opus"), &[300., 500., 700., 60., 900., 1100.], 14_336),
+            ("7.1", include_bytes!("testdata/opus-7.1.opus"), &[300., 500., 700., 60., 900., 1100., 1300., 1500.], 14_336),
+        ];
+        for (name, song, wanted, frames) in songs {
+            let decoder = decode(song.to_vec()).unwrap_or_else(|error| panic!("{name}: {error}"));
+            let (channels, rate) = (decoder.channels().get() as usize, decoder.sample_rate().get());
+            assert_eq!((channels, rate), (wanted.len(), 48_000), "{name}");
+            let samples: Vec<f32> = decoder.collect();
+            assert_eq!(samples.len(), channels * frames, "{name}: as long as libopus makes it");
             let found = tones_in(&samples, channels, rate);
             let wanted: Vec<Vec<f32>> = wanted.iter().map(|hz| vec![*hz]).collect();
             assert_eq!(found, wanted, "{name}");

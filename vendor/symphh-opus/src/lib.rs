@@ -126,6 +126,10 @@ pub struct OpusDecoder {
     params: CodecParameters,
     head: Head,
     inner: Inner,
+    /// The place in the stream of the packet that comes next, in frames from
+    /// the first one decoded. `None` until a packet says where it is: at the
+    /// start, and after a seek.
+    at: Option<u64>,
     /// One packet as the decoder gives it: the channels turn by turn, in
     /// Opus's order.
     decoded: Vec<f32>,
@@ -167,6 +171,7 @@ impl Decoder for OpusDecoder {
             buf: AudioBuffer::new(MAX_FRAMES as u64, SignalSpec::new(RATE, channels)),
             head,
             inner,
+            at: None,
         })
     }
 
@@ -179,6 +184,8 @@ impl Decoder for OpusDecoder {
             Inner::One(decoder) => decoder.reset_state(),
             Inner::Many(decoder) => decoder.reset_state(),
         }
+        // The next packet says where it is.
+        self.at = None;
     }
 
     fn codec_params(&self) -> &CodecParameters {
@@ -187,13 +194,24 @@ impl Decoder for OpusDecoder {
 
     fn decode(&mut self, packet: &Packet) -> Result<AudioBufferRef<'_>> {
         self.buf.clear();
+        // The packet's place in the stream. Only the first packet, and the
+        // first after a seek, is asked for it; from there the frames are
+        // counted. Symphonia's times are not the stream's in a file so short
+        // that all its sound is on one Ogg page: there it takes the padding
+        // after the song for a delay before it, and moves every time but the
+        // first back by that much.
+        let at = self.at.unwrap_or_else(|| packet.ts());
         let decoded = match &mut self.inner {
             Inner::One(decoder) => decoder.decode(&packet.data, MAX_FRAMES, &mut self.decoded),
             Inner::Many(decoder) => decoder.decode(&packet.data, MAX_FRAMES, &mut self.decoded),
         };
         // A packet that cannot be decoded is passed over by the player.
-        let Ok(frames) = decoded else { return Err(Error::DecodeError("opus: a packet could not be decoded")) };
+        let Ok(frames) = decoded else {
+            self.at = Some(at + packet.dur());
+            return Err(Error::DecodeError("opus: a packet could not be decoded"));
+        };
         let frames = frames.min(MAX_FRAMES);
+        self.at = Some(at + frames as u64);
         let channels = self.head.channels;
         self.buf.render_reserved(Some(frames));
         for (from, &to) in places(channels).unwrap_or(&[]).iter().enumerate() {
@@ -202,19 +220,17 @@ impl Decoder for OpusDecoder {
                 *sample = self.decoded[frame * channels + from];
             }
         }
-        // The packet's place in the stream, counted in frames from the first
-        // one decoded. The song is what lies from the pre-skip up to the
-        // stream's last frame. Symphonia marks neither end reliably for Opus:
-        // never the pre-skip, and the padding of the last packet only for
-        // some files. So both are worked out here, and its marks are kept to
-        // where they ask for more.
-        let at = packet.ts();
-        let lead_in = self.head.pre_skip.saturating_sub(at).min(frames as u64) as usize;
-        let past_the_end =
-            self.params.n_frames.map_or(0, |end| (at + frames as u64).saturating_sub(end).min(frames as u64)) as usize;
-        let start = lead_in.max(packet.trim_start() as usize).min(frames);
-        let end = past_the_end.max(packet.trim_end() as usize).min(frames - start);
-        self.buf.trim(start, end);
+        // The song is what lies from the pre-skip up to the stream's last
+        // frame. Symphonia never marks the pre-skip on a packet for Opus, and
+        // marks the padding of the last packet only in some files, so both
+        // ends are worked out here. Its mark for the end is taken where the
+        // stream's length is not known.
+        let start = self.head.pre_skip.saturating_sub(at).min(frames as u64) as usize;
+        let end = match self.params.n_frames {
+            Some(last) => (at + frames as u64).saturating_sub(last) as usize,
+            None => packet.trim_end() as usize,
+        };
+        self.buf.trim(start, end.min(frames - start));
         Ok(self.buf.as_audio_buffer_ref())
     }
 
