@@ -191,14 +191,15 @@ impl Client {
     /// Tell the server how a song is playing here: that it started, how it
     /// goes on, and where it stopped. From the last the server works out for
     /// itself whether the song was played, so it is not told that.
-    pub fn report(&self, item_id: &str, what: PlayReport) -> Result<()> {
+    pub fn report(&self, item_id: &str, what: PlayReport, converted: bool) -> Result<()> {
         // One tick is 100 nanoseconds.
         let ticks = |secs: u32| secs as u64 * 10_000_000;
         let playing = |at: u32, paused: bool| {
             serde_json::json!({
                 "ItemId": item_id, "PositionTicks": ticks(at), "IsPaused": paused,
-                // The file as it is, which can be played from any point.
-                "CanSeek": true, "PlayMethod": "DirectPlay",
+                // The file as it is, or a copy the server converts for
+                // streaming. Either is here whole, and can be played from any point.
+                "CanSeek": true, "PlayMethod": if converted { "Transcode" } else { "DirectPlay" },
             })
         };
         let (path, said) = match what {
@@ -399,12 +400,12 @@ mod tests {
     fn tells_the_server_how_a_song_is_playing() {
         let server = StandIn::start("HTTP/1.1 204 No Content\r\nconnection: close\r\n\r\n".to_string());
         let client = client_of(&server.base);
-        client.report("i1", PlayReport::Started { at: 0 }).unwrap();
-        client.report("i1", PlayReport::Paused { at: 12, paused: true }).unwrap();
-        client.report("i1", PlayReport::Paused { at: 12, paused: false }).unwrap();
-        client.report("i1", PlayReport::Still { at: 40, paused: false }).unwrap();
-        client.report("i1", PlayReport::Played { started: 1_766_900_000_000 }).unwrap();
-        client.report("i1", PlayReport::Stopped { at: 215 }).unwrap();
+        client.report("i1", PlayReport::Started { at: 0 }, false).unwrap();
+        client.report("i1", PlayReport::Paused { at: 12, paused: true }, false).unwrap();
+        client.report("i1", PlayReport::Paused { at: 12, paused: false }, false).unwrap();
+        client.report("i1", PlayReport::Still { at: 40, paused: false }, false).unwrap();
+        client.report("i1", PlayReport::Played { started: 1_766_900_000_000 }, false).unwrap();
+        client.report("i1", PlayReport::Stopped { at: 215 }, false).unwrap();
         // Nothing for "played": the server works that out from where the song stopped.
         assert_eq!(
             server.asked_for(),
@@ -436,6 +437,17 @@ mod tests {
             assert!(head.contains("authorization: mediabrowser client=\"symphh\""), "{request}");
             assert!(request.contains(r#"Token="tok""#) && head.contains("content-type: application/json"), "{request}");
         }
+        // A song the server converts for streaming is said to be one.
+        let server = StandIn::start("HTTP/1.1 204 No Content\r\nconnection: close\r\n\r\n".to_string());
+        let client = client_of(&server.base);
+        client.report("i1", PlayReport::Started { at: 0 }, true).unwrap();
+        client.report("i1", PlayReport::Still { at: 40, paused: false }, true).unwrap();
+        let asked = server.asked();
+        assert_eq!(asked.len(), 2);
+        for request in &asked {
+            let said: serde_json::Value = serde_json::from_str(request.split_once("\r\n\r\n").expect("a body").1).expect("JSON");
+            assert_eq!(said["PlayMethod"], "Transcode", "{request}");
+        }
     }
 
     #[test]
@@ -443,7 +455,7 @@ mod tests {
         let server = StandIn::start(
             "HTTP/1.1 401 Unauthorized\r\ncontent-length: 0\r\nconnection: close\r\n\r\n".to_string(),
         );
-        let err = client_of(&server.base).report("i1", PlayReport::Started { at: 0 }).err().expect("an error");
+        let err = client_of(&server.base).report("i1", PlayReport::Started { at: 0 }, false).err().expect("an error");
         assert_eq!(err.to_string(), "Wrong username or password, or the sign-in has expired.");
     }
 

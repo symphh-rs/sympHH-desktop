@@ -241,13 +241,13 @@ pub fn download(source: &SourceConfig, locator: &Locator, copy: Option<Conversio
 
 /// Tell a track's server how the track is playing here. A file on this
 /// computer has no server, and nothing is done for it.
-pub fn report(source: &SourceConfig, locator: &Locator, what: PlayReport) -> Result<()> {
+pub fn report(source: &SourceConfig, locator: &Locator, what: PlayReport, converted: bool) -> Result<()> {
     match (&source.kind, locator) {
         (SourceKind::Subsonic { url, username }, Locator::Subsonic(id)) => {
             subsonic::Client::for_source(&source.id, url, username)?.report(id, what)
         }
         (SourceKind::Jellyfin { url, user_id, .. }, Locator::Jellyfin(id)) => {
-            jellyfin::Client::for_source(&source.id, url, user_id)?.report(id, what)
+            jellyfin::Client::for_source(&source.id, url, user_id)?.report(id, what, converted)
         }
         _ => Ok(()),
     }

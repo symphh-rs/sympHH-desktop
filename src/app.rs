@@ -3671,7 +3671,9 @@ impl Shell {
         }
         let Some(listening) = self.listening.as_ref().filter(|listening| listening.for_server()) else { return };
         let Some(source) = self.source(&listening.track.source_id) else { return };
-        self.reporter.tell(source, &listening.track.locator, what);
+        // A server that converts the song for streaming is told that it does.
+        let converted = self.arrived.get(&listening.track).is_some_and(|arrived| arrived.converted);
+        self.reporter.tell(source, &listening.track.locator, what, converted);
         self.told = std::time::Instant::now();
     }
 
