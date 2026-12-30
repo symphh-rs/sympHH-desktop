@@ -7311,35 +7311,52 @@ name = "symphh"
 version = "0.0.12-beta"
 dependencies = [
  "anyhow",
- "dirs 7.0.0",
  "embed-resource",
  "gpui-kit",
  "image",
  "keepawake",
+ "lindera",
+ "log",
+ "material-colors",
+ "raw-window-handle",
+ "serde",
+ "serde_json",
+ "sha2",
+ "souvlaki",
+ "symphh-engine",
+ "ureq",
+ "windows-registry 0.6.1",
+ "zbus 5.19.0",
+]
+
+[[package]]
+name = "symphh-engine"
+version = "0.2.0"
+source = "git+https://github.com/symphh-rs/symphh-engine?rev=f5f3b48ba633047349ad9004d0b8f0102d5bb7eb#f5f3b48ba633047349ad9004d0b8f0102d5bb7eb"
+dependencies = [
+ "anyhow",
+ "dirs 7.0.0",
+ "image",
  "keyring",
  "lindera",
  "lofty",
  "log",
- "material-colors",
  "md5",
  "pinyin",
- "raw-window-handle",
  "rodio",
  "rubato",
  "serde",
  "serde_json",
  "sha2",
- "souvlaki",
  "unicode-normalization",
  "ureq",
- "windows-registry 0.6.1",
- "zbus 5.19.0",
  "zip",
 ]
 
 [[package]]
 name = "symphh-opus"
 version = "0.1.0"
+source = "git+https://github.com/symphh-rs/symphh-engine?rev=f5f3b48ba633047349ad9004d0b8f0102d5bb7eb#f5f3b48ba633047349ad9004d0b8f0102d5bb7eb"
 dependencies = [
  "opus1",
  "symphonia-core",
@@ -7348,6 +7365,7 @@ dependencies = [
 [[package]]
 name = "symphonia"
 version = "0.5.5"
+source = "git+https://github.com/symphh-rs/symphh-engine?rev=f5f3b48ba633047349ad9004d0b8f0102d5bb7eb#f5f3b48ba633047349ad9004d0b8f0102d5bb7eb"
 dependencies = [
  "lazy_static",
  "symphh-opus",
@@ -7390,6 +7408,7 @@ dependencies = [
 [[package]]
 name = "symphonia-codec-aac"
 version = "0.5.5"
+source = "git+https://github.com/symphh-rs/symphh-engine?rev=f5f3b48ba633047349ad9004d0b8f0102d5bb7eb#f5f3b48ba633047349ad9004d0b8f0102d5bb7eb"
 dependencies = [
  "lazy_static",
  "log",

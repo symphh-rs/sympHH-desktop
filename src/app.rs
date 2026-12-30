@@ -45,6 +45,7 @@ use crate::resample::{Quality, Resampling};
 use crate::scrobble::{Listening, Reporter};
 use crate::sources::subsonic::{PlaylistInfo, ServerLibrary};
 use crate::sources::{self, Conversion, ServerKind};
+use crate::words::plural;
 
 const ROW: Pixels = px(56.);
 /// How often a Jellyfin server is told that a song is still on. It takes
@@ -11261,19 +11262,6 @@ fn single(value: SliderValue) -> f32 {
     }
 }
 
-/// A whole number with commas between thousands.
-fn thousands(n: usize) -> String {
-    let text = n.to_string();
-    let mut digits = String::new();
-    for (i, ch) in text.chars().enumerate() {
-        if i > 0 && (text.len() - i) % 3 == 0 {
-            digits.push(',');
-        }
-        digits.push(ch);
-    }
-    digits
-}
-
 /// `text`, cut to `most` characters at most, the last of them an ellipsis.
 fn shortened(text: &str, most: usize) -> String {
     if text.chars().count() <= most {
@@ -11281,11 +11269,6 @@ fn shortened(text: &str, most: usize) -> String {
     }
     let kept: String = text.chars().take(most.saturating_sub(1)).collect();
     format!("{}…", kept.trim_end())
-}
-
-pub(crate) fn plural(n: usize, noun: &str) -> String {
-    let digits = thousands(n);
-    if n == 1 { format!("{digits} {noun}") } else { format!("{digits} {noun}s") }
 }
 
 /// How many tracks a list shows, and how many of its own it can't.
@@ -12795,6 +12778,7 @@ mod tests {
 
     #[test]
     fn readings_come_line_by_line() {
+        crate::romanize::set_reader(crate::romanize::embedded_reader());
         let line = |text: &str| LyricLine { at: None, text: text.into() };
         let (readings, ruby) = readings_of(&[line("君の名は"), line("hello"), line("")]);
         assert_eq!(readings, [Some("kimi no na wa".to_string()), None, None]);

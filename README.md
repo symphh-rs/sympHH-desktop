@@ -6,6 +6,8 @@ A Material-style desktop music player that plays from several sources at once:
 folders on your computer, Navidrome and other Subsonic servers, and Jellyfin.
 Written in Rust with [GPUI](https://github.com/zed-industries/gpui) and
 [GPUI Kit](https://github.com/longbridge/gpui-kit).
+Its engine (sources, library, lyrics and sound) is in a repository of its own,
+[symphh-engine](https://github.com/symphh-rs/symphh-engine).
 
 ![sympHH's Home page with a track playing](docs/home.png)
 
