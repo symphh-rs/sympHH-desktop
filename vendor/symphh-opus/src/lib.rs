@@ -112,6 +112,32 @@ fn mask(channels: usize) -> Option<Channels> {
     })
 }
 
+/// Whether the stream is plain mono or stereo, which one decoder gives as it
+/// is. Anything else goes by the head's table, through the decoder for
+/// several streams: more channels, a channel left silent, left and right
+/// changed about, both taken from one.
+fn one_decoder(head: &Head) -> bool {
+    let plain: &[u8] = if head.channels == 1 { &[0] } else { &[0, 1] };
+    head.streams == 1 && head.channels <= 2 && head.coupled == head.channels - 1 && head.mapping[..head.channels] == *plain
+}
+
+/// How many frames to cut from the start and from the end of a packet of
+/// `frames` that begins `at` this place in the stream, so that the song alone
+/// is left. The stream begins at `start`; its first `pre_skip` frames are the
+/// encoder's lead-in; and `length`, when known, is how many frames it has
+/// from `start` to where the song ends, the lead-in among them. Places are
+/// counted as Symphonia counts a packet's time. Where the length is not
+/// known, `marked_end` is what Symphonia marked on the packet to be cut from
+/// its end.
+fn cuts(at: u64, frames: usize, pre_skip: u64, start: u64, length: Option<u64>, marked_end: usize) -> (usize, usize) {
+    let from_start = (start + pre_skip).saturating_sub(at).min(frames as u64) as usize;
+    let from_end = match length {
+        Some(length) => (at + frames as u64).saturating_sub(start + length).min(frames as u64) as usize,
+        None => marked_end,
+    };
+    (from_start, from_end.min(frames - from_start))
+}
+
 enum Inner {
     One(Box<opus1::OpusDecoder>),
     Many(Box<MultistreamDecoder>),
@@ -146,7 +172,7 @@ impl Decoder for OpusDecoder {
         let head = head(extra_data)?;
         let failed = |_| Error::Unsupported("opus: the decoder could not be made");
         let rate = opus1::SampleRate::Hz48000;
-        let mut inner = if head.streams == 1 && head.mapping[..head.channels].iter().all(|&from| from != 255) {
+        let mut inner = if one_decoder(&head) {
             let channels = if head.channels == 1 { opus1::Channels::Mono } else { opus1::Channels::Stereo };
             Inner::One(Box::new(opus1::OpusDecoder::new(rate, channels).map_err(failed)?))
         } else {
@@ -225,12 +251,9 @@ impl Decoder for OpusDecoder {
         // marks the padding of the last packet only in some files, so both
         // ends are worked out here. Its mark for the end is taken where the
         // stream's length is not known.
-        let start = self.head.pre_skip.saturating_sub(at).min(frames as u64) as usize;
-        let end = match self.params.n_frames {
-            Some(last) => (at + frames as u64).saturating_sub(last) as usize,
-            None => packet.trim_end() as usize,
-        };
-        self.buf.trim(start, end.min(frames - start));
+        let (start, end) =
+            cuts(at, frames, self.head.pre_skip, self.params.start_ts, self.params.n_frames, packet.trim_end() as usize);
+        self.buf.trim(start, end);
         Ok(self.buf.as_audio_buffer_ref())
     }
 
@@ -292,6 +315,49 @@ mod tests {
         for (what, bytes) in refused {
             assert!(head(&bytes).is_err(), "{what}");
         }
+    }
+
+    #[test]
+    fn cuts_the_lead_in_and_the_padding_and_nothing_else() {
+        // A stream from 0 with a pre-skip of 312 and 48,312 frames in all: packets of 960.
+        let stream = |at: u64, marked: usize| cuts(at, 960, 312, 0, Some(48_312), marked);
+        assert_eq!(stream(0, 0), (312, 0), "the first packet loses the lead-in");
+        assert_eq!(stream(960, 0), (0, 0));
+        assert_eq!(stream(47_040, 0), (0, 0));
+        assert_eq!(stream(48_000, 0), (0, 648), "the last packet loses what is past the end");
+        assert_eq!(stream(48_000, 648), (0, 648), "also where Symphonia marked it: it is cut once");
+        assert_eq!(stream(48_960, 0), (0, 960), "a packet wholly past the end gives nothing");
+        // A lead-in longer than a packet takes all of the first and some of the next.
+        assert_eq!(cuts(0, 960, 1_000, 0, Some(48_000), 0), (960, 0));
+        assert_eq!(cuts(960, 960, 1_000, 0, Some(48_000), 0), (40, 0));
+        // A stream that does not begin at 0 (cut from a broadcast): its length counts from where it begins.
+        let late = |at: u64| cuts(at, 960, 312, 1_000_000, Some(48_312), 0);
+        assert_eq!(late(1_000_000), (312, 0));
+        assert_eq!(late(1_000_960), (0, 0), "a song that does not start at 0 is not taken to be over");
+        assert_eq!(late(1_048_000), (0, 648));
+        // Where the length is not known, Symphonia's mark for the end is all there is.
+        assert_eq!(cuts(48_000, 960, 312, 0, None, 648), (0, 648));
+        assert_eq!(cuts(48_000, 960, 312, 0, None, 0), (0, 0));
+        // Never more than there is.
+        assert_eq!(cuts(0, 100, 312, 0, Some(50), 0), (100, 0));
+    }
+
+    #[test]
+    fn one_decoder_is_for_plain_mono_and_stereo_only() {
+        assert!(one_decoder(&head(&opus_head(1, 312, 0, 0, &[])).unwrap()));
+        assert!(one_decoder(&head(&opus_head(2, 312, 0, 0, &[])).unwrap()));
+        // The same two said the long way round.
+        assert!(one_decoder(&head(&opus_head(1, 312, 0, 1, &[1, 0, 0])).unwrap()));
+        assert!(one_decoder(&head(&opus_head(2, 312, 0, 1, &[1, 1, 0, 1])).unwrap()));
+        // One stream all the same, but not left and right as they come: these go by the table.
+        let swapped = head(&opus_head(2, 312, 0, 1, &[1, 1, 1, 0])).unwrap();
+        let both_from_one = head(&opus_head(2, 312, 0, 1, &[1, 0, 0, 0])).unwrap();
+        let three_from_a_pair = head(&opus_head(3, 312, 0, 1, &[1, 1, 0, 1, 0])).unwrap();
+        let one_silent = head(&opus_head(2, 312, 0, 1, &[1, 1, 0, 255])).unwrap();
+        for odd in [&swapped, &both_from_one, &three_from_a_pair, &one_silent] {
+            assert!(!one_decoder(odd), "{odd:?}");
+        }
+        assert!(!one_decoder(&head(&opus_head(6, 312, 0, 1, &[4, 2, 0, 4, 1, 2, 3, 5])).unwrap()));
     }
 
     #[test]

@@ -3791,31 +3791,34 @@ impl Shell {
     ///
     /// A converted copy that was no use is remembered for the rest of the
     /// run: one the server did not send (the song's own file came instead),
-    /// and one that came and cannot be played, which is the error returned.
-    /// The caller then fetches the song again, and gets it as it is.
-    fn open_song(&mut self, key: &TrackKey, fetched: sources::Fetched) -> anyhow::Result<Audio> {
+    /// and one that came and cannot be played or stops short of the song's
+    /// length, which is the error returned. The caller then fetches the song
+    /// again, and gets it as it is.
+    fn open_song(&mut self, track: &Track, fetched: sources::Fetched) -> anyhow::Result<Audio> {
         let sources::Fetched { song, arrived } = fetched;
-        let audio = match song {
+        let (file, held, opened) = match song {
             sources::Song::File(file) => {
-                let audio = Audio::from_file(&file);
-                if audio.is_err() {
-                    // Not audio (an error page, a cut-off download): don't keep it.
-                    let _ = std::fs::remove_file(&file);
-                }
-                self.playing_file = Some(file);
-                self.playing_bytes = 0;
-                audio
+                let opened = Audio::from_file(&file);
+                (Some(file), 0, opened)
             }
-            sources::Song::Memory(bytes) => {
-                self.playing_file = None;
-                self.playing_bytes = bytes.len();
-                Audio::from_bytes(bytes)
-            }
+            sources::Song::Memory(bytes) => (None, bytes.len(), Audio::from_bytes(bytes)),
         };
+        // A copy whose converter stopped part-way plays like a whole one and ends early.
+        let audio = opened.and_then(|audio| match arrived.whole(audio.total(), track.secs) {
+            true => Ok(audio),
+            false => Err(anyhow::anyhow!("The converted copy of this song is cut short.")),
+        });
+        if let (Some(file), true) = (&file, audio.is_err()) {
+            // Not audio (an error page, a cut-off download): don't keep it.
+            let _ = std::fs::remove_file(file);
+        }
+        self.playing_file = file;
+        self.playing_bytes = held;
+        let key = track.key();
         if arrived.fell_back || (arrived.converted && audio.is_err()) {
             self.unconvertible.insert(key.clone());
         }
-        self.arrived.insert(key.clone(), arrived);
+        self.arrived.insert(key, arrived);
         audio
     }
 
@@ -3850,7 +3853,7 @@ impl Shell {
                     return None;
                 }
                 let copy = fetched.arrived.converted;
-                match self.open_song(&key, fetched) {
+                match self.open_song(&track, fetched) {
                     // A copy that will not play: the song itself is fetched in its turn.
                     Err(err) if copy => {
                         log::warn!("a converted copy would not play ({err:#}); the song itself is fetched");
@@ -3910,9 +3913,9 @@ impl Shell {
         let generation = self.generation;
         let copy = self.conversion_for(&track);
         let (limit, keep) = (self.song_cache_limit(), self.songs_in_use());
-        let locator = track.locator.clone();
+        let wanted_track = track.clone();
         let task =
-            cx.background_executor().spawn(async move { sources::song(&source, &locator, copy, limit, &keep) });
+            cx.background_executor().spawn(async move { sources::song(&source, &wanted_track, copy, limit, &keep) });
         cx.spawn(async move |this, cx| {
             let result = task.await;
             this.update(cx, |this, cx| {
@@ -3921,7 +3924,7 @@ impl Shell {
                     return;
                 }
                 let converted = result.as_ref().is_ok_and(|fetched| fetched.arrived.converted);
-                let audio = result.and_then(|fetched| this.open_song(&track.key(), fetched));
+                let audio = result.and_then(|fetched| this.open_song(&track, fetched));
                 if let (Err(err), true) = (&audio, converted) {
                     // `open_song` has marked the song: this time it is fetched as it is.
                     log::warn!("a converted copy would not play ({err:#}); fetching the song itself");
@@ -4018,8 +4021,8 @@ impl Shell {
             }
         }
         self.preloading = Some(wanted.clone());
-        let locator = track.locator.clone();
-        let task = cx.background_executor().spawn(async move { sources::song(&source, &locator, copy, limit, &keep) });
+        let next = track.clone();
+        let task = cx.background_executor().spawn(async move { sources::song(&source, &next, copy, limit, &keep) });
         cx.spawn(async move |this, cx| {
             let result = task.await;
             this.update(cx, |this, _| {
@@ -11701,7 +11704,6 @@ impl Drawing {
     }
 }
 
-/// A size in megabytes as people write it: "850 MB", "1 GB", "2.5 GB".
 /// Which of `STREAMING_BITRATES` a bitrate is: its place on the slider.
 fn bitrate_place(kbps: u32) -> usize {
     STREAMING_BITRATES.iter().position(|stop| *stop == kbps).unwrap_or(3)
@@ -11722,6 +11724,7 @@ fn still_wanted(asked: Option<Conversion>, now: Option<Conversion>) -> bool {
     asked == now
 }
 
+/// A size in megabytes as people write it: "850 MB", "1 GB", "2.5 GB".
 fn megabytes(mb: u64) -> String {
     if mb < 1024 {
         format!("{mb} MB")

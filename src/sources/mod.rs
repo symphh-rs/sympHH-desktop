@@ -706,6 +706,81 @@ impl Arrived {
     }
 }
 
+impl Arrived {
+    /// Whether a converted copy is all there, going by the length its
+    /// decoder `says` it has and the song's length in the library. A copy
+    /// whose converter stopped part-way opens and plays like a whole one, and
+    /// ends early; kept in the song cache it would do so every time.
+    ///
+    /// Opus says exactly how long it is, and says nothing when it was cut off
+    /// before its end. MP3 and AAC give a length worked out from their size,
+    /// roughly so for AAC. Where nothing can be told (a song of unknown
+    /// length, no length said) the copy is taken to be whole. The song's own
+    /// file is played as it is.
+    pub fn whole(&self, says: Option<std::time::Duration>, secs: u32) -> bool {
+        if !self.converted || secs == 0 {
+            return true;
+        }
+        let Some(says) = says else { return self.codec != Some(Codec::Opus) };
+        let secs = secs as f64;
+        let short_by = match self.codec {
+            Some(Codec::Aac) => (secs * 0.1).max(5.),
+            _ => (secs * 0.02).max(3.),
+        };
+        says.as_secs_f64() + short_by >= secs
+    }
+}
+
+/// What the library says of a song's own file, as far as it helps to tell
+/// that file from a copy of it.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Own {
+    /// Its format, where its file type names one.
+    pub codec: Option<Codec>,
+    pub kbps: Option<u32>,
+    /// Its length in seconds, 0 when not known.
+    pub secs: u32,
+}
+
+impl Own {
+    pub fn of(track: &Track) -> Self {
+        // As `sniff` names them: what is in an M4A is taken for AAC there too.
+        // An Ogg file holds Vorbis, Opus or FLAC, and its type does not say which.
+        let codec = match track.format.as_deref() {
+            Some("FLAC") => Some(Codec::Flac),
+            Some("MP3") => Some(Codec::Mp3),
+            Some("OPUS") => Some(Codec::Opus),
+            Some("AAC" | "M4A" | "M4B" | "MP4") => Some(Codec::Aac),
+            Some("WAV") => Some(Codec::Wav),
+            _ => None,
+        };
+        Self { codec, kbps: track.bitrate.filter(|kbps| *kbps > 0), secs: track.secs }
+    }
+}
+
+/// Whether audio that arrived when a copy was `asked` for is the song's own
+/// file after all, sent by a server that converted nothing.
+///
+/// The format says so where it can: anything in another format than the
+/// file's is a copy, also when it is not the format asked for (a server
+/// without a converter for that one may send another), and the file's own
+/// format, when it is not the one asked for, is the file. Where the format
+/// cannot say (it is the one asked for and the file's own as well, or the
+/// library does not know the file's) the size does: nearer the file's bitrate
+/// than the one asked for, it is the file. And where the size cannot say
+/// either, it is taken for a copy, since a copy taken for the song's own file
+/// would be kept and played as that file.
+fn is_own_file(arrived: Codec, bytes: u64, asked: Conversion, own: Own) -> bool {
+    match own.codec {
+        Some(file) if file != arrived => false,
+        Some(_) if arrived != asked.codec => true,
+        _ => {
+            let measured = (own.secs > 0).then(|| (bytes as f64 * 8. / own.secs as f64 / 1000.).round() as u32);
+            own.kbps.zip(measured).is_some_and(|(file, measured)| measured.abs_diff(file) < measured.abs_diff(asked.kbps))
+        }
+    }
+}
+
 /// A fetched song and what it turned out to be.
 pub struct Fetched {
     pub song: Song,
@@ -756,19 +831,21 @@ pub fn sniff(head: &[u8]) -> Option<Codec> {
 /// to).
 pub fn song(
     source: &SourceConfig,
-    locator: &Locator,
+    track: &Track,
     copy: Option<Conversion>,
     cache_mb: Option<u32>,
     keep: &[PathBuf],
 ) -> Result<Fetched> {
+    let locator = &track.locator;
     let key = format!("{}\n{locator:?}", source.id);
+    let own = Own::of(track);
     let fetch = |copy: Option<Conversion>| download(source, locator, copy);
     match cache_mb {
         Some(limit_mb) => {
             let dir = song_cache_dir()?;
-            song_with(&fetch, Some(Cache { dir: &dir, limit_mb, keep }), &key, copy)
+            song_with(&fetch, Some(Cache { dir: &dir, limit_mb, keep }), &key, copy, own)
         }
-        None => song_with(&fetch, None, &key, copy),
+        None => song_with(&fetch, None, &key, copy, own),
     }
 }
 
@@ -793,17 +870,19 @@ fn song_name(key: &str, copy: Option<Conversion>) -> String {
 /// `song`, with the fetching and the cache handed in.
 ///
 /// Playing from a file in the cache keeps a whole track's audio out of
-/// memory, and a track played again needs no download. When a copy is wanted
-/// the cache is looked in for that copy and then for the song's own file,
-/// which costs no data and sounds better; only then is the copy fetched.
+/// memory, and a track played again needs no download. The cache is looked
+/// in for the song's own file first, also when a copy is wanted: it costs no
+/// data and sounds better. Then for the copy, and only then is one fetched.
+/// `own` is what the library says of the song's own file.
 fn song_with(
     fetch: &dyn Fn(Option<Conversion>) -> Result<Vec<u8>>,
     cache: Option<Cache>,
     key: &str,
     copy: Option<Conversion>,
+    own: Own,
 ) -> Result<Fetched> {
     if let Some(cache) = &cache {
-        for kept_as in [copy, None].into_iter().take(if copy.is_some() { 2 } else { 1 }) {
+        for kept_as in [None, copy].into_iter().take(if copy.is_some() { 2 } else { 1 }) {
             let path = cache.dir.join(song_name(key, kept_as));
             let Ok(meta) = std::fs::metadata(&path) else { continue };
             if !meta.is_file() {
@@ -837,10 +916,9 @@ fn song_with(
         },
     };
     let codec = sniff(&bytes);
-    // A server with no converter for the format sends the song's own file.
-    // (One sent as it is in the very format asked for cannot be told from a
-    // copy; its measured bitrate still says what it is.)
-    let converted = !fell_back && copy.is_some_and(|asked| codec == Some(asked.codec));
+    // A server with no converter for the format sends the song's own file,
+    // or a copy in a format it does have one for.
+    let converted = !fell_back && copy.zip(codec).is_some_and(|(asked, arrived)| !is_own_file(arrived, bytes.len() as u64, asked, own));
     let arrived = Arrived { codec, bytes: bytes.len() as u64, converted, fell_back };
     let Some(cache) = cache else { return Ok(Fetched { song: Song::Memory(bytes), arrived }) };
     // What is the song's own file is kept as that, whatever was asked for.
@@ -1293,6 +1371,8 @@ mod tests {
     /// What stands for a song's own file, and how the tests name the song.
     const OWN: &[u8] = b"fLaC original";
     const KEY: &str = "src\nSubsonic(\"1\")";
+    /// What the library says of the tests' song: a FLAC, of a length it does not know.
+    const FLAC: Own = Own { codec: Some(Codec::Flac), kbps: Some(1000), secs: 0 };
 
     fn as_opus(kbps: u32) -> Option<Conversion> {
         Some(Conversion { codec: Codec::Opus, kbps })
@@ -1348,41 +1428,130 @@ mod tests {
                 Some(_) => OPUS.to_vec(),
             })
         };
-        // The copies first: once the song's own file is kept, it is what plays.
         let mp3 = Some(Conversion { codec: Codec::Mp3, kbps: 160 });
-        for copy in [as_opus(160), as_opus(224), mp3, None] {
-            let fetched = song_with(&fetch, cache(), KEY, copy).unwrap();
-            assert_eq!(fetched.arrived.converted, copy.is_some(), "{copy:?}");
+        for copy in [as_opus(160), as_opus(224), mp3] {
+            let fetched = song_with(&fetch, cache(), KEY, copy, FLAC).unwrap();
+            assert!(fetched.arrived.converted, "{copy:?}");
         }
+        // Each copy is found again under its own name, and nothing is fetched for it.
+        let none = |_: Option<Conversion>| -> Result<Vec<u8>> { bail!("nothing should be fetched") };
+        let again = song_with(&none, cache(), KEY, as_opus(224), FLAC).unwrap();
+        assert_eq!(again.arrived, Arrived { codec: Some(Codec::Opus), bytes: OPUS.len() as u64, converted: true, fell_back: false });
+        // The song's own file is kept beside them, named as it always was.
         let own = format!("{:x}.audio", md5::compute(KEY));
+        let first = song_with(&fetch, cache(), KEY, None, FLAC).unwrap();
+        assert!(matches!(&first.song, Song::File(path) if *path == dir.join(&own)));
         let names = songs_in(&dir);
         assert_eq!(names.len(), 4, "{names:?}");
-        assert!(names.contains(&own), "the song's own file is named as it always was: {names:?}");
-        // Each is found again under its own name, and nothing is fetched for it.
-        let none = |_: Option<Conversion>| -> Result<Vec<u8>> { bail!("nothing should be fetched") };
-        let again = song_with(&none, cache(), KEY, as_opus(224)).unwrap();
-        assert_eq!(again.arrived, Arrived { codec: Some(Codec::Opus), bytes: OPUS.len() as u64, converted: true, fell_back: false });
-        let again = song_with(&none, cache(), KEY, None).unwrap();
-        assert!(matches!(&again.song, Song::File(path) if *path == dir.join(&own)));
-        assert_eq!(again.arrived, Arrived { codec: Some(Codec::Flac), bytes: OWN.len() as u64, converted: false, fell_back: false });
+        // With both kept, it is the song's own file that plays, also where a copy is wanted.
+        for copy in [None, as_opus(224), mp3] {
+            let again = song_with(&none, cache(), KEY, copy, FLAC).unwrap();
+            assert!(matches!(&again.song, Song::File(path) if *path == dir.join(&own)), "{copy:?}");
+            let own = Arrived { codec: Some(Codec::Flac), bytes: OWN.len() as u64, converted: false, fell_back: false };
+            assert_eq!(again.arrived, own, "{copy:?}");
+        }
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
+    fn another_format_than_the_one_asked_for_is_a_copy_all_the_same() {
+        // Asked for AAC, a server that has no converter for it sends Opus (gonic does).
+        let aac = Some(Conversion { codec: Codec::Aac, kbps: 160 });
+        let asked = std::cell::RefCell::new(Vec::new());
+        let fetch = |copy: Option<Conversion>| -> Result<Vec<u8>> {
+            asked.borrow_mut().push(copy);
+            Ok(if copy.is_some() { OPUS.to_vec() } else { OWN.to_vec() })
+        };
+        let got = song_with(&fetch, None, KEY, aac, FLAC).unwrap();
+        assert_eq!(got.arrived, Arrived { codec: Some(Codec::Opus), bytes: OPUS.len() as u64, converted: true, fell_back: false });
+        // Kept, it is kept as a copy: the song's own file is still to be fetched when that is wanted.
+        let dir = scratch("songs-other-format-test");
+        let cache = || Some(Cache { dir: &dir, limit_mb: 100, keep: &[] });
+        song_with(&fetch, cache(), KEY, aac, FLAC).unwrap();
+        assert!(!songs_in(&dir).contains(&format!("{:x}.audio", md5::compute(KEY))), "not under the name of the song's own file");
+        asked.borrow_mut().clear();
+        let own = song_with(&fetch, cache(), KEY, None, FLAC).unwrap();
+        assert_eq!(*asked.borrow(), [None]);
+        assert_eq!(own.arrived, Arrived { codec: Some(Codec::Flac), bytes: OWN.len() as u64, converted: false, fell_back: false });
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_song_of_the_format_asked_for_is_told_from_its_copy_by_its_size() {
+        let mp3 = Conversion { codec: Codec::Mp3, kbps: 160 };
+        // An MP3 at 320 kbps, a hundred seconds long: four million bytes.
+        let own = Own { codec: Some(Codec::Mp3), kbps: Some(320), secs: 100 };
+        assert!(is_own_file(Codec::Mp3, 4_000_000, mp3, own), "as large as the song itself: nothing was converted");
+        assert!(!is_own_file(Codec::Mp3, 2_000_000, mp3, own), "as large as the copy asked for");
+        // Where the library does not say how long or how large the song is, what came as asked is taken for the copy.
+        assert!(!is_own_file(Codec::Mp3, 4_000_000, mp3, Own { secs: 0, ..own }));
+        assert!(!is_own_file(Codec::Mp3, 4_000_000, mp3, Own { kbps: None, ..own }));
+        // The format alone settles it where the song's own is another.
+        let flac = Own { codec: Some(Codec::Flac), kbps: Some(1000), secs: 100 };
+        assert!(!is_own_file(Codec::Mp3, 12_500_000, mp3, flac), "an MP3 of a FLAC is a copy, however large");
+        assert!(!is_own_file(Codec::Opus, 2_000_000, mp3, flac), "and so is anything else that is not FLAC");
+        assert!(is_own_file(Codec::Flac, 12_500_000, mp3, flac));
+        // A file type that can hold several formats (OGG) says nothing: the size decides.
+        let ogg = Own { codec: None, kbps: Some(500), secs: 100 };
+        assert!(is_own_file(Codec::Vorbis, 6_250_000, mp3, ogg));
+        assert!(!is_own_file(Codec::Opus, 2_000_000, mp3, ogg));
+    }
+
+    #[test]
+    fn the_library_says_what_a_songs_own_file_is() {
+        let mut track = short_track("own-file-test", serde_json::json!({"Subsonic": "1"}));
+        let mut own = |format: Option<&str>| {
+            track.format = format.map(str::to_string);
+            Own::of(&track).codec
+        };
+        assert_eq!(own(Some("FLAC")), Some(Codec::Flac));
+        assert_eq!(own(Some("MP3")), Some(Codec::Mp3));
+        assert_eq!(own(Some("OPUS")), Some(Codec::Opus));
+        assert_eq!((own(Some("M4A")), own(Some("AAC"))), (Some(Codec::Aac), Some(Codec::Aac)));
+        assert_eq!(own(Some("WAV")), Some(Codec::Wav));
+        // An Ogg file holds Vorbis, Opus or FLAC; its type does not say which.
+        assert_eq!((own(Some("OGG")), own(Some("WV")), own(None)), (None, None, None));
+        track.bitrate = Some(0);
+        assert_eq!(Own::of(&track), Own { codec: None, kbps: None, secs: 98 });
+    }
+
+    #[test]
+    fn a_copy_that_stops_short_of_the_song_is_no_use() {
+        let secs = |s: f64| Some(std::time::Duration::from_secs_f64(s));
+        let copy = |codec| Arrived { codec: Some(codec), bytes: 1_000_000, converted: true, fell_back: false };
+        // Opus says exactly how long it is, and a file cut off before its end says nothing.
+        assert!(copy(Codec::Opus).whole(secs(60.0065), 60));
+        assert!(!copy(Codec::Opus).whole(None, 60));
+        assert!(!copy(Codec::Opus).whole(secs(34.), 60));
+        // MP3 and AAC give a length worked out from their size, which a cut makes shorter.
+        assert!(copy(Codec::Mp3).whole(secs(60.), 60) && !copy(Codec::Mp3).whole(secs(36.), 60));
+        assert!(copy(Codec::Aac).whole(secs(59.77), 60) && !copy(Codec::Aac).whole(secs(35.9), 60));
+        // For AAC that length is a rough one: a tenth is allowed for.
+        assert!(copy(Codec::Aac).whole(secs(210.), 229) && !copy(Codec::Aac).whole(secs(200.), 229));
+        assert!(copy(Codec::Mp3).whole(secs(226.), 229) && !copy(Codec::Mp3).whole(secs(222.), 229));
+        // Where nothing can be told, the copy is taken to be whole.
+        assert!(copy(Codec::Mp3).whole(None, 60) && copy(Codec::Aac).whole(None, 60));
+        assert!(copy(Codec::Opus).whole(None, 0) && copy(Codec::Opus).whole(secs(3.), 0), "a song of unknown length");
+        // The song's own file is played as it is, whatever its length.
+        let own = Arrived { converted: false, ..copy(Codec::Flac) };
+        assert!(own.whole(secs(10.), 60) && own.whole(None, 60));
+    }
+
+    #[test]
     fn a_copy_is_called_converted_only_when_it_is_one() {
-        let got = song_with(&|_| Ok(OPUS.to_vec()), None, KEY, as_opus(160)).unwrap();
+        let got = song_with(&|_| Ok(OPUS.to_vec()), None, KEY, as_opus(160), FLAC).unwrap();
         assert_eq!(got.arrived, Arrived { codec: Some(Codec::Opus), bytes: OPUS.len() as u64, converted: true, fell_back: false });
         assert!(matches!(&got.song, Song::Memory(bytes) if bytes == OPUS));
         // A server with no converter sends the song's own file, whatever it was asked for.
-        let got = song_with(&|_| Ok(OWN.to_vec()), None, KEY, as_opus(160)).unwrap();
+        let got = song_with(&|_| Ok(OWN.to_vec()), None, KEY, as_opus(160), FLAC).unwrap();
         assert_eq!(got.arrived, Arrived { codec: Some(Codec::Flac), bytes: OWN.len() as u64, converted: false, fell_back: false });
         // Kept, it is kept as the song's own file.
         let dir = scratch("songs-unconverted-test");
-        song_with(&|_| Ok(OWN.to_vec()), Some(Cache { dir: &dir, limit_mb: 100, keep: &[] }), KEY, as_opus(160)).unwrap();
+        song_with(&|_| Ok(OWN.to_vec()), Some(Cache { dir: &dir, limit_mb: 100, keep: &[] }), KEY, as_opus(160), FLAC).unwrap();
         assert_eq!(songs_in(&dir), [format!("{:x}.audio", md5::compute(KEY))]);
         std::fs::remove_dir_all(&dir).unwrap();
         // A song's own file is never a conversion, also when it is Opus.
-        let got = song_with(&|_| Ok(OPUS.to_vec()), None, KEY, None).unwrap();
+        let got = song_with(&|_| Ok(OPUS.to_vec()), None, KEY, None, FLAC).unwrap();
         assert_eq!(got.arrived, Arrived { codec: Some(Codec::Opus), bytes: OPUS.len() as u64, converted: false, fell_back: false });
     }
 
@@ -1395,8 +1564,8 @@ mod tests {
             asked.borrow_mut().push(copy);
             Ok(if copy.is_some() { OPUS.to_vec() } else { OWN.to_vec() })
         };
-        let first = song_with(&fetch, cache(), KEY, None).unwrap();
-        let again = song_with(&fetch, cache(), KEY, as_opus(160)).unwrap();
+        let first = song_with(&fetch, cache(), KEY, None, FLAC).unwrap();
+        let again = song_with(&fetch, cache(), KEY, as_opus(160), FLAC).unwrap();
         assert_eq!(*asked.borrow(), [None], "the copy is not asked for");
         assert!(matches!((&first.song, &again.song), (Song::File(a), Song::File(b)) if a == b));
         assert_eq!(again.arrived, Arrived { codec: Some(Codec::Flac), bytes: OWN.len() as u64, converted: false, fell_back: false });
@@ -1417,7 +1586,7 @@ mod tests {
                 }
             };
             let cache = kept.then_some(Cache { dir: &dir, limit_mb: 100, keep: &[] });
-            let got = song_with(&fetch, cache, KEY, as_opus(160)).unwrap();
+            let got = song_with(&fetch, cache, KEY, as_opus(160), FLAC).unwrap();
             assert_eq!(*asked.borrow(), [as_opus(160), None], "{bad}, kept: {kept}");
             let own = Arrived { codec: Some(Codec::Flac), bytes: OWN.len() as u64, converted: false, fell_back: true };
             assert_eq!(got.arrived, own, "{bad}, kept: {kept}");
@@ -1431,7 +1600,7 @@ mod tests {
             std::fs::remove_dir_all(&dir).unwrap();
         }
         // When the song's own file cannot be had either, that is the error.
-        assert!(song_with(&|_| bail!("the server is down"), None, KEY, as_opus(160)).is_err());
+        assert!(song_with(&|_| bail!("the server is down"), None, KEY, as_opus(160), FLAC).is_err());
     }
 
     #[test]

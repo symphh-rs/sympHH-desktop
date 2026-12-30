@@ -573,6 +573,11 @@ impl Audio {
         Ok(Self::of(decode(bytes)?, &head))
     }
 
+    /// How long the song is, where its decoder can say.
+    pub fn total(&self) -> Option<Duration> {
+        self.0.total_duration()
+    }
+
     /// A decoder as the player takes it. `head` is how its song begins.
     fn of(decoder: impl rodio::Source + Send + 'static, head: &[u8]) -> Self {
         match crate::sources::sniff(head) {
@@ -1255,6 +1260,19 @@ mod tests {
         // The tone goes straight on: no silence and no burst while the decoder finds its feet.
         let (first, later) = (rms(&after[..480]), rms(&after[9_600..10_080]));
         assert!((first / later - 1.).abs() <= 0.2, "the first 5 ms after the seek are at {first}, later ones at {later}");
+    }
+
+    /// A converter that stops part-way leaves a copy that opens and plays like
+    /// a whole one, as far as it goes. What gives it away is that it no
+    /// longer says how long it is. (The stereo song is on several Ogg pages.)
+    #[test]
+    fn an_opus_song_cut_off_on_its_way_does_not_say_how_long_it_is() {
+        let whole = Audio::from_bytes(OPUS_STEREO.to_vec()).unwrap();
+        assert!(whole.total().is_some_and(|total| total.abs_diff(Duration::from_secs(1)) <= Duration::from_millis(10)));
+        let cut = Audio::from_bytes(OPUS_STEREO[..OPUS_STEREO.len() * 3 / 5].to_vec()).unwrap();
+        assert_eq!(cut.total(), None);
+        let frames = cut.0.count() / 2;
+        assert!((9_600..40_000).contains(&frames), "{frames} frames of the 48,000 play");
     }
 
     #[test]
