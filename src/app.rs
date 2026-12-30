@@ -32,7 +32,7 @@ use crate::backdrop::{self, Mood};
 use crate::dictionary::{self, Dictionary};
 use crate::drawing::{self, Motion};
 use crate::covers::Covers;
-use crate::config::{self, Across, Collections, LyricPlace, Levelling, LyricsChoice, Playback, Playlist, Repeat, ColorStyle, LyricsSize, PlayerLayout, PlayerPanel, VisualLayout, Visualizer, Settings, SourceConfig, SourceKind, ThemeChoice};
+use crate::config::{self, Across, Collections, LyricPlace, Levelling, LyricsChoice, Playback, Playlist, Repeat, ColorStyle, LyricsSize, PlayerLayout, PlayerPanel, VisualLayout, Visualizer, Settings, SourceConfig, SourceKind, StreamingFormat, ThemeChoice, STREAMING_BITRATES};
 use crate::library::{
     Library, LyricLine, LyricsTiming, Locator, SourceArtist, Track, TrackKey, current_lyric, format_time, hue_of, lyric_move,
     parse_lyrics, until_next_lyric,
@@ -44,7 +44,7 @@ use crate::channels::MixLevel;
 use crate::resample::{Quality, Resampling};
 use crate::scrobble::{Listening, Reporter};
 use crate::sources::subsonic::{PlaylistInfo, ServerLibrary};
-use crate::sources::{self, ServerKind};
+use crate::sources::{self, Conversion, ServerKind};
 
 const ROW: Pixels = px(56.);
 /// How often a Jellyfin server is told that a song is still on. It takes
@@ -157,7 +157,7 @@ const ABOUT_BUILT_WITH: [Credit; 15] = [
     Credit { role: "Interface", name: "GPUI", what: "The interface framework from the Zed editor.", url: "https://github.com/zed-industries/gpui", icon: Lucide::AppWindow, picture: Some("credits/gpui.png") },
     Credit { role: "Widgets", name: "GPUI Kit", what: "Buttons, sliders, menus and the rest of the widgets, from Longbridge.", url: "https://github.com/longbridge/gpui-kit", icon: Lucide::Blocks, picture: Some("credits/gpui-kit.png") },
     Credit { role: "Icons", name: "Lucide", what: "The icons.", url: "https://lucide.dev", icon: Lucide::Shapes, picture: Some("credits/lucide.png") },
-    Credit { role: "Audio", name: "rodio, Symphonia and rubato", what: "Decoding, resampling and playing audio.", url: "https://github.com/RustAudio/rodio", icon: Lucide::AudioWaveform, picture: Some("credits/rodio.png") },
+    Credit { role: "Audio", name: "rodio, Symphonia, opus1 and rubato", what: "Decoding, resampling and playing audio; opus1 decodes Opus.", url: "https://github.com/RustAudio/rodio", icon: Lucide::AudioWaveform, picture: Some("credits/rodio.png") },
     Credit { role: "Tags", name: "Lofty", what: "Reading tags and embedded covers from music files.", url: "https://github.com/Serial-ATA/lofty-rs", icon: Lucide::Tags, picture: None },
     Credit { role: "Japanese words", name: "Lindera and IPADIC", what: "Splitting Japanese into words and finding their readings, with the IPA dictionary.", url: "https://github.com/lindera/lindera", icon: Lucide::Scissors, picture: Some("credits/lindera.png") },
     Credit { role: "Japanese dictionary", name: "SudachiDict", what: "A larger dictionary for Japanese readings, from Works Applications.", url: "https://github.com/WorksApplications/SudachiDict", icon: Lucide::BookA, picture: Some("credits/sudachidict.png") },
@@ -1203,15 +1203,25 @@ pub struct Shell {
     /// The queue position that follows the current track on its own, if any.
     /// Chosen when a track starts, so preloading and shuffle agree.
     next_up: Option<usize>,
-    /// The next track's audio, downloaded ahead of time (remote tracks only).
-    /// The next track's audio, already in the song cache.
-    preloaded: Option<(TrackKey, sources::Song)>,
+    /// The next track's audio, downloaded ahead of time (remote tracks only),
+    /// with the copy it was asked for as.
+    preloaded: Option<(TrackKey, Option<Conversion>, sources::Fetched)>,
+    /// What each song from a server turned out to be when it was last
+    /// fetched for playing: its format, its size, whether it is a converted
+    /// copy. By track, as the next song is opened while the playing one ends.
+    arrived: HashMap<TrackKey, sources::Arrived>,
+    /// Songs whose converted copy was no use in this run. They are fetched
+    /// as they are from then on, so the copy is not downloaded again.
+    unconvertible: HashSet<TrackKey>,
     /// How much memory the playing track's audio takes; 0 when it plays from a file.
     playing_bytes: usize,
     /// The song-cache file the playing track is read from, so it isn't removed.
     playing_file: Option<PathBuf>,
     song_cache_slider: Entity<SliderState>,
-    preloading: Option<TrackKey>,
+    /// The streaming bitrate: one place for each of `STREAMING_BITRATES`.
+    streaming_slider: Entity<SliderState>,
+    /// The track being fetched to follow the playing one, and as what copy.
+    preloading: Option<(TrackKey, Option<Conversion>)>,
     /// The next track is already lined up in the player for a gapless join.
     gapless_queued: bool,
     /// Seconds of crossfade the next start should use (set for automatic transitions).
@@ -1287,6 +1297,10 @@ impl Shell {
             cx.new(|_| SliderState::new().min(-1.).max(1.).step(0.05).default_value(playback.effects.balance));
         let song_cache_slider = cx.new(|_| {
             SliderState::new().min(0.).max(1.).step(0.005).default_value(cache_slider_position(settings.song_cache_mb))
+        });
+        let streaming_slider = cx.new(|_| {
+            let last = (STREAMING_BITRATES.len() - 1) as f32;
+            SliderState::new().min(0.).max(last).step(1.).default_value(bitrate_place(settings.streaming_bitrate) as f32)
         });
         let crossfade_slider = cx.new(|_| SliderState::new().min(0.).max(12.).step(0.5).default_value(playback.crossfade));
         let speed_slider = cx.new(|_| SliderState::new().min(0.5).max(2.).step(0.05).default_value(playback.speed));
@@ -1509,9 +1523,12 @@ impl Shell {
             shuffle: false,
             next_up: None,
             preloaded: None,
+            arrived: HashMap::new(),
+            unconvertible: HashSet::new(),
             playing_file: None,
             playing_bytes: 0,
             song_cache_slider,
+            streaming_slider,
             preloading: None,
             gapless_queued: false,
             blend_next: None,
@@ -2286,6 +2303,54 @@ impl Shell {
         }
     }
 
+    /// The Streaming bitrate row's control: the number, and a slider that
+    /// stops at the eight bitrates and nowhere else, each marked by a dot.
+    /// Under Original there is nothing for it to set: it is dimmed and still.
+    fn streaming_bitrate_control(&self, p: Palette) -> Div {
+        let original = self.settings.streaming_format == StreamingFormat::Original;
+        let at = bitrate_place(self.settings.streaming_bitrate);
+        let last = (STREAMING_BITRATES.len() - 1) as f32;
+        // The thumb is 16 across and stands with its middle on its place, so
+        // the places are set in by half of it at both ends.
+        let dots = (0..STREAMING_BITRATES.len()).filter(move |place| *place != at).map(move |place| {
+            div()
+                .absolute()
+                .top(px(10.))
+                .left(relative(place as f32 / last))
+                .ml(px(-2.))
+                .size(px(4.))
+                .rounded_full()
+                // On the filled part of the track, and on the rest of it.
+                .bg(if place < at { p.surface } else { p.outline })
+        });
+        h_flex()
+            .gap_3()
+            .items_center()
+            .when(original, |d| d.opacity(0.5))
+            .child(
+                div()
+                    .w(px(120.))
+                    .flex()
+                    .justify_end()
+                    .text_sm()
+                    .child(format!("{} kbps", self.settings.streaming_bitrate)),
+            )
+            .child(
+                div().w(px(266.)).px(px(8.)).child(
+                    div()
+                        .relative()
+                        .w_full()
+                        .h(px(24.))
+                        .child(
+                            Slider::new(&self.streaming_slider)
+                                .disabled(original)
+                                .accessibility_label("Streaming bitrate"),
+                        )
+                        .children(dots),
+                ),
+            )
+    }
+
     /// Re-apply colours after the palette or style setting changed.
     fn recolor(&mut self, cx: &mut Context<Self>) {
         self.scheme_cover = None;
@@ -2626,6 +2691,7 @@ impl Shell {
             levelled: self.settings.playback.levelling_of(track),
             volume: if self.muted.is_some() { 0. } else { single(self.volume.read(cx).value()) },
             snapshot: &player.snapshot(),
+            converted: self.playing_converted(),
         });
         let last = report.stages.len() - 1;
         let stages = report.stages.into_iter().zip(ICONS).enumerate().map(|(n, (stage, icon))| {
@@ -3605,7 +3671,9 @@ impl Shell {
         }
         let Some(listening) = self.listening.as_ref().filter(|listening| listening.for_server()) else { return };
         let Some(source) = self.source(&listening.track.source_id) else { return };
-        self.reporter.tell(source, &listening.track.locator, what);
+        // A server that converts the song for streaming is told that it does.
+        let converted = self.arrived.get(&listening.track).is_some_and(|arrived| arrived.converted);
+        self.reporter.tell(source, &listening.track.locator, what, converted);
         self.told = std::time::Instant::now();
     }
 
@@ -3677,7 +3745,7 @@ impl Shell {
 
     /// Song-cache files that must not be removed: the one playing and the one lined up.
     fn songs_in_use(&self) -> Vec<PathBuf> {
-        let lined_up = self.preloaded.iter().filter_map(|(_, song)| match song {
+        let lined_up = self.preloaded.iter().filter_map(|(_, _, fetched)| match &fetched.song {
             sources::Song::File(file) => Some(file),
             sources::Song::Memory(_) => None,
         });
@@ -3689,52 +3757,113 @@ impl Shell {
         self.settings.song_cache.then_some(self.settings.song_cache_mb)
     }
 
-    /// Decode fetched audio, and note what the playing track now holds on to.
-    fn open_song(&mut self, song: sources::Song) -> anyhow::Result<Audio> {
-        match song {
+    /// The copy to ask a track's server for in place of the song's own file,
+    /// under the streaming settings as they stand. `None`: fetch it as it is.
+    fn conversion_for(&self, track: &Track) -> Option<Conversion> {
+        // A server is asked; a folder on this computer has no one to ask.
+        let server = self
+            .source(&track.source_id)
+            .is_some_and(|source| matches!(source.kind, SourceKind::Subsonic { .. } | SourceKind::Jellyfin { .. }));
+        copy_to_ask(self.settings.conversion(), track, server, self.unconvertible.contains(&track.key()))
+    }
+
+    /// What the playing song turned out to be when it was fetched. `None`
+    /// for a file on this computer, and while nothing plays.
+    fn playing_arrived(&self) -> Option<&sources::Arrived> {
+        self.arrived.get(&self.current()?.key())
+    }
+
+    /// The copy that is playing in place of the song's own file, when the
+    /// playing song's server converted it.
+    fn playing_converted(&self) -> Option<audio_info::Converted> {
+        audio_info::Converted::of(self.playing_arrived()?, self.current()?.secs)
+    }
+
+    /// The streaming format or bitrate was changed. The playing song carries
+    /// on; the one lined up to follow was fetched under the old choice, and
+    /// is fetched again.
+    fn streaming_changed(&mut self, cx: &mut Context<Self>) {
+        self.save_settings();
+        self.preloaded = None;
+        self.preloading = None;
+        self.plan_next(cx);
+        cx.notify();
+    }
+
+    /// Decode fetched audio, and note what the playing track now holds on to
+    /// and what it turned out to be.
+    ///
+    /// A converted copy that was no use is remembered for the rest of the
+    /// run: one the server did not send (the song's own file came instead),
+    /// and one that came and cannot be played or stops short of the song's
+    /// length, which is the error returned. The caller then fetches the song
+    /// again, and gets it as it is.
+    fn open_song(&mut self, track: &Track, fetched: sources::Fetched) -> anyhow::Result<Audio> {
+        let sources::Fetched { song, arrived } = fetched;
+        let (file, held, opened) = match song {
             sources::Song::File(file) => {
-                let audio = Audio::from_file(&file);
-                if audio.is_err() {
-                    // Not audio (an error page, a cut-off download): don't keep it.
-                    let _ = std::fs::remove_file(&file);
-                }
-                self.playing_file = Some(file);
-                self.playing_bytes = 0;
-                audio
+                let opened = Audio::from_file(&file);
+                (Some(file), 0, opened)
             }
-            sources::Song::Memory(bytes) => {
-                self.playing_file = None;
-                self.playing_bytes = bytes.len();
-                Audio::from_bytes(bytes)
-            }
+            sources::Song::Memory(bytes) => (None, bytes.len(), Audio::from_bytes(bytes)),
+        };
+        // A copy whose converter stopped part-way plays like a whole one and ends early.
+        let audio = opened.and_then(|audio| match arrived.whole(audio.total(), track.secs) {
+            true => Ok(audio),
+            false => Err(anyhow::anyhow!("The converted copy of this song is cut short.")),
+        });
+        if let (Some(file), true) = (&file, audio.is_err()) {
+            // Not audio (an error page, a cut-off download): don't keep it.
+            let _ = std::fs::remove_file(file);
         }
+        self.playing_file = file;
+        self.playing_bytes = held;
+        let key = track.key();
+        if arrived.fell_back || (arrived.converted && audio.is_err()) {
+            self.unconvertible.insert(key.clone());
+        }
+        self.arrived.insert(key, arrived);
+        audio
     }
 
     /// Whether a queued track can start instantly: a local file, or a remote
-    /// track whose audio has already been downloaded.
+    /// track whose audio has already been downloaded as the settings now ask.
     fn is_ready(&self, position: usize) -> bool {
         match self.queue.get(position) {
             Some(track) => match &track.locator {
                 Locator::File(_) => true,
-                _ => self.preloaded.as_ref().is_some_and(|(key, _)| *key == track.key()),
+                _ => self.preloaded.as_ref().is_some_and(|(key, asked, _)| {
+                    *key == track.key() && still_wanted(*asked, self.conversion_for(track))
+                }),
             },
             None => false,
         }
     }
 
-    /// Decode a queued track that `is_ready`.
+    /// Decoded audio for a queued track if it can be had without waiting.
     fn ready_audio(&mut self, position: usize) -> Option<anyhow::Result<Audio>> {
-        let track = self.queue.get(position)?;
+        let track = self.queue.get(position)?.clone();
         match &track.locator {
             Locator::File(path) => Some(Audio::from_file(path)),
             _ => {
                 let key = track.key();
-                let (have, song) = self.preloaded.take()?;
-                if have == key {
-                    Some(self.open_song(song))
-                } else {
-                    self.preloaded = Some((have, song));
-                    None
+                let (have, asked, fetched) = self.preloaded.take()?;
+                if have != key {
+                    self.preloaded = Some((have, asked, fetched));
+                    return None;
+                }
+                // Fetched under other settings than now hold: it is fetched again.
+                if !still_wanted(asked, self.conversion_for(&track)) {
+                    return None;
+                }
+                let copy = fetched.arrived.converted;
+                match self.open_song(&track, fetched) {
+                    // A copy that will not play: the song itself is fetched in its turn.
+                    Err(err) if copy => {
+                        log::warn!("a converted copy would not play ({err:#}); the song itself is fetched");
+                        None
+                    }
+                    audio => Some(audio),
                 }
             }
         }
@@ -3773,15 +3902,24 @@ impl Shell {
             self.launch(audio, blend, cx);
             return;
         }
+        self.fetch_current(track, cx);
+    }
+
+    /// Download the current track's audio and start it. A converted copy
+    /// that comes and cannot be played is given up for the song's own file,
+    /// which is fetched in the same way, once.
+    fn fetch_current(&mut self, track: Track, cx: &mut Context<Self>) {
         let Some(source) = self.source(&track.source_id).cloned() else {
             self.notice = Some("This track's source was removed.".into());
             return;
         };
         self.loading = true;
         let generation = self.generation;
+        let copy = self.conversion_for(&track);
         let (limit, keep) = (self.song_cache_limit(), self.songs_in_use());
+        let wanted_track = track.clone();
         let task =
-            cx.background_executor().spawn(async move { sources::song(&source, &track.locator, limit, &keep) });
+            cx.background_executor().spawn(async move { sources::song(&source, &wanted_track, copy, limit, &keep) });
         cx.spawn(async move |this, cx| {
             let result = task.await;
             this.update(cx, |this, cx| {
@@ -3789,8 +3927,15 @@ impl Shell {
                 if this.generation != generation {
                     return;
                 }
+                let converted = result.as_ref().is_ok_and(|fetched| fetched.arrived.converted);
+                let audio = result.and_then(|fetched| this.open_song(&track, fetched));
+                if let (Err(err), true) = (&audio, converted) {
+                    // `open_song` has marked the song: this time it is fetched as it is.
+                    log::warn!("a converted copy would not play ({err:#}); fetching the song itself");
+                    this.fetch_current(track, cx);
+                    return;
+                }
                 this.loading = false;
-                let audio = result.and_then(|song| this.open_song(song));
                 this.launch(audio, 0., cx);
                 cx.notify();
             })
@@ -3861,8 +4006,10 @@ impl Shell {
             return;
         }
         let key = track.key();
-        let have = self.preloaded.as_ref().is_some_and(|(k, _)| *k == key);
-        if have || self.preloading.as_ref() == Some(&key) {
+        let copy = self.conversion_for(&track);
+        let have = self.preloaded.as_ref().is_some_and(|(k, asked, _)| *k == key && still_wanted(*asked, copy));
+        let wanted = (key, copy);
+        if have || self.preloading.as_ref() == Some(&wanted) {
             return;
         }
         let Some(source) = self.source(&track.source_id).cloned() else { return };
@@ -3870,24 +4017,30 @@ impl Shell {
         // Held in memory, the next track waits beside the playing one. When
         // the two would not fit the budget, it is fetched when its turn comes.
         if limit.is_none() {
-            let expected = track.bitrate.unwrap_or(0) as usize * 125 * track.secs as usize;
+            // A converted copy is as large as its bitrate makes it, not the song's own.
+            let kbps = copy.map_or(track.bitrate.unwrap_or(0), |copy| copy.kbps);
+            let expected = kbps as usize * 125 * track.secs as usize;
             if self.playing_bytes + expected > sources::SONG_MEMORY_BUDGET {
                 return;
             }
         }
-        self.preloading = Some(key.clone());
-        let task =
-            cx.background_executor().spawn(async move { sources::song(&source, &track.locator, limit, &keep) });
+        self.preloading = Some(wanted.clone());
+        let next = track.clone();
+        let task = cx.background_executor().spawn(async move { sources::song(&source, &next, copy, limit, &keep) });
         cx.spawn(async move |this, cx| {
             let result = task.await;
             this.update(cx, |this, _| {
-                if this.preloading.as_ref() == Some(&key) {
+                // Still the song that is to follow, and still as the settings
+                // ask: they may have been changed while it was on its way.
+                if this.preloading.as_ref() == Some(&wanted) {
                     this.preloading = None;
+                    let (key, copy) = wanted;
                     match result {
+                        _ if !still_wanted(copy, this.conversion_for(&track)) => {}
                         // The size was a guess from the bitrate; check the real one.
-                        Ok(sources::Song::Memory(bytes))
+                        Ok(sources::Fetched { song: sources::Song::Memory(bytes), .. })
                             if this.playing_bytes + bytes.len() > sources::SONG_MEMORY_BUDGET => {}
-                        Ok(song) => this.preloaded = Some((key, song)),
+                        Ok(fetched) => this.preloaded = Some((key, copy, fetched)),
                         Err(err) => log::warn!("preloading the next track: {err:#}"),
                     }
                 }
@@ -4208,6 +4361,16 @@ impl Shell {
                 // A smaller limit takes effect at once.
                 let (limit, keep) = (this.settings.song_cache_mb, this.songs_in_use());
                 cx.background_executor().spawn(async move { sources::shrink_song_cache(limit, &keep) }).detach();
+            }
+            cx.notify();
+        }));
+        watching.push(cx.subscribe(&self.streaming_slider, |this, _, event: &SliderEvent, cx| {
+            let (place, released) = value(event);
+            let last = STREAMING_BITRATES.len() - 1;
+            this.settings.streaming_bitrate = STREAMING_BITRATES[(place.round().max(0.) as usize).min(last)];
+            // The number follows the thumb; the songs follow once it is let go.
+            if released {
+                this.streaming_changed(cx);
             }
             cx.notify();
         }));
@@ -5839,7 +6002,7 @@ impl Shell {
         // The song's quality, which opens the Audio info panel: in words
         // where the header has room for them, else the icon alone.
         let quality = self.player.as_ref().map(|player| {
-            let label = audio_info::quality_label(track, player.song_rate())
+            let label = audio_info::quality_label(track, player.song_rate(), self.playing_converted().as_ref())
                 .filter(|_| crate::now_playing::quality_fits(self.pane.0, names));
             let surface = p.surface_container_high.into();
             let look = ButtonCustomVariant::new(cx)
@@ -6665,6 +6828,10 @@ impl Shell {
     /// line of strong type (FLAC / 16 BIT / 989 KBPS / 44.1 KHZ) or as pills.
     fn visual_info(&self, track: &Track, p: Palette) -> AnyElement {
         let rate = self.player.as_ref().and_then(Player::song_rate);
+        // What is playing, where the song's server converted it.
+        let playing = self.current().is_some_and(|current| current.key() == track.key());
+        let converted = self.playing_converted().filter(|_| playing);
+        let quality = audio_info::playing_parts(track, rate, converted.as_ref());
         let source = self.source(&track.source_id).map(|s| s.label().to_string());
         let length = (track.secs > 0).then(|| format_time(track.secs));
         // The circular styles already show the cover in their middle; the
@@ -6712,7 +6879,12 @@ impl Shell {
             .child(format!("{} · {}", track.artist, track.album));
 
         if self.settings.visual_info_pills {
-            let facts: Vec<String> = [track.quality(rate), length, source].into_iter().flatten().collect();
+            // Fetched as it is, the song reads here as `Track::quality` has it.
+            let quality = match converted {
+                Some(_) => (!quality.is_empty()).then(|| quality.join(" / ")),
+                None => track.quality(rate),
+            };
+            let facts: Vec<String> = [quality, length, source].into_iter().flatten().collect();
             return frame(band.child(h_flex().gap_4().items_center().child(credit).child(
                     h_flex().flex_none().gap_2().children(facts.into_iter().map(|fact| {
                         div()
@@ -6740,7 +6912,7 @@ impl Shell {
             .text_size(px(22.))
             .line_height(px(28.))
             .font_weight(FontWeight::SEMIBOLD);
-        for (n, part) in track.quality_parts(rate).into_iter().enumerate() {
+        for (n, part) in quality.into_iter().enumerate() {
             if n > 0 {
                 readout = readout.child(div().font_weight(FontWeight::NORMAL).text_color(p.outline).child("/"));
             }
@@ -8407,6 +8579,34 @@ impl Shell {
                                 this.set_scrobbling(*on);
                                 cx.notify();
                             })),
+                        p,
+                    ))
+                    .child(setting_row(
+                        "Streaming format",
+                        "Original fetches each song's own file. The others ask the server for a smaller copy, \
+                         which starts sooner and uses less data. Opus sounds best for its size. Files on this \
+                         computer are never converted.",
+                        choices(
+                            "streaming-format",
+                            &[
+                                (StreamingFormat::Original, "Original"),
+                                (StreamingFormat::Opus, "Opus"),
+                                (StreamingFormat::Aac, "AAC"),
+                                (StreamingFormat::Mp3, "MP3"),
+                            ],
+                            self.settings.streaming_format,
+                            true,
+                            cx.listener(|this, format: &StreamingFormat, _, cx| {
+                                this.settings.streaming_format = *format;
+                                this.streaming_changed(cx);
+                            }),
+                        ),
+                        p,
+                    ))
+                    .child(setting_row(
+                        "Streaming bitrate",
+                        "A song that is already this small is fetched as it is.",
+                        self.streaming_bitrate_control(p),
                         p,
                     ))
                     .child(setting_row(
@@ -11508,6 +11708,26 @@ impl Drawing {
     }
 }
 
+/// Which of `STREAMING_BITRATES` a bitrate is: its place on the slider.
+fn bitrate_place(kbps: u32) -> usize {
+    STREAMING_BITRATES.iter().position(|stop| *stop == kbps).unwrap_or(3)
+}
+
+/// The copy to ask a track's server for in place of the song's own file.
+/// `wanted` is what the streaming settings ask for; `server` says the track's
+/// source is one that converts; `failed` that a copy of this song was no use
+/// earlier in this run. A song that is small already is fetched as it is.
+fn copy_to_ask(wanted: Option<Conversion>, track: &Track, server: bool, failed: bool) -> Option<Conversion> {
+    wanted.filter(|copy| server && !failed && copy.wanted_for(track))
+}
+
+/// Whether a song that was fetched as `asked` is what would be fetched
+/// `now`. The streaming settings can change while a song is on its way, or
+/// waits to follow the playing one.
+fn still_wanted(asked: Option<Conversion>, now: Option<Conversion>) -> bool {
+    asked == now
+}
+
 /// A size in megabytes as people write it: "850 MB", "1 GB", "2.5 GB".
 fn megabytes(mb: u64) -> String {
     if mb < 1024 {
@@ -12035,8 +12255,9 @@ mod tests {
         readings_of,
         ring_turn, ruby_spread, should_fetch,
         artist_tracks, colour_pieces, drifted, held_tracks, mixed, no_rows_text, seek_redraw, server_playlist_detail, thin_out,
-        unknown_tracks, wanted_pictures, gains_to_set,
+        unknown_tracks, wanted_pictures, gains_to_set, copy_to_ask, still_wanted,
     };
+    use crate::sources::{Codec, Conversion};
 
     #[test]
     fn the_new_gains_go_to_the_song_that_is_sounding() {
@@ -12363,6 +12584,29 @@ mod tests {
         assert_eq!(seek_redraw(false, 560., 36_000, 1.), longest, "a ten-hour track");
         assert_eq!(seek_redraw(false, 560., 0, 1.), longest, "a track of unknown length");
         assert_eq!(seek_redraw(false, 0., 280, 1.), longest, "a bar that was never laid out");
+    }
+
+    #[test]
+    fn a_copy_is_asked_for_only_where_one_is_to_be_had_and_worth_having() {
+        let opus = Conversion { codec: Codec::Opus, kbps: 160 };
+        let at = |kbps: Option<u32>| Track { bitrate: kbps, ..song("s") };
+        let (large, small, unknown) = (at(Some(900)), at(Some(128)), at(None));
+        assert_eq!(copy_to_ask(Some(opus), &large, true, false), Some(opus));
+        assert_eq!(copy_to_ask(Some(opus), &unknown, true, false), Some(opus), "a song of unknown bitrate");
+        assert_eq!(copy_to_ask(None, &large, true, false), None, "Original is chosen");
+        assert_eq!(copy_to_ask(Some(opus), &large, false, false), None, "its source converts nothing");
+        assert_eq!(copy_to_ask(Some(opus), &small, true, false), None, "it is small already");
+        assert_eq!(copy_to_ask(Some(opus), &large, true, true), None, "its copy was no use earlier in this run");
+    }
+
+    #[test]
+    fn a_song_fetched_under_other_settings_is_not_lined_up() {
+        let copy = |codec, kbps| Some(Conversion { codec, kbps });
+        let opus = copy(Codec::Opus, 160);
+        assert!(still_wanted(opus, opus) && still_wanted(None, None));
+        // The format was changed, or the bitrate, while it was on its way.
+        assert!(!still_wanted(opus, None) && !still_wanted(None, opus));
+        assert!(!still_wanted(opus, copy(Codec::Mp3, 160)) && !still_wanted(opus, copy(Codec::Opus, 224)));
     }
 
     fn song(id: &str) -> Track {

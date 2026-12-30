@@ -362,6 +362,13 @@ pub struct Settings {
     pub song_cache: bool,
     /// How much disk the cache of songs from servers may use, in megabytes.
     pub song_cache_mb: u32,
+    /// What a song from a server is fetched as: its own file, or a smaller
+    /// copy the server makes. Read it with `conversion`.
+    #[serde(deserialize_with = "streaming_format")]
+    pub streaming_format: StreamingFormat,
+    /// The bitrate of such a copy in kbps: one of `STREAMING_BITRATES`.
+    #[serde(deserialize_with = "streaming_bitrate")]
+    pub streaming_bitrate: u32,
     pub visualizer: Visualizer,
     /// In the visualiser: show the track's name, file type and bitrate.
     pub visual_info: bool,
@@ -430,6 +437,44 @@ fn percent<'de, D: serde::Deserializer<'de>>(from: D) -> std::result::Result<u32
 /// The sizes the interface can be drawn at, in percent.
 pub const INTERFACE_SIZES: [u32; 5] = [80, 90, 100, 110, 125];
 
+/// What a song from a server is fetched as.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum StreamingFormat {
+    /// The song's own file.
+    #[default]
+    Original,
+    Opus,
+    Aac,
+    Mp3,
+}
+
+/// The bitrates a converted copy can be asked for at, in kbps.
+pub const STREAMING_BITRATES: [u32; 8] = [64, 96, 128, 160, 192, 224, 256, 320];
+
+/// A streaming format this version does not know is Original, and never an
+/// error that costs the other settings.
+fn streaming_format<'de, D: serde::Deserializer<'de>>(from: D) -> std::result::Result<StreamingFormat, D::Error> {
+    Ok(serde_json::from_value(serde_json::Value::deserialize(from)?).unwrap_or_default())
+}
+
+/// A bitrate as someone might write it by hand: the nearest of
+/// `STREAMING_BITRATES`, the lower of two that are as near. What is no number
+/// is 160.
+fn streaming_bitrate<'de, D: serde::Deserializer<'de>>(from: D) -> std::result::Result<u32, D::Error> {
+    let written: Option<f64> = match serde_json::Value::deserialize(from)? {
+        serde_json::Value::Number(number) => number.as_f64(),
+        serde_json::Value::String(text) => text.trim().parse().ok(),
+        _ => None,
+    };
+    let nearest = |kbps: f64| {
+        let away = |stop: &u32| (*stop as f64 - kbps).abs();
+        // The first of equals is kept, which is the lower.
+        STREAMING_BITRATES.into_iter().min_by(|a, b| away(a).total_cmp(&away(b))).unwrap_or(160)
+    };
+    Ok(written.filter(|kbps| kbps.is_finite()).map_or(160, nearest))
+}
+
 impl Default for Settings {
     fn default() -> Self {
         Self {
@@ -446,6 +491,8 @@ impl Default for Settings {
             auto_update: true,
             song_cache: false,
             song_cache_mb: 1024,
+            streaming_format: StreamingFormat::Original,
+            streaming_bitrate: 160,
             visualizer: Visualizer::Ring,
             visual_info: true,
             visual_info_pills: false,
@@ -473,6 +520,19 @@ impl Default for Settings {
 }
 
 impl Settings {
+    /// The copy a server is asked for in place of a song's own file, or
+    /// `None` when songs are fetched as they are.
+    pub fn conversion(&self) -> Option<crate::sources::Conversion> {
+        use crate::sources::Codec;
+        let codec = match self.streaming_format {
+            StreamingFormat::Original => return None,
+            StreamingFormat::Opus => Codec::Opus,
+            StreamingFormat::Aac => Codec::Aac,
+            StreamingFormat::Mp3 => Codec::Mp3,
+        };
+        Some(crate::sources::Conversion { codec, kbps: self.streaming_bitrate })
+    }
+
     /// Put the visualiser's cover and lyrics back where they start out. The
     /// style and what else is shown stay as they are.
     pub fn reset_visual_layout(&mut self) {
@@ -813,6 +873,43 @@ mod tests {
                 .unwrap_or_else(|err| panic!("{written}: {err}"));
             assert_eq!((read.theme, read.interface_size), (ThemeChoice::Dark, size), "{written}");
         }
+        // The streaming bitrate: the nearest of the eight, the lower one of two as near, and 160 for what is no number.
+        for (written, kbps) in
+            [("150", 160), (r#""160""#, 160), ("0", 64), ("9999", 320), ("null", 160), ("[64]", 160), ("144", 128), ("224", 224)]
+        {
+            let read: Settings = serde_json::from_str(&format!(r#"{{"theme":"dark","streaming_bitrate":{written}}}"#))
+                .unwrap_or_else(|err| panic!("{written}: {err}"));
+            assert_eq!((read.theme, read.streaming_bitrate), (ThemeChoice::Dark, kbps), "{written}");
+        }
+        // A streaming format this version does not know is Original.
+        for written in [r#""ogg""#, "7", "null"] {
+            let read: Settings = serde_json::from_str(&format!(r#"{{"theme":"dark","streaming_format":{written}}}"#))
+                .unwrap_or_else(|err| panic!("{written}: {err}"));
+            assert_eq!((read.theme, read.streaming_format), (ThemeChoice::Dark, StreamingFormat::Original), "{written}");
+        }
+    }
+
+    #[test]
+    fn settings_from_before_fetch_originals() {
+        let read: Settings = serde_json::from_str("{}").unwrap();
+        assert_eq!((read.streaming_format, read.streaming_bitrate), (StreamingFormat::Original, 160));
+        assert_eq!(read.conversion(), None);
+    }
+
+    #[test]
+    fn a_streaming_choice_is_remembered() {
+        use crate::sources::{Codec, Conversion};
+        for (format, codec) in
+            [(StreamingFormat::Opus, Codec::Opus), (StreamingFormat::Aac, Codec::Aac), (StreamingFormat::Mp3, Codec::Mp3)]
+        {
+            let chosen = Settings { streaming_format: format, streaming_bitrate: 224, ..Settings::default() };
+            let read: Settings = serde_json::from_str(&serde_json::to_string(&chosen).unwrap()).unwrap();
+            assert_eq!(read.conversion(), Some(Conversion { codec, kbps: 224 }), "{format:?}");
+        }
+        // Under Original the bitrate is kept for when another format is chosen again.
+        let original = Settings { streaming_bitrate: 224, ..Settings::default() };
+        let read: Settings = serde_json::from_str(&serde_json::to_string(&original).unwrap()).unwrap();
+        assert_eq!((read.conversion(), read.streaming_bitrate), (None, 224));
     }
 
     #[test]

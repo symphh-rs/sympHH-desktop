@@ -99,7 +99,9 @@ impl Listening {
     }
 }
 
-type Job = (SourceConfig, Locator, PlayReport);
+/// A source, a song of it, what to say, and whether the song plays as a copy
+/// its server converts.
+type Job = (SourceConfig, Locator, PlayReport, bool);
 
 /// Sends what servers are to be told, one thing after another in the order
 /// given, away from the main thread: a server that is slow holds nothing up.
@@ -109,8 +111,8 @@ pub struct Reporter {
 
 impl Reporter {
     pub fn start() -> Self {
-        Self::sending_with(|(source, locator, what)| {
-            if let Err(err) = crate::sources::report(&source, &locator, what) {
+        Self::sending_with(|(source, locator, what, converted)| {
+            if let Err(err) = crate::sources::report(&source, &locator, what, converted) {
                 log::warn!("telling a server what is playing: {err:#}");
             }
         })
@@ -129,8 +131,8 @@ impl Reporter {
         Self { jobs }
     }
 
-    pub fn tell(&self, source: &SourceConfig, locator: &Locator, what: PlayReport) {
-        let _ = self.jobs.send((source.clone(), locator.clone(), what));
+    pub fn tell(&self, source: &SourceConfig, locator: &Locator, what: PlayReport, converted: bool) {
+        let _ = self.jobs.send((source.clone(), locator.clone(), what, converted));
     }
 }
 
@@ -257,7 +259,7 @@ mod tests {
     #[test]
     fn reports_go_out_one_after_another_in_the_order_given() {
         let (sent, arrived) = mpsc::channel();
-        let reporter = Reporter::sending_with(move |(source, locator, what): Job| {
+        let reporter = Reporter::sending_with(move |(source, locator, what, _): Job| {
             // The first takes its time: the ones after it wait their turn.
             if what == (PlayReport::Started { at: 0 }) {
                 std::thread::sleep(Duration::from_millis(50));
@@ -271,7 +273,7 @@ mod tests {
         let song = Locator::Subsonic("s1".into());
         let told = [PlayReport::Started { at: 0 }, PlayReport::Played { started: NOW }, PlayReport::Stopped { at: 100 }];
         for what in told {
-            reporter.tell(&source, &song, what);
+            reporter.tell(&source, &song, what, false);
         }
         for what in told {
             let (id, locator, got, thread) = arrived.recv_timeout(Duration::from_secs(5)).expect("a report");

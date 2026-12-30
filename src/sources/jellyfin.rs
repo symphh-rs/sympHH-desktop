@@ -75,6 +75,8 @@ pub fn sign_in(base: &str, device_id: &str, username: &str, password: &str) -> R
 pub struct Client {
     base: String,
     user_id: String,
+    /// What this device is called to the server: the source's id.
+    device_id: String,
     auth: String,
     agent: ureq::Agent,
 }
@@ -87,6 +89,7 @@ impl Client {
         Ok(Self {
             base: base.to_string(),
             user_id: user_id.to_string(),
+            device_id: source_id.to_string(),
             auth: auth_header(source_id, Some(&token)),
             agent: agent(),
         })
@@ -156,9 +159,44 @@ impl Client {
         Ok(about.overview.as_deref().and_then(super::biography::clean))
     }
 
-    /// The original audio file, untranscoded.
-    pub fn download(&self, item_id: &str) -> Result<Vec<u8>> {
-        self.get(&format!("/Audio/{}/stream?static=true", encode(item_id)), MAX_STREAM_BYTES)
+    /// A song's audio: the original file, untranscoded, or the `copy` asked
+    /// for, which the server converts it to.
+    ///
+    /// The copy is asked for from `universal`, the call by which a device
+    /// says what it can play as it is (`container`), what the rest is to be
+    /// converted to (`transcodingContainer`, `audioCodec`) and the most bits
+    /// a second it wants. A song already in that container at no more than
+    /// that bitrate comes as it is. With `transcodingProtocol=http` the copy
+    /// comes as one answer, not as the pieces of an HLS stream. Seen on a
+    /// Jellyfin server on 2026-12-30: Opus comes in Ogg, AAC raw, and MP3
+    /// with a tag at its start that is not yet filled in, which `sources`
+    /// mends.
+    pub fn download(&self, item_id: &str, copy: Option<super::Conversion>) -> Result<Vec<u8>> {
+        let Some(copy) = copy else {
+            return self.get(&format!("/Audio/{}/stream?static=true", encode(item_id)), MAX_STREAM_BYTES);
+        };
+        use super::Codec;
+        // What the device plays as it is, and what the server is to convert into.
+        let (container, into, codec) = match copy.codec {
+            Codec::Opus => ("opus", "ogg", "opus"),
+            Codec::Aac => ("aac", "aac", "aac"),
+            Codec::Mp3 => ("mp3", "mp3", "mp3"),
+            // No copy is asked for in these; they are named as the server names them.
+            Codec::Vorbis => ("ogg", "ogg", "vorbis"),
+            Codec::Flac => ("flac", "flac", "flac"),
+            Codec::Wav => ("wav", "wav", "pcm_s16le"),
+        };
+        self.get(
+            &format!(
+                "/Audio/{}/universal?userId={}&deviceId={}&container={container}&transcodingContainer={into}\
+                 &transcodingProtocol=http&audioCodec={codec}&maxStreamingBitrate={}",
+                encode(item_id),
+                encode(&self.user_id),
+                encode(&self.device_id),
+                copy.kbps * 1000,
+            ),
+            MAX_STREAM_BYTES,
+        )
     }
 
     /// Lyrics as LRC-style text (timed when the server has timings), or `None`.
@@ -190,14 +228,15 @@ impl Client {
     /// Tell the server how a song is playing here: that it started, how it
     /// goes on, and where it stopped. From the last the server works out for
     /// itself whether the song was played, so it is not told that.
-    pub fn report(&self, item_id: &str, what: PlayReport) -> Result<()> {
+    pub fn report(&self, item_id: &str, what: PlayReport, converted: bool) -> Result<()> {
         // One tick is 100 nanoseconds.
         let ticks = |secs: u32| secs as u64 * 10_000_000;
         let playing = |at: u32, paused: bool| {
             serde_json::json!({
                 "ItemId": item_id, "PositionTicks": ticks(at), "IsPaused": paused,
-                // The file as it is, which can be played from any point.
-                "CanSeek": true, "PlayMethod": "DirectPlay",
+                // The file as it is, or a copy the server converts for
+                // streaming. Either is here whole, and can be played from any point.
+                "CanSeek": true, "PlayMethod": if converted { "Transcode" } else { "DirectPlay" },
             })
         };
         let (path, said) = match what {
@@ -364,10 +403,37 @@ mod tests {
         Client {
             base: base.to_string(),
             user_id: "u1".to_string(),
+            device_id: "src-1".to_string(),
             auth: auth_header("src-1", Some("tok")),
             // A proxy set on this machine must not come between the two.
             agent: ureq::Agent::config_builder().proxy(None).build().into(),
         }
+    }
+
+    #[test]
+    fn a_copy_is_asked_for_in_its_codec_and_bitrate() {
+        use crate::sources::{Codec, Conversion};
+        let server = StandIn::start(
+            "HTTP/1.1 200 OK\r\ncontent-type: audio/ogg\r\ncontent-length: 4\r\nconnection: close\r\n\r\nOggS".into(),
+        );
+        let client = client_of(&server.base);
+        let copy = |codec, kbps| Some(Conversion { codec, kbps });
+        for wanted in [None, copy(Codec::Opus, 160), copy(Codec::Aac, 224), copy(Codec::Mp3, 64)] {
+            assert_eq!(client.download("i 1", wanted).unwrap(), b"OggS", "{wanted:?}");
+        }
+        let asked = server.asked_for();
+        // The song's own file, as before there were copies.
+        assert_eq!(asked[0], "GET /Audio/i%201/stream?static=true HTTP/1.1");
+        // A copy: what this device can play as it is, what to convert to otherwise, and the most bits a second.
+        let universal = |container: &str, into: &str, codec: &str, bits: u32| {
+            format!(
+                "GET /Audio/i%201/universal?userId=u1&deviceId=src-1&container={container}&transcodingContainer={into}\
+                 &transcodingProtocol=http&audioCodec={codec}&maxStreamingBitrate={bits} HTTP/1.1"
+            )
+        };
+        assert_eq!(asked[1], universal("opus", "ogg", "opus", 160_000));
+        assert_eq!(asked[2], universal("aac", "aac", "aac", 224_000));
+        assert_eq!(asked[3], universal("mp3", "mp3", "mp3", 64_000));
     }
 
     #[test]
@@ -398,12 +464,12 @@ mod tests {
     fn tells_the_server_how_a_song_is_playing() {
         let server = StandIn::start("HTTP/1.1 204 No Content\r\nconnection: close\r\n\r\n".to_string());
         let client = client_of(&server.base);
-        client.report("i1", PlayReport::Started { at: 0 }).unwrap();
-        client.report("i1", PlayReport::Paused { at: 12, paused: true }).unwrap();
-        client.report("i1", PlayReport::Paused { at: 12, paused: false }).unwrap();
-        client.report("i1", PlayReport::Still { at: 40, paused: false }).unwrap();
-        client.report("i1", PlayReport::Played { started: 1_766_900_000_000 }).unwrap();
-        client.report("i1", PlayReport::Stopped { at: 215 }).unwrap();
+        client.report("i1", PlayReport::Started { at: 0 }, false).unwrap();
+        client.report("i1", PlayReport::Paused { at: 12, paused: true }, false).unwrap();
+        client.report("i1", PlayReport::Paused { at: 12, paused: false }, false).unwrap();
+        client.report("i1", PlayReport::Still { at: 40, paused: false }, false).unwrap();
+        client.report("i1", PlayReport::Played { started: 1_766_900_000_000 }, false).unwrap();
+        client.report("i1", PlayReport::Stopped { at: 215 }, false).unwrap();
         // Nothing for "played": the server works that out from where the song stopped.
         assert_eq!(
             server.asked_for(),
@@ -435,6 +501,17 @@ mod tests {
             assert!(head.contains("authorization: mediabrowser client=\"symphh\""), "{request}");
             assert!(request.contains(r#"Token="tok""#) && head.contains("content-type: application/json"), "{request}");
         }
+        // A song the server converts for streaming is said to be one.
+        let server = StandIn::start("HTTP/1.1 204 No Content\r\nconnection: close\r\n\r\n".to_string());
+        let client = client_of(&server.base);
+        client.report("i1", PlayReport::Started { at: 0 }, true).unwrap();
+        client.report("i1", PlayReport::Still { at: 40, paused: false }, true).unwrap();
+        let asked = server.asked();
+        assert_eq!(asked.len(), 2);
+        for request in &asked {
+            let said: serde_json::Value = serde_json::from_str(request.split_once("\r\n\r\n").expect("a body").1).expect("JSON");
+            assert_eq!(said["PlayMethod"], "Transcode", "{request}");
+        }
     }
 
     #[test]
@@ -442,7 +519,7 @@ mod tests {
         let server = StandIn::start(
             "HTTP/1.1 401 Unauthorized\r\ncontent-length: 0\r\nconnection: close\r\n\r\n".to_string(),
         );
-        let err = client_of(&server.base).report("i1", PlayReport::Started { at: 0 }).err().expect("an error");
+        let err = client_of(&server.base).report("i1", PlayReport::Started { at: 0 }, false).err().expect("an error");
         assert_eq!(err.to_string(), "Wrong username or password, or the sign-in has expired.");
     }
 

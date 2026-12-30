@@ -1,0 +1,13 @@
+[package]
+name = "symphh-opus"
+version = "0.1.0"
+edition = "2024"
+description = "Opus for Symphonia: the opus1 decoder as one of Symphonia's, for sympHH"
+license = "GPL-3.0-only"
+publish = false
+
+[dependencies]
+# The decoder. Pinned exactly: this version was checked against libopus (see
+# ../README.md). The encoder's sound analysis is left out.
+opus1 = { version = "=0.3.0", default-features = false, features = ["std", "heap"] }
+symphonia-core = "0.5.5"

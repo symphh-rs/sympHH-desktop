@@ -7,7 +7,7 @@ use std::time::Duration;
 
 use anyhow::{Context as _, Result, anyhow, bail};
 
-use super::{PlayReport, parse_iso8601};
+use super::{Codec, Conversion, PlayReport, parse_iso8601};
 use serde::Deserialize;
 
 use crate::library::{Locator, SourceArtist, Track};
@@ -91,6 +91,19 @@ impl std::fmt::Display for Missing {
 }
 
 impl std::error::Error for Missing {}
+
+/// A format's name in `stream`'s `format` parameter.
+fn asked_as(codec: Codec) -> &'static str {
+    match codec {
+        Codec::Opus => "opus",
+        Codec::Aac => "aac",
+        Codec::Mp3 => "mp3",
+        // No copy is asked for in these; they are named as servers name them.
+        Codec::Vorbis => "ogg",
+        Codec::Flac => "flac",
+        Codec::Wav => "wav",
+    }
+}
 
 pub struct Client {
     base: String,
@@ -276,9 +289,17 @@ impl Client {
         Ok(bytes)
     }
 
-    /// Download a song's audio in its original format.
-    pub fn download(&self, song_id: &str) -> Result<Vec<u8>> {
-        self.get_bytes("stream", &[("id", song_id), ("format", "raw")], MAX_STREAM_BYTES)
+    /// Download a song's audio: in its original format, or as the `copy`
+    /// asked for, which the server makes with its converter. A server that
+    /// has no converter for the format sends what it has instead, so what
+    /// comes back is not always what was asked for.
+    pub fn download(&self, song_id: &str, copy: Option<Conversion>) -> Result<Vec<u8>> {
+        let Some(copy) = copy else {
+            return self.get_bytes("stream", &[("id", song_id), ("format", "raw")], MAX_STREAM_BYTES);
+        };
+        let kbps = copy.kbps.to_string();
+        let params = [("id", song_id), ("format", asked_as(copy.codec)), ("maxBitRate", kbps.as_str())];
+        self.get_bytes("stream", &params, MAX_STREAM_BYTES)
     }
 
     /// Lyrics as LRC-style text (timed when the server has timings), or `None`.
@@ -766,10 +787,31 @@ mod tests {
         }
         pieces.extend(b"0\r\n\r\n");
         for (reply, how) in [(whole, "its length said first"), (pieces, "in pieces")] {
-            let bytes = client_of(&stand_in_sending(reply)).download("s1").unwrap();
+            let bytes = client_of(&stand_in_sending(reply)).download("s1", None).unwrap();
             assert!(bytes == song, "{how}");
             assert_eq!(bytes.capacity(), bytes.len(), "{how}");
         }
+    }
+
+    #[test]
+    fn a_copy_is_asked_for_in_its_format_and_bitrate() {
+        use crate::sources::{Codec, Conversion};
+        let server = StandIn::start(
+            "HTTP/1.1 200 OK\r\ncontent-type: audio/ogg\r\ncontent-length: 4\r\nconnection: close\r\n\r\nOggS".into(),
+        );
+        let client = client_of(&server.base);
+        let copy = |codec, kbps| Some(Conversion { codec, kbps });
+        for wanted in [None, copy(Codec::Opus, 160), copy(Codec::Aac, 224), copy(Codec::Mp3, 64)] {
+            assert_eq!(client.download("s1", wanted).unwrap(), b"OggS", "{wanted:?}");
+        }
+        let asked = server.asked_for();
+        assert_eq!(asked.len(), 4);
+        assert!(asked.iter().all(|line| line.starts_with("GET /rest/stream.view?")), "{asked:?}");
+        // The song's own file, as before there were copies.
+        assert!(asked[0].contains("&id=s1&format=raw ") && !asked[0].contains("maxBitRate"), "{}", asked[0]);
+        assert!(asked[1].contains("&id=s1&format=opus&maxBitRate=160 "), "{}", asked[1]);
+        assert!(asked[2].contains("&id=s1&format=aac&maxBitRate=224 "), "{}", asked[2]);
+        assert!(asked[3].contains("&id=s1&format=mp3&maxBitRate=64 "), "{}", asked[3]);
     }
 
     fn client_of(base: &str) -> Client {
