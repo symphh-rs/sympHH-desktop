@@ -821,17 +821,45 @@ pub fn sniff(head: &[u8]) -> Option<Codec> {
     }
 }
 
-/// Take out of an MP3 its first frame, when that frame holds only a Xing or
-/// Info tag that says the song has no frames. Returns whether it did.
+/// The length in bytes of the MPEG audio frame (Layer III, which is MP3)
+/// that begins with this header, and of the side information that follows
+/// the header inside it. `None` for anything that is not such a header.
+fn mp3_frame(header: [u8; 4]) -> Option<(usize, usize)> {
+    let [sync, second, third, fourth] = header;
+    // Eleven bits set, then the version, and Layer III.
+    if sync != 0xFF || second & 0xE0 != 0xE0 || second & 0x06 != 0x02 {
+        return None;
+    }
+    // MPEG-1, or the half-rate MPEG-2 and 2.5, whose frames hold half as much.
+    let mono = fourth >> 6 == 3;
+    let (kbps, rates, side_info, by_rate): (&[u32; 15], [u32; 3], usize, u32) = match second >> 3 & 3 {
+        3 => (&[0, 32, 40, 48, 56, 64, 80, 96, 112, 128, 160, 192, 224, 256, 320], [44_100, 48_000, 32_000], if mono { 17 } else { 32 }, 144_000),
+        2 => (&[0, 8, 16, 24, 32, 40, 48, 56, 64, 80, 96, 112, 128, 144, 160], [22_050, 24_000, 16_000], if mono { 9 } else { 17 }, 72_000),
+        0 => (&[0, 8, 16, 24, 32, 40, 48, 56, 64, 80, 96, 112, 128, 144, 160], [11_025, 12_000, 8_000], if mono { 9 } else { 17 }, 72_000),
+        _ => return None,
+    };
+    let kbps = *kbps.get((third >> 4) as usize).filter(|kbps| **kbps > 0)?;
+    let rate = *rates.get((third >> 2 & 3) as usize)?;
+    Some(((by_rate * kbps / rate + (third >> 1 & 1) as u32) as usize, side_info))
+}
+
+/// Put right the tag at the start of an MP3 that says the song has no
+/// frames. Returns whether there was one.
 ///
-/// The tag is where an encoder notes, once it is done, how many frames it
-/// wrote. A server that sends an MP3 while still converting it (Jellyfin
-/// does) sends the tag as it was written at the start, the count still 0.
-/// Symphonia 0.5 takes the count at its word and subtracts the encoder's
-/// delay from it: a crash in a debug build, a song of 2^64 frames in a
-/// release one. Without the tag it works the length out from the size, as it
-/// does for an MP3 that never had one.
-fn drop_empty_mp3_tag(bytes: &mut Vec<u8>) -> bool {
+/// The tag (named Xing or Info, in a first frame of its own) is where an
+/// encoder notes, once it is done, how many frames and bytes it wrote. A
+/// server that sends an MP3 while still converting it (Jellyfin does) sends
+/// the tag as it was written at the start, both counts still 0. Symphonia
+/// 0.5 takes the count at its word and subtracts the encoder's delay from
+/// it: a crash in a debug build, a song of 2^64 frames in a release one.
+///
+/// The whole song is here, so its frames are counted and the counts written
+/// in, as the encoder would have done; the length is then exact, also for
+/// frames of varying size. Where the frames cannot be counted to the end
+/// (the copy stops inside one), the frame with the tag is taken out
+/// instead, and Symphonia works the length out from the size, as it does
+/// for an MP3 that never had a tag.
+fn mend_mp3_tag(bytes: &mut Vec<u8>) -> bool {
     // An ID3v2 tag may come first; its length is in four bytes of seven bits.
     let start = match bytes.get(..10) {
         Some(id3) if id3.starts_with(b"ID3") => {
@@ -840,33 +868,36 @@ fn drop_empty_mp3_tag(bytes: &mut Vec<u8>) -> bool {
         }
         _ => 0,
     };
-    let Some(&[sync, second, third, fourth]) = bytes.get(start..start + 4) else { return false };
-    // Eleven bits set, then the version, and Layer III.
-    if sync != 0xFF || second & 0xE0 != 0xE0 || second & 0x06 != 0x02 {
+    let header = |at: usize| bytes.get(at..at + 4).and_then(|four| mp3_frame(four.try_into().ok()?));
+    let Some((frame, side_info)) = header(start) else { return false };
+    // The tag follows the frame's header and side information, where
+    // Symphonia looks for it, and lies inside the frame.
+    let tag = start + 4 + side_info;
+    if tag + 16 > start + frame || start + frame > bytes.len() {
         return false;
     }
-    // MPEG-1, or the half-rate MPEG-2 and 2.5, whose frames hold half as much.
-    let (version, mono) = (second >> 3 & 3, fourth >> 6 == 3);
-    let (kbps, rates, side_info, samples_by_8): (&[u32; 15], [u32; 3], usize, u32) = match version {
-        3 => (&[0, 32, 40, 48, 56, 64, 80, 96, 112, 128, 160, 192, 224, 256, 320], [44_100, 48_000, 32_000], if mono { 17 } else { 32 }, 144),
-        2 => (&[0, 8, 16, 24, 32, 40, 48, 56, 64, 80, 96, 112, 128, 144, 160], [22_050, 24_000, 16_000], if mono { 9 } else { 17 }, 72),
-        0 => (&[0, 8, 16, 24, 32, 40, 48, 56, 64, 80, 96, 112, 128, 144, 160], [11_025, 12_000, 8_000], if mono { 9 } else { 17 }, 72),
-        _ => return false,
-    };
-    let (Some(&kbps), Some(&rate)) = (kbps.get((third >> 4) as usize), rates.get((third >> 2 & 3) as usize)) else { return false };
-    if kbps == 0 {
+    let named = &bytes[tag..tag + 4] == b"Xing" || &bytes[tag..tag + 4] == b"Info";
+    // The lowest flag says a count of frames follows; the next, one of bytes.
+    let flags = bytes[tag + 7];
+    if !named || flags & 1 == 0 || bytes[tag + 8..tag + 12] != [0; 4] {
         return false;
     }
-    let frame = (samples_by_8 * 1000 * kbps / rate + (third >> 1 & 1) as u32) as usize;
-    // The tag follows the frame's header, a checksum if it has one, and its side information.
-    let tag = start + 4 + if second & 1 == 0 { 2 } else { 0 } + side_info;
-    let Some(&[a, b, c, d, _, _, _, flags, f0, f1, f2, f3]) = bytes.get(tag..tag + 12) else { return false };
-    let named = [a, b, c, d] == *b"Xing" || [a, b, c, d] == *b"Info";
-    // The count is there (the lowest flag), and is nothing.
-    if !named || flags & 1 == 0 || [f0, f1, f2, f3] != [0; 4] || start + frame > bytes.len() {
-        return false;
+    // The frames of sound: those after the one that holds the tag.
+    let (mut at, mut frames) = (start + frame, 0u32);
+    while let Some((next, _)) = header(at).filter(|(next, _)| at + next <= bytes.len()) {
+        at += next;
+        frames += 1;
     }
-    bytes.drain(start..start + frame);
+    // Counted to the end of the song, or to an ID3v1 tag after it.
+    if frames > 0 && (at == bytes.len() || bytes[at..].starts_with(b"TAG")) {
+        let all = (bytes.len() - start) as u32;
+        bytes[tag + 8..tag + 12].copy_from_slice(&frames.to_be_bytes());
+        if flags & 2 != 0 {
+            bytes[tag + 12..tag + 16].copy_from_slice(&all.to_be_bytes());
+        }
+    } else {
+        bytes.drain(start..start + frame);
+    }
     true
 }
 
@@ -964,9 +995,9 @@ fn song_with(
             }
         },
     };
-    // An MP3 sent while it was still being converted is mended before it is
-    // played or kept.
-    drop_empty_mp3_tag(&mut bytes);
+    // An MP3 sent while it was still being converted has its tag put right
+    // before it is played or kept.
+    mend_mp3_tag(&mut bytes);
     let codec = sniff(&bytes);
     // A server with no converter for the format sends the song's own file,
     // or a copy in a format it does have one for.
@@ -1461,52 +1492,74 @@ mod tests {
         }
     }
 
+    /// Two MP3s of a second each, as ffmpeg leaves them when it is done: mono
+    /// at a constant bitrate with an "Info" tag, and stereo with frames of
+    /// every size (quiet, then loud) and a "Xing" tag.
+    const MP3: &[u8] = include_bytes!("../testdata/mp3-info.mp3");
+    const MP3_VARYING: &[u8] = include_bytes!("../testdata/mp3-vbr.mp3");
+
     /// An MP3 as a server sends it while it is still converting (Jellyfin
-    /// does): the tag in its first frame was written before the song was, and
-    /// says it has no frames. The test song has a tag that says 43.
-    fn mp3_sent_early() -> Vec<u8> {
-        let mut early = include_bytes!("../testdata/mp3-info.mp3").to_vec();
-        let tag = early.windows(4).position(|four| four == b"Info").unwrap();
+    /// does): the tag in its first frame was written before the song was,
+    /// and its counts of frames and of bytes are still nothing.
+    fn sent_early(whole: &[u8]) -> Vec<u8> {
+        let mut early = whole.to_vec();
+        let tag = early.windows(4).position(|four| four == b"Info" || four == b"Xing").unwrap();
         early[tag + 8..tag + 16].fill(0);
         early
     }
 
+    fn mp3_sent_early() -> Vec<u8> {
+        sent_early(MP3)
+    }
+
     #[test]
-    fn an_mp3_tag_written_before_its_song_is_taken_out() {
-        let whole = include_bytes!("../testdata/mp3-info.mp3").to_vec();
-        // Written to its end, the tag is true and stays.
-        let mut kept = whole.clone();
-        assert!(!drop_empty_mp3_tag(&mut kept));
-        assert!(kept == whole);
-        // Sent early, the frame that holds it goes: 192 bytes at 64 kbps and 48 kHz.
-        let early = mp3_sent_early();
-        let mut mended = early.clone();
-        assert!(drop_empty_mp3_tag(&mut mended));
-        assert_eq!(mended.len(), early.len() - 192);
-        assert!(!mended.windows(4).any(|four| four == b"Info" || four == b"Xing"));
-        // What was before the frame and after it is as it was, and it is an MP3 still.
-        assert!(mended[..68] == early[..68] && mended[68..] == early[68 + 192..]);
-        assert_eq!(sniff(&mended[..64]), Some(Codec::Mp3));
-        // It plays, and says how long it is: a second, worked out from its size.
-        let says = crate::player::Audio::from_bytes(mended.clone()).unwrap().total().expect("a length");
-        assert!(says.abs_diff(std::time::Duration::from_secs(1)) < std::time::Duration::from_millis(100), "{says:?}");
-        // Once is enough, and nothing else is touched.
-        assert!(!drop_empty_mp3_tag(&mut mended));
+    fn an_mp3_tag_written_before_its_song_is_filled_in() {
+        let says = |bytes: &[u8]| crate::player::Audio::from_bytes(bytes.to_vec()).unwrap().total();
+        for (name, whole) in [("constant", MP3), ("varying", MP3_VARYING)] {
+            // Written to its end, the tag is true and stays.
+            let mut kept = whole.to_vec();
+            assert!(!mend_mp3_tag(&mut kept), "{name}");
+            assert!(kept == whole, "{name}");
+            // Sent early, it is given the count of the frames that are there
+            // and of the bytes: what the encoder would have written at the end.
+            let mut mended = sent_early(whole);
+            assert!(mend_mp3_tag(&mut mended), "{name}");
+            assert!(mended == whole, "{name}: as the encoder leaves it when it is done");
+            // So it says how long it is, to the frame, also where the frames are of every size.
+            let length = says(&mended).expect("a length");
+            assert!(length.abs_diff(std::time::Duration::from_secs(1)) < std::time::Duration::from_millis(100), "{name}: {length:?}");
+            // Once is enough.
+            assert!(!mend_mp3_tag(&mut mended), "{name}");
+        }
+        // Where the frames cannot be counted to the end (the copy stops inside
+        // one, half-way through the song here), the frame that holds the tag
+        // is taken out, 192 bytes of it, and the length is then worked out
+        // from the size: about half a second.
+        let mut cut = sent_early(MP3);
+        cut.truncate(cut.len() / 2 + 7);
+        let before = cut.clone();
+        assert!(mend_mp3_tag(&mut cut));
+        assert_eq!(cut.len(), before.len() - 192);
+        assert!(cut[..68] == before[..68] && cut[68..] == before[68 + 192..]);
+        assert!(!cut.windows(4).any(|four| four == b"Info") && sniff(&cut[..64]) == Some(Codec::Mp3));
+        let length = says(&cut).expect("a length");
+        assert!(length.abs_diff(std::time::Duration::from_millis(500)) < std::time::Duration::from_millis(100), "{length:?}");
+        // Nothing else is touched.
         for other in [OPUS.to_vec(), OWN.to_vec(), b"ID3".to_vec(), b"ID3\x03\0\0\x7f\x7f\x7f\x7f".to_vec(), vec![0xFF, 0xFB], Vec::new()] {
             let mut same = other.clone();
-            assert!(!drop_empty_mp3_tag(&mut same) && same == other);
+            assert!(!mend_mp3_tag(&mut same) && same == other);
         }
         // Without the ID3 tag before it, too.
-        let mut bare = early[68..].to_vec();
-        assert!(drop_empty_mp3_tag(&mut bare));
-        assert!(bare == early[68 + 192..]);
+        let mut bare = sent_early(MP3)[68..].to_vec();
+        assert!(mend_mp3_tag(&mut bare));
+        assert!(bare == MP3[68..]);
     }
 
     #[test]
     fn an_mp3_sent_early_is_kept_mended() {
         let mp3 = Some(Conversion { codec: Codec::Mp3, kbps: 64 });
         let mut mended = mp3_sent_early();
-        drop_empty_mp3_tag(&mut mended);
+        mend_mp3_tag(&mut mended);
         let got = song_with(&|_| Ok(mp3_sent_early()), None, KEY, mp3, FLAC).unwrap();
         assert!(matches!(&got.song, Song::Memory(bytes) if *bytes == mended));
         assert_eq!(got.arrived, Arrived { codec: Some(Codec::Mp3), bytes: mended.len() as u64, converted: true, fell_back: false });
