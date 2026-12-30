@@ -43,6 +43,49 @@ pub enum PlayReport {
     Stopped { at: u32 },
 }
 
+/// A kind of audio a song can be in, as far as fetching and showing it go.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Codec {
+    Opus,
+    Vorbis,
+    Flac,
+    Mp3,
+    Aac,
+    Wav,
+}
+
+impl Codec {
+    /// As it is shown: "Opus", "FLAC".
+    pub fn name(self) -> &'static str {
+        match self {
+            Codec::Opus => "Opus",
+            Codec::Vorbis => "Vorbis",
+            Codec::Flac => "FLAC",
+            Codec::Mp3 => "MP3",
+            Codec::Aac => "AAC",
+            Codec::Wav => "WAV",
+        }
+    }
+}
+
+/// A smaller copy of a song to ask its server for: Opus, AAC or MP3 at a
+/// bitrate in kbps.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct Conversion {
+    pub codec: Codec,
+    pub kbps: u32,
+}
+
+impl Conversion {
+    /// Whether to ask for this copy of `track`. A song whose own bitrate is at
+    /// or below the copy's is small already and is fetched as it is, whatever
+    /// its format: converting it would cost sound and save nothing. A song of
+    /// unknown bitrate is asked for as a copy.
+    pub fn wanted_for(self, track: &Track) -> bool {
+        track.bitrate.is_none_or(|kbps| kbps > self.kbps)
+    }
+}
+
 /// Check the address and sign-in. Returns the source to save and its secret.
 /// The password is used once here and never stored.
 pub fn connect(kind: ServerKind, id: &str, url: &str, username: &str, password: &str) -> Result<(SourceKind, String)> {
@@ -1113,6 +1156,25 @@ mod tests {
             drop_cached_placeholders([cached.as_path()].into());
             assert!(!cached.exists() && !wants_cover(&cached));
             std::fs::remove_file(cached.with_extension(NO_COVER_MARK)).unwrap();
+        }
+    }
+
+    #[test]
+    fn a_small_song_needs_no_copy() {
+        let copy = Conversion { codec: Codec::Opus, kbps: 160 };
+        let song = |format: &str, kbps: Option<u32>, secs: u32| {
+            let mut track = short_track("small-song-test", serde_json::json!({"Subsonic": "1"}));
+            (track.format, track.bitrate, track.secs) = (Some(format.into()), kbps, secs);
+            track
+        };
+        for format in ["MP3", "FLAC", "OPUS"] {
+            assert!(!copy.wanted_for(&song(format, Some(128), 200)), "{format} at 128");
+            assert!(!copy.wanted_for(&song(format, Some(160), 200)), "{format} at 160");
+            assert!(copy.wanted_for(&song(format, Some(161), 200)), "{format} at 161");
+            assert!(copy.wanted_for(&song(format, None, 200)), "{format} of unknown bitrate");
+            // A song of unknown length is judged the same way.
+            assert!(!copy.wanted_for(&song(format, Some(128), 0)), "{format} at 128, no length");
+            assert!(copy.wanted_for(&song(format, None, 0)), "{format} of unknown bitrate and length");
         }
     }
 
