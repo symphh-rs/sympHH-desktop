@@ -3,31 +3,22 @@
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
 mod app;
-mod artist;
 mod assets;
-mod audio_info;
 mod backdrop;
-mod channels;
-mod config;
 mod covers;
-mod dictionary;
 mod drawing;
-mod history;
-mod home;
-mod library;
-mod limiter;
 mod material;
 mod media;
 mod now_playing;
-mod player;
-mod resample;
-mod romanize;
-mod scrobble;
 mod scroll;
-mod secrets;
-mod sources;
 mod update;
-mod visualizer;
+
+// The engine is a crate of its own. Brought in here, its modules keep the
+// `crate::` paths the rest of the program names them by.
+use symphh_engine::{
+    artist, audio_info, channels, config, dictionary, history, home, library, player, program, resample,
+    romanize, scrobble, secrets, sources, visualizer, words,
+};
 
 use gpui_kit::component::TitleBar;
 use gpui_kit::*;
@@ -67,6 +58,8 @@ fn give_large_blocks_back() {
 }
 
 fn main() {
+    // Before anything else of the engine is used.
+    say_who_is_asking();
     #[cfg(all(target_os = "linux", target_env = "gnu"))]
     give_large_blocks_back();
     // Only Windows has a way to be told, and it reads this once, when the
@@ -122,6 +115,13 @@ fn main() {
         });
 }
 
+/// Tell the engine what program this is and which version of it, for the
+/// servers and sites it asks things of: without this they are told the
+/// engine's own version.
+fn say_who_is_asking() {
+    program::set_client("symphh", env!("CARGO_PKG_VERSION"));
+}
+
 /// Put the chosen interface size where the window will read it, or take
 /// away what is there: a copy started by this one, as after an update,
 /// would otherwise go on drawing at the size this one was started with.
@@ -151,7 +151,7 @@ fn window_size() -> Size<Pixels> {
 #[cfg(test)]
 mod tests {
     // Not everything: GPUI has a `test` attribute of its own.
-    use super::{APP_IDENTITY, INTERFACE_SCALE, say_interface_scale, update};
+    use super::{APP_IDENTITY, INTERFACE_SCALE, program, say_interface_scale, say_who_is_asking, update};
 
     #[test]
     fn full_size_takes_an_earlier_size_out_of_the_environment() {
@@ -160,6 +160,14 @@ mod tests {
         // Set back to 100%, then restarted by the running copy.
         say_interface_scale(None);
         assert!(std::env::var_os(INTERFACE_SCALE).is_none());
+    }
+
+    /// What lyric and cover sites, the dictionary's download and Jellyfin
+    /// are told is asking. No other test of the program's gives this setting.
+    #[test]
+    fn servers_are_told_the_programs_name_and_version() {
+        say_who_is_asking();
+        assert_eq!(program::user_agent(), concat!("symphh/", env!("CARGO_PKG_VERSION")));
     }
 
     /// The installer and the app name the same things in two places.

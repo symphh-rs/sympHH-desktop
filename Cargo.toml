@@ -8,7 +8,6 @@ repository = "https://github.com/symphh-rs/symphh-player"
 
 [dependencies]
 anyhow = "1.0.105"
-dirs = "7.0.0"
 # GPUI Kit = GPUI + gpui-base + gpui-component + Lucide icons, re-exported as one crate.
 # Pinned exactly: gpui-kit 1.1.0 pins GPUI 0.3.0 (github.com/zed-industries/gpui).
 # Cargo.lock pins everything else. Upgrade on purpose: bump this, run
@@ -16,30 +15,22 @@ dirs = "7.0.0"
 gpui-kit = "=1.1.0"
 image = "0.25"
 keepawake = "0.6.1"
-keyring = "4.2.0"
-# Splits Japanese lyrics into words. It reads with a dictionary from a folder
-# (see src/dictionary.rs), memory-mapped, so none is inside the program.
-lindera = { version = "7.4.2", default-features = false, features = ["mmap"] }
-lofty = "0.26.0"
 log = "0.4.35"
 material-colors = { version = "0.5.0", features = ["quantize"] }
-md5 = "0.8.1"
-pinyin = "0.11.0"
 raw-window-handle = "0.6"
-rodio = "0.23.0"
-# Converts songs to the rate of the output (see src/resample.rs).
-rubato = { version = "5.2", default-features = false }
 serde = { version = "1.0.230", features = ["derive"] }
 serde_json = "1.0.157"
 sha2 = "0.11.3"
+# The engine: the sources, the library, lyrics and the sound, with no window.
+# It has its own repository, which the phone app builds on too. `rev` here and
+# under [patch.crates-io] name the same commit: change them together.
+symphh-engine = { git = "https://github.com/symphh-rs/symphh-engine", rev = "f5f3b48ba633047349ad9004d0b8f0102d5bb7eb" }
 souvlaki = { version = "0.9.3", default-features = false, features = ["use_zbus"] }
-unicode-normalization = "0.1"
 ureq = "3.6.0"
-# Unpacks a downloaded dictionary. Deflate only, in Rust, which is all those use.
-zip = { version = "9", default-features = false, features = ["deflate-flate2-zlib-rs"] }
 
 [dev-dependencies]
-# The tests read with the real IPADIC, built into the test program only.
+# Builds the real IPADIC into the test program, and into no other. The engine
+# reads with it there (`romanize::embedded_reader`); no test names the crate.
 lindera = { version = "7.4.2", default-features = false, features = ["mmap", "embed-ipadic"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
@@ -69,9 +60,12 @@ embed-resource = "3.0"
 [patch.crates-io]
 gpui_platform_windows = { path = "vendor/gpui_platform_windows" }
 # Symphonia's AAC decoder with one change: songs with more than two channels
-# are played, their channels in the order FLAC has (see vendor/README.md).
-symphonia-codec-aac = { path = "vendor/symphonia-codec-aac" }
+# are played, their channels in the order FLAC has. The copy is kept in the
+# engine's repository, and a patch counts only in the package being built, so
+# it is named here too, though the engine names it. Without it surround AAC is
+# refused.
+symphonia-codec-aac = { git = "https://github.com/symphh-rs/symphh-engine", rev = "f5f3b48ba633047349ad9004d0b8f0102d5bb7eb" }
 # Symphonia's own crate, which holds its list of decoders, with one change:
-# Opus is on the list (see vendor/README.md). rodio reads that list and no
-# other.
-symphonia = { path = "vendor/symphonia" }
+# Opus is on the list. rodio reads that list and no other. Kept in the engine's
+# repository and named here for the same reason: without it Opus is not played.
+symphonia = { git = "https://github.com/symphh-rs/symphh-engine", rev = "f5f3b48ba633047349ad9004d0b8f0102d5bb7eb" }
