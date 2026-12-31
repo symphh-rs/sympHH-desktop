@@ -1,6 +1,9 @@
 //! The main window: title bar with search, navigation rail, library pages,
 //! sources management and the now-playing bar.
 
+mod equaliser;
+mod headphones;
+
 use std::collections::{HashMap, HashSet};
 use std::ops::Range;
 use std::cell::Cell;
@@ -37,7 +40,10 @@ use crate::library::{
     Library, LyricLine, LyricsTiming, Locator, SourceArtist, Track, TrackKey, current_lyric, format_time, hue_of, lyric_move,
     parse_lyrics, until_next_lyric,
 };
+use crate::equal;
 use crate::media::{self, Media};
+use crate::outputs::{self, Heard};
+use crate::own::{self, Own};
 use crate::material::{self, DISPLAY_FONT, Material as _, Palette, art};
 use crate::player::{Audio, EQ_BANDS, EQ_PRESETS, EQ_RANGE, Player};
 use crate::channels::MixLevel;
@@ -107,7 +113,8 @@ macro_rules! sec {
 }
 
 /// The tabs of the Settings page, in their order.
-const SETTINGS_TABS: [&str; 7] = ["Appearance", "Home", "Playback", "Lyrics", "Library", "Shortcuts", "About"];
+const SETTINGS_TABS: [&str; 8] =
+    ["Appearance", "Home", "Playback", "Equaliser", "Lyrics", "Library", "Shortcuts", "About"];
 
 /// The choices of the sleep timer. `Shell::set_sleep` knows them by their place.
 const SLEEP_CHOICES: [&str; 5] = ["Off", "15 min", "30 min", "60 min", "End of track"];
@@ -155,12 +162,13 @@ struct Credit {
     picture: Option<&'static str>,
 }
 
-const ABOUT_SERVICES: [Credit; 6] = [
+const ABOUT_SERVICES: [Credit; 7] = [
     Credit { role: "Lyrics", name: "LRCLIB", what: "Lyrics, timed and plain, from a free and open database kept up by its community.", url: "https://lrclib.net", icon: Lucide::MicVocal, picture: Some("credits/lrclib.png") },
     Credit { role: "Original titles", name: "Apple Music catalogue", what: "Original titles of songs known by a translated one, to find their lyrics.", url: "https://music.apple.com", icon: Lucide::Apple, picture: Some("credits/apple-music.png") },
     Credit { role: "Which release", name: "MusicBrainz", what: "The open music encyclopedia, used to find which release an album is.", url: "https://musicbrainz.org", icon: Lucide::Brain, picture: Some("credits/musicbrainz.png") },
     Credit { role: "Album covers", name: "Cover Art Archive", what: "Album covers, a joint project of MusicBrainz and the Internet Archive.", url: "https://coverartarchive.org", icon: Lucide::Images, picture: None },
     Credit { role: "Translation", name: "MyMemory", what: "Machine translation of lyrics, within its free daily allowance.", url: "https://mymemory.translated.net", icon: Lucide::Languages, picture: Some("credits/mymemory.png") },
+    Credit { role: "Headphone profiles", name: "AutoEq", what: "Equaliser profiles for thousands of measured headphones, by Jaakko Pasanen.", url: "https://github.com/jaakkopasanen/AutoEq", icon: Lucide::Headphones, picture: None },
     Credit { role: "Code, builds, updates", name: "GitHub", what: "Hosts the source code, builds the releases and serves the updates.", url: "https://github.com/symphh-rs/symphh-player", icon: Lucide::Github, picture: Some("credits/github.png") },
 ];
 
@@ -1139,7 +1147,7 @@ pub struct Shell {
     /// Whether the Audio info panel is open, over the now-playing page.
     audio_info_open: bool,
     /// The Playback settings before they were reset, while Undo is on offer.
-    playback_undo: Option<Playback>,
+    playback_undo: Option<(Playback, Own)>,
     lyric_delay_slider: Entity<SliderState>,
     lyric_speed_slider: Entity<SliderState>,
     /// The Ctrl+/ shortcuts overlay is open.
@@ -1265,6 +1273,13 @@ pub struct Shell {
     /// Sliders of the Playback settings.
     eq_sliders: Vec<Entity<SliderState>>,
     preamp_slider: Entity<SliderState>,
+    equaliser: equaliser::Equaliser,
+    /// Settings that only the desktop app has.
+    own: Own,
+    /// Tells when the sound goes to another output.
+    outputs: std::sync::mpsc::Receiver<Heard>,
+    /// How much later the lyrics of every song come.
+    every_lyric_slider: Entity<SliderState>,
     levelling_preamp_slider: Entity<SliderState>,
     unlevelled_slider: Entity<SliderState>,
     cutoff_slider: Entity<SliderState>,
@@ -1302,9 +1317,18 @@ impl Shell {
                 cx.new(|_| SliderState::new().min(-EQ_RANGE).max(EQ_RANGE).step(0.5).default_value(gain))
             })
             .collect();
-        let preamp_slider = cx.new(|_| {
-            SliderState::new().min(-EQ_RANGE).max(EQ_RANGE).step(0.5).default_value(playback.effects.preamp)
+        let preamp_slider = equaliser::Equaliser::preamp_slider(playback.effects.preamp, cx);
+        let own = Own::load();
+        let every_lyric_slider = cx.new(|_| {
+            SliderState::new().min(-own::DELAY_MOST).max(own::DELAY_MOST).step(0.1).default_value(own.lyrics_delay)
         });
+        let outputs = {
+            let (tell, outputs) = std::sync::mpsc::channel();
+            outputs::watch(move |heard| {
+                let _ = tell.send(heard);
+            });
+            outputs
+        };
         let level_slider = |db: f32, cx: &mut Context<Self>| {
             let most = Playback::LEVEL_MOST;
             cx.new(|_| SliderState::new().min(-most).max(most).step(0.5).default_value(db))
@@ -1578,6 +1602,10 @@ impl Shell {
             sleep_choice: 0,
             eq_sliders,
             preamp_slider,
+            equaliser: equaliser::Equaliser::new(window, cx),
+            own,
+            outputs,
+            every_lyric_slider,
             levelling_preamp_slider,
             unlevelled_slider,
             cutoff_slider,
@@ -1600,6 +1628,7 @@ impl Shell {
             player.set_speed(this.settings.playback.speed);
         }
         this.watch_playback_sliders(cx);
+        this.watch_equaliser(window, cx);
         this.restore_session(window, cx);
         for source in this.enabled_sources().cloned().collect::<Vec<_>>() {
             this.sync(source, cx);
@@ -1633,6 +1662,9 @@ impl Shell {
                 cx.background_executor().timer(Duration::from_millis(100)).await;
                 let alive = this.update_in(cx, |this, window, cx| {
                     this.handle_media_commands(window, cx);
+                    while let Ok(heard) = this.outputs.try_recv() {
+                        this.output_heard(heard, window, cx);
+                    }
                     this.transitions(window, cx);
                 });
                 if alive.is_err() {
@@ -2479,6 +2511,16 @@ impl Shell {
         }
     }
 
+    /// Have the lyrics of every song come so many seconds later.
+    fn delay_all_lyrics(&mut self, delay: f32, save: bool, cx: &mut Context<Self>) {
+        self.own.lyrics_delay = delay;
+        if save {
+            self.save_own();
+        }
+        self.lyric_line = None;
+        cx.notify();
+    }
+
     /// A press on one of the dialog's buttons: so much later, so much faster.
     fn nudge_lyrics(&mut self, delay: f32, speed: f32, window: &mut Window, cx: &mut Context<Self>) {
         let now = self.lyric_timing;
@@ -2831,7 +2873,13 @@ impl Shell {
     /// Where the song is in the lyrics' own time: its position, by the delay
     /// and speed set for the lyrics on screen. What finds the sung line asks this.
     fn lyric_position(&self) -> f32 {
-        self.lyric_timing.in_lyrics(self.exact_position())
+        self.lyric_timing.in_lyrics(self.heard_position())
+    }
+
+    /// The position in the song that is heard now, by the delay that is set
+    /// for the lyrics of every song: Bluetooth plays late.
+    fn heard_position(&self) -> f32 {
+        self.exact_position() - self.own.lyrics_delay
     }
 
     /// How long until the Lyrics panel has something new to show by itself:
@@ -2841,7 +2889,7 @@ impl Shell {
         if self.settings.player_panel != PlayerPanel::Lyrics || !self.playing || self.loading {
             return None;
         }
-        let line = until_next_lyric(lines, self.exact_position(), self.lyric_timing, self.settings.playback.speed)
+        let line = until_next_lyric(lines, self.heard_position(), self.lyric_timing, self.settings.playback.speed)
             .map(Duration::from_secs_f32);
         let hold = self.lyric_hold.map(|until| until.saturating_duration_since(std::time::Instant::now()));
         // The player's position moves in small steps, so don't ask again too soon.
@@ -4056,6 +4104,37 @@ impl Shell {
         (self.settings.playback.repeat == Repeat::All || !auto).then_some(0)
     }
 
+    /// Which queue position follows once this track ends on its own. Where
+    /// that is none, and it is to go on, the library's other songs do.
+    fn what_follows(&mut self) -> Option<usize> {
+        let next = self.pick_next(true);
+        let stops = self.stop_after || self.sleep_after_track || self.queue.is_empty();
+        if next.is_some() || stops || !self.own.goes_on || !self.add_others() {
+            return next;
+        }
+        self.pick_next(true)
+    }
+
+    /// Put songs of the library behind the last of the queue, by chance, and
+    /// ones that are not in it if there are any. False where there are none.
+    fn add_others(&mut self) -> bool {
+        const MANY: usize = 25;
+        let queued: HashSet<TrackKey> = self.queue.iter().map(Track::key).collect();
+        let (known, new): (Vec<usize>, Vec<usize>) =
+            (0..self.library.shown_tracks).partition(|&i| queued.contains(&self.library.tracks[i].key()));
+        let from = if new.is_empty() { known } else { new };
+        let picked = mixed(from, |below| self.random(below));
+        let added = picked.into_iter().take(MANY).map(|i| {
+            let mut track = self.library.tracks[i].clone();
+            track.cover = self.library.cover_of(i).cloned();
+            track
+        });
+        let before = self.queue.len();
+        self.queue.extend(added);
+        self.queue_rev += 1;
+        self.queue.len() > before
+    }
+
     /// Decide what plays after the current track and get it ready. Called
     /// when a track starts and whenever something that affects the answer changes.
     fn plan_next(&mut self, cx: &mut Context<Self>) {
@@ -4063,7 +4142,7 @@ impl Shell {
         if self.gapless_queued {
             return;
         }
-        self.next_up = self.pick_next(true);
+        self.next_up = self.what_follows();
         let Some(track) = self.next_up.and_then(|n| self.queue.get(n)).cloned() else { return };
         if matches!(track.locator, Locator::File(_)) {
             return;
@@ -4191,7 +4270,12 @@ impl Shell {
         let Some(player) = &self.player else { return };
         player.poll();
         if self.sleep_at.is_some_and(|at| std::time::Instant::now() >= at) {
-            self.sleep_at = None;
+            if self.playing && self.own.sleep_finishes {
+                // From here on as if the end of this track had been chosen.
+                self.set_sleep(SLEEP_CHOICES.len() - 1, cx);
+                return;
+            }
+            self.set_sleep(0, cx);
             if self.playing {
                 self.toggle_play(window, cx);
             }
@@ -4244,7 +4328,9 @@ impl Shell {
         // Time left on the clock, which runs faster or slower with the speed.
         let left = (secs - player.position().as_secs_f32()) / playback.speed.max(0.25);
         let crossfade = playback.crossfade;
-        if crossfade > 0. {
+        let next_song = self.queue.get(next);
+        let whole = self.own.albums_whole && self.current().zip(next_song).is_some_and(|(song, next)| follows_on(song, next));
+        if crossfade > 0. && !whole {
             // Not on tracks too short to carry two fades.
             if left <= crossfade && secs > crossfade * 2.5 && self.is_ready(next) {
                 self.track_ended();
@@ -4252,7 +4338,7 @@ impl Shell {
                 self.blend_next = Some(crossfade);
                 self.start_current(window, cx);
             }
-        } else if playback.gapless && !self.gapless_queued && left <= 4. && self.is_ready(next) {
+        } else if (playback.gapless || crossfade > 0.) && !self.gapless_queued && left <= 4. && self.is_ready(next) {
             let gain = self.queue.get(next).map(|t| self.gain_of(t)).unwrap_or(0.);
             match self.ready_audio(next) {
                 Some((Ok(audio), song)) => {
@@ -4368,11 +4454,26 @@ impl Shell {
     }
 
     fn toggle_play(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.toggle_play_with(self.settings.playback.fade_on_pause, window, cx);
+    }
+
+    /// Pause with no fade, which would be heard from the speakers when
+    /// headphones come out. A song that is about to start does not.
+    fn pause_at_once(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.loading {
+            self.stop();
+            self.publish_media();
+            cx.notify();
+        } else if self.playing {
+            self.toggle_play_with(false, window, cx);
+        }
+    }
+
+    fn toggle_play_with(&mut self, fade: bool, window: &mut Window, cx: &mut Context<Self>) {
         if self.loading || self.current().is_none() {
             return;
         }
         let Some(player) = &self.player else { return };
-        let fade = self.settings.playback.fade_on_pause;
         // Whether this pauses the track (true) or takes it up again (false).
         let mut paused = None;
         if self.playing {
@@ -4428,13 +4529,15 @@ impl Shell {
     /// Go to the next track. `auto` is true when the current one just ended.
     fn next(&mut self, auto: bool, window: &mut Window, cx: &mut Context<Self>) {
         // An automatic move uses the plan made when the track started.
-        let target = if auto { self.next_up.take().or_else(|| self.pick_next(true)) } else { self.pick_next(false) };
+        let target = if auto { self.next_up.take().or_else(|| self.what_follows()) } else { self.pick_next(false) };
         let Some(target) = target else {
             if !self.queue.is_empty() {
                 // End of the queue, or asked to stop here: stay on this track.
                 self.stop();
                 self.stop_after = false;
-                self.sleep_after_track = false;
+                if std::mem::take(&mut self.sleep_after_track) {
+                    self.sleep_choice = 0;
+                }
                 self.publish_media();
                 cx.notify();
             }
@@ -4457,7 +4560,10 @@ impl Shell {
         for (band, slider) in self.eq_sliders.iter().enumerate() {
             watching.push(cx.subscribe(slider, move |this, _, event: &SliderEvent, cx| {
                 let (gain, released) = value(event);
-                this.settings.playback.effects.eq[band] = gain;
+                let effects = &mut this.settings.playback.effects;
+                // Whoever moves a band wants to hear it.
+                effects.eq_on |= effects.eq[band] != gain;
+                effects.eq[band] = gain;
                 this.playback_changed(released, cx);
             }));
         }
@@ -4534,6 +4640,10 @@ impl Shell {
             let (speed, released) = value(event);
             this.time_lyrics(LyricsTiming { speed, ..this.lyric_timing }, released, cx);
         }));
+        watching.push(cx.subscribe(&self.every_lyric_slider, |this, _, event: &SliderEvent, cx| {
+            let (delay, released) = value(event);
+            this.delay_all_lyrics(delay, released, cx);
+        }));
         self._subscriptions.extend(watching);
     }
 
@@ -4551,20 +4661,26 @@ impl Shell {
         }
         if save {
             self.save_settings();
+            self.note_output();
         }
         cx.notify();
     }
 
-    /// Put every Playback setting back to how it came or, right after that,
-    /// back to how it was.
+    /// Put every setting of the Playback tab back to how it came or, right
+    /// after that, back to how it was. The equaliser has a tab of its own.
     fn reset_playback(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let (now, undo) = self.settings.playback.reset(self.playback_undo.take());
-        self.settings.playback = now;
+        let before = (self.settings.playback.clone(), self.own.clone());
+        let (now, undo) = match self.playback_undo.take() {
+            Some(kept) => (kept, None),
+            None => (Default::default(), Some(before.clone())),
+        };
+        self.settings.playback = equal::with_equaliser_of(now.0, &before.0);
+        self.own = before.1.with_playback_of(&now.1);
+        self.save_own();
         // The sliders keep their own place and say nothing when moved from here.
         let playback = &self.settings.playback;
         let cutoff = playback.effects.resampling.cutoff.map_or(CUTOFF_RESTING, |cutoff| cutoff * 100.);
         let singles = [
-            (&self.preamp_slider, playback.effects.preamp),
             (&self.levelling_preamp_slider, playback.levelling_preamp),
             (&self.unlevelled_slider, playback.unlevelled_gain),
             (&self.cutoff_slider, cutoff),
@@ -4572,23 +4688,13 @@ impl Shell {
             (&self.crossfade_slider, playback.crossfade),
             (&self.speed_slider, playback.speed),
         ];
-        let bands = self.eq_sliders.iter().zip(playback.effects.eq);
-        for (slider, value) in bands.chain(singles) {
+        for (slider, value) in singles {
             slider.update(cx, |slider, cx| slider.set_value(value, window, cx));
         }
         self.cutoff_dragged = None;
         self.playback_changed(true, cx);
         self.playback_undo = undo;
         self.plan_next(cx);
-    }
-
-    /// Set every equaliser band at once (a preset, or a reset).
-    fn set_eq(&mut self, gains: [f32; 10], window: &mut Window, cx: &mut Context<Self>) {
-        self.settings.playback.effects.eq = gains;
-        for (slider, gain) in self.eq_sliders.iter().zip(gains) {
-            slider.update(cx, |slider, cx| slider.set_value(gain, window, cx));
-        }
-        self.playback_changed(true, cx);
     }
 
     /// The sleep timer: off, a number of minutes, or the end of this track.
@@ -4617,51 +4723,15 @@ impl Shell {
                 this.plan_next(cx);
             }))
         };
-
-        // ---- Equaliser
-        let preset = EQ_PRESETS.iter().position(|(_, gains)| *gains == effects.eq);
-        let presets = h_flex().gap_2().flex_wrap().children(EQ_PRESETS.iter().enumerate().map(|(n, (name, gains))| {
-            let gains = *gains;
-            filter_chip(("eq-preset", n), name.to_string(), preset == Some(n), p)
-                .on_click(cx.listener(move |this, _, window, cx| this.set_eq(gains, window, cx)))
-        }));
-        let bands = h_flex().gap_2().justify_between().children(EQ_BANDS.iter().enumerate().map(|(n, hz)| {
-            let label = if *hz >= 1000. { format!("{}k", hz / 1000.) } else { format!("{hz}") };
-            v_flex()
-                .flex_1()
-                .items_center()
-                .gap_2()
-                .child(div().text_xs().text_color(p.on_surface_variant).child(format!("{:+.0}", effects.eq[n])))
-                .child(
-                    div().h(px(160.)).child(
-                        Slider::new(&self.eq_sliders[n])
-                            .vertical()
-                            .accessibility_label(format!("{label} hertz"))
-                            .disabled(!effects.eq_on),
-                    ),
-                )
-                .child(div().text_xs().child(label))
-        }));
-        let equaliser = card("Equaliser")
-            .child(setting_row(
-                "Equaliser",
-                "Shape the sound across ten bands. The pre-amp works whether this is on or off.",
-                toggle("eq-on", effects.eq_on, |this, on| this.settings.playback.effects.eq_on = on, cx),
-                p,
-            )
-            .below(presets)
-            .below(bands)
-            .also(&EQ_PRESETS.map(|(name, _)| name).join(" ")))
-            .child(setting_row(
-                "Pre-amp",
-                "Overall level before the equaliser. Lower it if boosted bands distort.",
-                h_flex()
-                    .gap_3()
-                    .items_center()
-                    .child(div().w(px(72.)).text_sm().text_right().child(signed(effects.preamp)))
-                    .child(div().w(px(220.)).child(Slider::new(&self.preamp_slider).accessibility_label("Pre-amp"))),
-                p,
-            ));
+        let own_toggle = |id: &'static str, on: bool, set: fn(&mut Own, bool), cx: &mut Context<Self>| {
+            Switch::new(id).checked(on).on_click(cx.listener(move |this, on: &bool, _, cx| {
+                set(&mut this.own, *on);
+                this.playback_undo = None;
+                this.save_own();
+                this.plan_next(cx);
+                cx.notify();
+            }))
+        };
 
         // ---- Volume levelling
         let level_row = |label: &'static str, detail: &'static str, db: f32, slider: &Entity<SliderState>| {
@@ -4845,7 +4915,17 @@ impl Shell {
                 "Play both channels as one, for a single speaker or one earbud.",
                 toggle("mono", effects.mono, |this, on| this.settings.playback.effects.mono = on, cx),
                 p,
-            ));
+            ))
+            // Only where it is known which output is used.
+            .children(self.equaliser.place.as_ref().map(|_| {
+                setting_row(
+                    "Pause when headphones come out",
+                    "So that music does not carry on through the speakers.",
+                    own_toggle("unplug-pauses", self.own.unplug_pauses, |own, on| own.unplug_pauses = on, cx),
+                    p,
+                )
+                .also("unplug bluetooth disconnect")
+            }));
 
         // ---- Between tracks
         let transitions = card("Between tracks")
@@ -4867,6 +4947,12 @@ impl Shell {
                 "Crossfade when skipping",
                 "Also blend when you skip or pick another track by hand.",
                 toggle("crossfade-skip", playback.crossfade_on_skip, |this, on| this.settings.playback.crossfade_on_skip = on, cx),
+                p,
+            ))
+            .child(setting_row(
+                "Keep albums whole",
+                "With crossfade on, songs that follow each other on an album are joined and not blended.",
+                own_toggle("albums-whole", self.own.albums_whole, |own, on| own.albums_whole = on, cx),
                 p,
             ))
             .child(setting_row(
@@ -4909,6 +4995,13 @@ impl Shell {
                 p,
             ))
             .child(setting_row(
+                "Go on when the queue ends",
+                "Play other songs from your library instead of stopping.",
+                own_toggle("goes-on", self.own.goes_on, |own, on| own.goes_on = on, cx),
+                p,
+            )
+            .also("autoplay endless radio"))
+            .child(setting_row(
                 "Stop after this track",
                 "Finish the current track, then stop. Switches itself off afterwards.",
                 Switch::new("stop-after").checked(self.stop_after).on_click(cx.listener(|this, on: &bool, _, cx| {
@@ -4942,6 +5035,12 @@ impl Shell {
             )
             .also(&SLEEP_CHOICES.join(" ")))
             .child(setting_row(
+                "Finish the song first",
+                "When the sleep timer runs out, let the playing song end before pausing.",
+                own_toggle("sleep-finishes", self.own.sleep_finishes, |own, on| own.sleep_finishes = on, cx),
+                p,
+            ))
+            .child(setting_row(
                 "Arrow keys jump",
                 "How far Left and Right move within a track.",
                 segmented(
@@ -4966,23 +5065,25 @@ impl Shell {
 
         // ---- Reset
         let undo = self.playback_undo.is_some();
+        let untouched = *playback == equal::with_equaliser_of(Playback::default(), playback)
+            && self.own == self.own.with_playback_of(&Own::default());
         let reset = SettingsCard::untitled("Playback").child(setting_row(
             "Reset playback settings",
             if undo {
-                "Everything under Playback is back to how it came. Undo brings back what you had."
+                "Everything on this tab is back to how it came. Undo brings back what you had."
             } else {
-                "Puts everything under Playback back to how it came, the equaliser included."
+                "Puts everything on this tab back to how it came. The equaliser stays as it is."
             },
             Button::new("playback-reset")
                 .outline()
                 .rounded(ButtonRounded::Size(px(20.)))
                 .label(if undo { "Undo" } else { "Reset" })
-                .disabled(!undo && *playback == Playback::default())
+                .disabled(!undo && untouched)
                 .on_click(cx.listener(|this, _, window, cx| this.reset_playback(window, cx))),
             p,
         ));
 
-        vec![equaliser, levelling, resampling, surround, sound, transitions, queue, reset]
+        vec![levelling, resampling, surround, sound, transitions, queue, reset]
     }
 
     /// Off, then all, then one.
@@ -5207,6 +5308,9 @@ impl Shell {
         if self.adding.take().is_some() {
             self.focus.focus(window, cx);
             cx.notify();
+            return;
+        }
+        if self.close_finder(window, cx) || (self.on_settings(cx) && self.leave_equaliser_field(window, cx)) {
             return;
         }
         let on_player = self.view == View::Player && self.search.read(cx).value().trim().is_empty();
@@ -6615,7 +6719,7 @@ impl Shell {
                                         d.cursor_pointer().hover(|s| s.bg(p.hover())).on_click(cx.listener(
                                             move |this, _, _, cx| {
                                                 // A hair past where the line is sung, so it is the current one.
-                                                let now = this.exact_position();
+                                                let now = this.heard_position();
                                                 this.lyric_hold = None;
                                                 this.seek_by(this.lyric_timing.in_song(at) + 0.05 - now, cx);
                                             },
@@ -8419,6 +8523,7 @@ impl Shell {
             "Appearance" => vec![self.appearance_settings(p, cx)],
             "Home" => vec![self.home_settings(p, cx)],
             "Playback" => self.playback_settings(p, cx),
+            "Equaliser" => self.equaliser_settings(p, cx),
             "Lyrics" => vec![self.lyrics_settings(p, cx), self.dictionary_settings(p, cx)],
             "Library" => vec![self.library_settings(p, cx)],
             "Shortcuts" => vec![shortcut_settings()],
@@ -8677,6 +8782,34 @@ impl Shell {
                 p,
             ))
             .child(setting_row(
+                "Lyrics delay",
+                "Moves the lines for every song. For Bluetooth headphones, which play late.",
+                h_flex()
+                    .gap_3()
+                    .items_center()
+                    .child(div().w(px(56.)).text_sm().text_right().child(
+                        LyricsTiming { delay: self.own.lyrics_delay, ..Default::default() }.delay_label(),
+                    ))
+                    .child(
+                        div().w(px(220.)).child(
+                            Slider::new(&self.every_lyric_slider).accessibility_label("Lyrics delay for every song"),
+                        ),
+                    )
+                    .child(
+                        Button::new("every-lyric-reset")
+                            .ghost()
+                            .rounded(ButtonRounded::Size(px(20.)))
+                            .label("Reset")
+                            .disabled(self.own.lyrics_delay == 0.)
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.every_lyric_slider.update(cx, |slider, cx| slider.set_value(0., window, cx));
+                                this.delay_all_lyrics(0., true, cx);
+                            })),
+                    ),
+                p,
+            )
+            .also("offset timing sync latency"))
+            .child(setting_row(
                 "Fade at the edges",
                 "Lyrics dissolve at the top and bottom of their panel instead of being cut off.",
                 Switch::new("lyrics-fade")
@@ -8913,6 +9046,7 @@ impl Shell {
             self.focus.focus(window, cx);
         }
         self.settings_search.update(cx, |input, cx| input.set_value("", window, cx));
+        self.leave_equaliser(window, cx);
         if searched {
             self.page_scroll.set_offset(point(px(0.), px(0.)));
         }
@@ -11320,12 +11454,16 @@ impl Render for Shell {
         {
             self.load_lyrics(cx);
         }
+        if self.view == View::Settings {
+            self.show_equaliser(window, cx);
+        }
         // The visualiser covers the whole window, so nothing under it is built.
         let covered = self.visualizer_open;
         let main = (!covered).then(|| self.main_area(immersive, p, cx));
         let title = (!covered).then(|| self.title_bar(p, cx).into_any_element());
         let bar = if covered { None } else { self.sliding_bar(immersive, p, cx) };
         let visualizer = self.visualizer_open.then(|| self.visualizer_view(window, p, cx).into_any_element());
+        let finder = self.equaliser.finder.as_ref().map(|finder| self.finder_dialog(finder, p, cx).into_any_element());
         let picker = self.adding.clone().map(|tracks| self.playlist_picker(&tracks, p, cx).into_any_element());
         let shortcuts = self.show_shortcuts.then(|| self.shortcuts_overlay(p, cx).into_any_element());
         let dictionaries =
@@ -11418,6 +11556,7 @@ impl Render for Shell {
             .children(bar)
             .children(visualizer)
             .children(picker)
+            .children(finder)
             .children(shortcuts)
             .children(dictionaries)
     }
@@ -12525,6 +12664,16 @@ fn thin_out<T>(
 }
 
 /// `items` in a random order. `random` gives a number below the one it gets.
+/// Whether `next` comes right after `song` on the album both are on.
+fn follows_on(song: &Track, next: &Track) -> bool {
+    let of = |track: &Track| (track.source_id.clone(), track.album.clone(), track.album_artist.clone());
+    let number = match song.disc == next.disc {
+        true => next.number == song.number + 1,
+        false => next.disc == song.disc + 1 && next.number <= 1,
+    };
+    number && !song.album.is_empty() && of(song) == of(next)
+}
+
 fn mixed<T>(mut items: Vec<T>, mut random: impl FnMut(usize) -> usize) -> Vec<T> {
     // From the end, swap each with one of those not placed yet, or itself.
     for last in (1..items.len()).rev() {
@@ -12569,11 +12718,24 @@ mod tests {
         lyric_block,
         readings_of,
         ring_turn, ruby_spread, should_fetch,
-        artist_tracks, colour_pieces, drifted, held_tracks, mixed, no_rows_text, seek_redraw, server_playlist_detail, thin_out,
+        artist_tracks, colour_pieces, drifted, follows_on, held_tracks, mixed, no_rows_text, seek_redraw, server_playlist_detail, thin_out,
         unknown_tracks, wanted_pictures, gains_to_set, copy_to_ask, still_wanted,
         SHORTCUTS, Setting, SettingControl as _, SettingsCard, div, segmented, shortcut_settings,
     };
     use crate::sources::{Codec, Conversion};
+
+    #[test]
+    fn only_the_next_song_of_the_same_album_follows_on() {
+        let on = |disc, number, album: &str| Track { disc, number, album: album.into(), ..song("a") };
+        let first = on(1, 3, "Live");
+        assert!(follows_on(&first, &on(1, 4, "Live")));
+        assert!(follows_on(&first, &on(2, 1, "Live")), "from one disc to the next");
+        for other in [on(1, 5, "Live"), on(1, 2, "Live"), on(2, 2, "Live"), on(1, 4, "Studio")] {
+            assert!(!follows_on(&first, &other));
+        }
+        assert!(!follows_on(&on(0, 0, ""), &on(0, 1, "")), "songs with no album are on none together");
+        assert!(!follows_on(&first, &Track { source_id: "other".into(), ..on(1, 4, "Live") }));
+    }
 
     #[test]
     fn the_new_gains_go_to_the_song_that_is_sounding() {
@@ -12589,7 +12751,7 @@ mod tests {
 
     #[test]
     fn every_credit_says_what_for_and_where() {
-        assert_eq!((ABOUT_SERVICES.len(), ABOUT_BUILT_WITH.len(), ABOUT_INSPIRED_BY.len()), (6, 15, 7));
+        assert_eq!((ABOUT_SERVICES.len(), ABOUT_BUILT_WITH.len(), ABOUT_INSPIRED_BY.len()), (7, 15, 7));
         let all: Vec<&Credit> = ABOUT_SERVICES.iter().chain(&ABOUT_BUILT_WITH).chain(&ABOUT_INSPIRED_BY).collect();
         for credit in &all {
             let name = credit.name;
@@ -12626,7 +12788,7 @@ mod tests {
         }
         // Each is told apart by its icon within its act, as far as that goes.
         let icons = |act: &[Credit]| act.iter().map(|credit| format!("{:?}", credit.icon)).collect::<HashSet<_>>().len();
-        assert_eq!((icons(&ABOUT_SERVICES), icons(&ABOUT_BUILT_WITH), icons(&ABOUT_INSPIRED_BY)), (6, 15, 7));
+        assert_eq!((icons(&ABOUT_SERVICES), icons(&ABOUT_BUILT_WITH), icons(&ABOUT_INSPIRED_BY)), (7, 15, 7));
     }
 
     #[test]

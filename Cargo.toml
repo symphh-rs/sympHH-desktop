@@ -37,9 +37,17 @@ lindera = { version = "7.4.2", default-features = false, features = ["mmap", "em
 # Asks the session bus whether a copy of the app is already running under the
 # MPRIS name (see src/media.rs). The version souvlaki uses, so it is built once.
 zbus = "5.15"
+# Says which output the sound goes to, and when headphones come out (see
+# src/outputs.rs). It speaks to PulseAudio, or PipeWire in its place, over their
+# socket, and needs no library of theirs.
+pulseaudio = "0.3.2"
 
 [target.'cfg(windows)'.dependencies]
 windows-registry = "0.6.1"
+
+# The same, asked of the system: the engine plays through this crate too.
+[target.'cfg(any(windows, target_os = "macos"))'.dependencies]
+cpal = "0.18.2"
 
 [build-dependencies]
 # Compiles packaging/windows/symphh.rc. GPUI uses the same one.

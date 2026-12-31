@@ -68,6 +68,8 @@ gpui_kit::assets::icon_assets!(
         FileMusic,
         Info,
         Speaker,
+        FolderOpen,
+        Trash,
     ]
 );
 
