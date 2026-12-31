@@ -795,7 +795,8 @@ enum UpdateState {
     Idle,
     Checking,
     UpToDate,
-    Downloading(String),
+    /// How many bytes have arrived, and how many there are.
+    Downloading { version: String, got: u64, size: u64 },
     /// Downloaded and checked; installed on the next start, or at once on request.
     Ready(String),
     /// There is a newer version, but this copy can't replace itself.
@@ -1700,7 +1701,7 @@ impl Shell {
 
     /// Look for a newer release; download it when this copy can install it.
     fn check_for_update(&mut self, cx: &mut Context<Self>) {
-        if matches!(self.update, UpdateState::Checking | UpdateState::Downloading(_)) {
+        if matches!(self.update, UpdateState::Checking | UpdateState::Downloading { .. }) {
             return;
         }
         self.update = UpdateState::Checking;
@@ -1730,10 +1731,10 @@ impl Shell {
             let installable = offer.installable();
             let state = match (already && installable, installable) {
                 (true, _) => UpdateState::Ready(version.clone()),
-                (false, true) => UpdateState::Downloading(version.clone()),
+                (false, true) => UpdateState::Downloading { version: version.clone(), got: 0, size: offer.size },
                 (false, false) => UpdateState::Available(version.clone()),
             };
-            let downloading = matches!(state, UpdateState::Downloading(_));
+            let downloading = matches!(state, UpdateState::Downloading { .. });
             this.update(cx, |this, cx| {
                 this.update = state;
                 cx.notify();
@@ -1742,7 +1743,30 @@ impl Shell {
             if !downloading {
                 return;
             }
-            let fetched = cx.background_executor().spawn(async move { crate::update::download(&offer) }).await;
+            let arrived = Arc::new(AtomicU64::new(0));
+            let counting = arrived.clone();
+            let fetching = cx.background_executor().spawn(async move { crate::update::download(&offer, &counting) });
+            // Shows how far it is for as long as it lasts.
+            let watching = this.clone();
+            let telling = cx.spawn(async move |cx| {
+                loop {
+                    cx.background_executor().timer(Duration::from_millis(250)).await;
+                    let now = arrived.load(Ordering::Relaxed);
+                    let told = watching.update(cx, |this, cx| {
+                        if let UpdateState::Downloading { got, .. } = &mut this.update
+                            && *got != now
+                        {
+                            *got = now;
+                            cx.notify();
+                        }
+                    });
+                    if told.is_err() {
+                        break;
+                    }
+                }
+            });
+            let fetched = fetching.await;
+            drop(telling);
             this.update(cx, |this, cx| {
                 this.update = match fetched {
                     Ok(()) => UpdateState::Ready(version),
@@ -5898,7 +5922,10 @@ impl Shell {
                     // The padding is on what is inside: on the side itself it
                     // would make it wider than the other, and the search box
                     // would no longer be in the middle.
-                    h_flex().flex_1().justify_end().child(h_flex().gap_2().pr_2().children(match &self.update {
+                    h_flex().flex_1().justify_end().child(h_flex().gap_2().pr_2().items_center().children(match &self.update {
+                        UpdateState::Downloading { version, got, size } => {
+                            Some(update_progress(version, *got, *size, p).into_any_element())
+                        }
                         UpdateState::Ready(version) => Some(
                             Button::new("restart-to-update")
                                 .occlude()
@@ -5906,8 +5933,9 @@ impl Shell {
                                 .small()
                                 .rounded(ButtonRounded::Size(px(16.)))
                                 .label("Restart to update")
-                                .tooltip(format!("sympHH {version} is downloaded"))
-                                .on_click(cx.listener(|this, _, _, cx| this.restart_to_update(cx))),
+                                .tooltip(format!("sympHH {version} is downloaded and will be installed when sympHH next starts"))
+                                .on_click(cx.listener(|this, _, _, cx| this.restart_to_update(cx)))
+                                .into_any_element(),
                         ),
                         UpdateState::Available(version) => Some(
                             Button::new("update-available")
@@ -5917,7 +5945,8 @@ impl Shell {
                                 .rounded(ButtonRounded::Size(px(16.)))
                                 .label(format!("Get {version}"))
                                 .tooltip("Opens the download page")
-                                .on_click(|_, _, cx| cx.open_url(crate::update::RELEASES_PAGE)),
+                                .on_click(|_, _, cx| cx.open_url(crate::update::RELEASES_PAGE))
+                                .into_any_element(),
                         ),
                         _ => None,
                     }).child(
@@ -9035,7 +9064,9 @@ impl Shell {
                     UpdateState::Idle => "Not checked for updates yet.".to_string(),
                     UpdateState::Checking => "Looking for a newer version…".to_string(),
                     UpdateState::UpToDate => "This is the newest version.".to_string(),
-                    UpdateState::Downloading(v) => format!("Downloading {v}…"),
+                    UpdateState::Downloading { version, got, size } => {
+                        format!("Downloading {version}: {}", crate::update::amount(*got, *size))
+                    }
                     UpdateState::Ready(v) => {
                         format!("{v} is downloaded and will be installed when sympHH next starts.")
                     }
@@ -9044,22 +9075,24 @@ impl Shell {
                     ),
                     UpdateState::Failed(why) => format!("Could not update: {why}"),
                 },
-                Button::new("check-updates")
-                    .outline()
-                    .rounded(ButtonRounded::Size(px(20.)))
-                    .label(if matches!(self.update, UpdateState::Ready(_)) {
-                        "Restart to update"
-                    } else {
-                        "Check now"
-                    })
-                    .disabled(matches!(self.update, UpdateState::Checking | UpdateState::Downloading(_)))
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        if matches!(this.update, UpdateState::Ready(_)) {
-                            this.restart_to_update(cx);
-                        } else {
-                            this.check_for_update(cx);
-                        }
-                    })),
+                match &self.update {
+                    UpdateState::Downloading { got, size, .. } => {
+                        progress_line(crate::update::percent(*got, *size), px(160.), p).into_any_element()
+                    }
+                    state => Button::new("check-updates")
+                        .outline()
+                        .rounded(ButtonRounded::Size(px(20.)))
+                        .label(if matches!(state, UpdateState::Ready(_)) { "Restart to update" } else { "Check now" })
+                        .disabled(matches!(state, UpdateState::Checking))
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            if matches!(this.update, UpdateState::Ready(_)) {
+                                this.restart_to_update(cx);
+                            } else {
+                                this.check_for_update(cx);
+                            }
+                        }))
+                        .into_any_element(),
+                },
                 p,
             ))
             .child(setting_row(
@@ -11733,6 +11766,33 @@ fn search_box(input: &Entity<InputState>, width: Pixels, p: Palette) -> Div {
             .cleanable(true)
             .prefix(Icon::new(IconName::Search).small().text_color(p.on_surface_variant)),
     )
+}
+
+/// How much of something has arrived: a line that fills, and the percentage.
+fn progress_line(percent: u8, width: Pixels, p: Palette) -> Div {
+    let filled = div().h_full().w(relative(f32::from(percent) / 100.)).rounded_full().bg(p.primary);
+    h_flex()
+        .gap_2()
+        .child(div().flex_none().w(width).h(px(4.)).rounded_full().overflow_hidden().bg(p.secondary_container).child(filled))
+        .child(div().min_w(px(32.)).text_xs().text_right().text_color(p.on_surface_variant).child(format!("{percent} %")))
+}
+
+/// How far the download of an update is, in the title bar.
+fn update_progress(version: &str, got: u64, size: u64, p: Palette) -> impl IntoElement + use<> {
+    let says = SharedString::from(format!("Downloading sympHH {version}: {}", crate::update::amount(got, size)));
+    h_flex()
+        .id("update-progress")
+        .role(Role::ProgressIndicator)
+        .aria_label(says.clone())
+        .occlude()
+        .h(px(32.))
+        .px_3()
+        .gap_2()
+        .rounded_full()
+        .bg(p.surface_container_high)
+        .child(Icon::new(Lucide::Download).with_size(px(14.)).text_color(p.on_surface_variant))
+        .child(progress_line(crate::update::percent(got, size), px(56.), p))
+        .tooltip(move |window, cx| gpui_kit::component::tooltip::Tooltip::new(says.clone()).build(window, cx))
 }
 
 /// How round the corners of the page's panel are.

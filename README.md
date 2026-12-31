@@ -143,10 +143,11 @@ to the next numbered version.
 ### Updates
 
 An installed copy updates itself. When it starts it asks GitHub for the
-newest release, downloads the new program file in the background, checks it
-against the release's SHA-256 list, and swaps it in the next time sympHH
-starts — or right away if you press **Restart to update**. Turn this off
-under **Settings → Library → Update automatically**.
+newest release, downloads the new program file in the background (the title
+bar shows how much of it has arrived), checks it against the release's SHA-256
+list, and swaps it in the next time sympHH starts — or right away if you press
+**Restart to update**. Turn this off under **Settings → Library → Update
+automatically**.
 
 A copy that can't replace its own file (one built from source, or installed
 somewhere your user can't write) only tells you a newer version exists.
