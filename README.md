@@ -104,6 +104,8 @@ is untested and there is no macOS build yet.
   and `playerctl`.
 - **Keyboard shortcuts** for everything common. Press Ctrl+/ in the app to
   list them.
+- **Search in Settings.** Type part of a setting's name, its description or one
+  of its choices, and change it right where it is found.
 
 ## Install
 

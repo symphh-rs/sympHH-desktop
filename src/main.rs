@@ -11,6 +11,7 @@ mod material;
 mod media;
 mod now_playing;
 mod scroll;
+mod settings_search;
 mod update;
 
 // The engine is a crate of its own. Brought in here, its modules keep the

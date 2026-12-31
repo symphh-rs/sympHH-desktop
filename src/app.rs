@@ -43,6 +43,7 @@ use crate::player::{Audio, EQ_BANDS, EQ_PRESETS, EQ_RANGE, Player};
 use crate::channels::MixLevel;
 use crate::resample::{Quality, Resampling};
 use crate::scrobble::{Listening, Reporter};
+use crate::settings_search::Words;
 use crate::sources::subsonic::{PlaylistInfo, ServerLibrary};
 use crate::sources::{self, Conversion, ServerKind};
 use crate::words::plural;
@@ -99,6 +100,12 @@ macro_rules! sec {
         concat!("ctrl-", $key)
     };
 }
+
+/// The tabs of the Settings page, in their order.
+const SETTINGS_TABS: [&str; 7] = ["Appearance", "Home", "Playback", "Lyrics", "Library", "Shortcuts", "About"];
+
+/// The choices of the sleep timer. `Shell::set_sleep` knows them by their place.
+const SLEEP_CHOICES: [&str; 5] = ["Off", "15 min", "30 min", "60 min", "End of track"];
 
 /// Every shortcut, in the order the Settings page lists them.
 const SHORTCUTS: [(&str, &str); 24] = [
@@ -1052,8 +1059,10 @@ pub struct Shell {
     home_artists: Vec<usize>,
     /// How far each of Home's rows of cards is scrolled sideways.
     home_rows: HashMap<crate::home::Section, ScrollHandle>,
-    /// Which Settings tab is showing.
+    /// Which Settings tab is showing, by its place in `SETTINGS_TABS`.
     settings_tab: usize,
+    /// What is searched for on the Settings page.
+    settings_search: Entity<InputState>,
     /// How wide a card of the Albums grid is, so that `columns` of them fill a row.
     card: f32,
     /// How wide Home's column of sections is, from the window width.
@@ -1267,6 +1276,8 @@ impl Shell {
         }
         Theme::set_scrollbar_mode(ScrollbarMode::Always, cx);
         let search = cx.new(|cx| InputState::new(window, cx).placeholder("Search all sources"));
+        let settings_search =
+            cx.new(|cx| InputState::new(window, cx).placeholder("Search settings").clean_on_escape());
         let volume = cx.new(|_| SliderState::new().min(0.).max(1.).step(0.01).default_value(0.8));
         let playback = settings.playback.clone();
         let eq_sliders: Vec<Entity<SliderState>> = playback
@@ -1329,6 +1340,13 @@ impl Shell {
             cx.subscribe(&search, |this, _, event: &InputEvent, cx| {
                 if matches!(event, InputEvent::Change) {
                     this.refresh_results(cx);
+                    cx.notify();
+                }
+            }),
+            cx.subscribe(&settings_search, |this, _, event: &InputEvent, cx| {
+                if matches!(event, InputEvent::Change) {
+                    // What is found now is shown from its first line.
+                    this.page_scroll.set_offset(point(px(0.), px(0.)));
                     cx.notify();
                 }
             }),
@@ -1443,6 +1461,7 @@ impl Shell {
             home_artists: Vec::new(),
             home_rows: crate::home::Section::ALL.iter().map(|section| (*section, ScrollHandle::new())).collect(),
             settings_tab: 0,
+            settings_search,
             card: 184.,
             home_room: crate::home::room(960.),
             levels: vec![0.; 48],
@@ -3290,7 +3309,7 @@ impl Shell {
 
     /// Settings: the dictionaries Japanese lyrics can be read with, one row
     /// each, and a row for reading with none.
-    fn dictionary_rows(&self, card: Div, p: Palette, cx: &mut Context<Self>) -> Div {
+    fn dictionary_settings(&self, p: Palette, cx: &mut Context<Self>) -> SettingsCard {
         let in_use = self.settings.japanese_dictionary;
         let root = dictionary::root().ok();
         let button = |id: &'static str, label: &'static str| {
@@ -3303,7 +3322,7 @@ impl Shell {
                 .on_click(cx.listener(|this, _, _, cx| this.use_dictionary(None, cx)))
                 .into_any_element(),
         };
-        let mut rows = card.child(setting_row(
+        let mut rows = SettingsCard::new("Lyrics", "Japanese dictionary").child(setting_row(
             "No dictionary",
             "Kana are still read. Kanji stay as they are, without furigana, and search does not find them by \
              how they are read.",
@@ -4464,17 +4483,10 @@ impl Shell {
     }
 
     /// The Playback tab of Settings.
-    fn playback_tab(&self, p: Palette, cx: &mut Context<Self>) -> AnyElement {
+    fn playback_settings(&self, p: Palette, cx: &mut Context<Self>) -> Vec<SettingsCard> {
         let playback = &self.settings.playback;
         let effects = &playback.effects;
-        let card = |title: &'static str| {
-            v_flex()
-                .p_5()
-                .gap_5()
-                .rounded(px(16.))
-                .bg(p.surface_container_low)
-                .child(div().font_family(DISPLAY_FONT).text_lg().font_weight(FontWeight::MEDIUM).child(title))
-        };
+        let card = |title: &'static str| SettingsCard::new("Playback", title);
         let signed = |db: f32| if db > 0.05 { format!("+{db:.1} dB") } else { format!("{db:.1} dB") };
         let toggle = |id: &'static str, on: bool, set: fn(&mut Self, bool), cx: &mut Context<Self>| {
             Switch::new(id).checked(on).on_click(cx.listener(move |this, on: &bool, _, cx| {
@@ -4511,12 +4523,13 @@ impl Shell {
         let equaliser = card("Equaliser")
             .child(setting_row(
                 "Equaliser",
-                "Shape the sound across ten bands. The pre-amp below works whether this is on or off.",
+                "Shape the sound across ten bands. The pre-amp works whether this is on or off.",
                 toggle("eq-on", effects.eq_on, |this, on| this.settings.playback.effects.eq_on = on, cx),
                 p,
-            ))
-            .child(presets)
-            .child(bands)
+            )
+            .below(presets)
+            .below(bands)
+            .also(&EQ_PRESETS.map(|(name, _)| name).join(" ")))
             .child(setting_row(
                 "Pre-amp",
                 "Overall level before the equaliser. Lower it if boosted bands distort.",
@@ -4567,7 +4580,8 @@ impl Shell {
                     }),
                 ),
                 p,
-            ))
+            )
+            .also("normalise"))
             .child(level_row(
                 "Pre-amp",
                 "Added to every song that has ReplayGain data. Raise it if levelled music is too quiet.",
@@ -4790,7 +4804,7 @@ impl Shell {
                     .gap_1()
                     .child(segmented(
                         "sleep-timer",
-                        &["Off", "15 min", "30 min", "60 min", "End of track"],
+                        &SLEEP_CHOICES,
                         self.sleep_choice,
                         cx.listener(|this, picked: &Vec<usize>, _, cx| {
                             this.set_sleep(picked.first().copied().unwrap_or(0), cx)
@@ -4803,7 +4817,8 @@ impl Shell {
                             .child(format!("Pauses in {}", format_time(secs as u32)))
                     })),
                 p,
-            ))
+            )
+            .also(&SLEEP_CHOICES.join(" ")))
             .child(setting_row(
                 "Arrow keys jump",
                 "How far Left and Right move within a track.",
@@ -4829,12 +4844,12 @@ impl Shell {
 
         // ---- Reset
         let undo = self.playback_undo.is_some();
-        let reset = v_flex().p_5().rounded(px(16.)).bg(p.surface_container_low).child(setting_row(
+        let reset = SettingsCard::untitled("Playback").child(setting_row(
             "Reset playback settings",
             if undo {
-                "Everything on this page is back to how it came. Undo brings back what you had."
+                "Everything under Playback is back to how it came. Undo brings back what you had."
             } else {
-                "Puts everything on this page back to how it came, the equaliser included."
+                "Puts everything under Playback back to how it came, the equaliser included."
             },
             Button::new("playback-reset")
                 .outline()
@@ -4845,17 +4860,7 @@ impl Shell {
             p,
         ));
 
-        v_flex()
-            .gap_8()
-            .child(equaliser)
-            .child(levelling)
-            .child(resampling)
-            .child(surround)
-            .child(sound)
-            .child(transitions)
-            .child(queue)
-            .child(reset)
-            .into_any_element()
+        vec![equaliser, levelling, resampling, surround, sound, transitions, queue, reset]
     }
 
     /// Off, then all, then one.
@@ -5112,6 +5117,10 @@ impl Shell {
             cx.notify();
             return;
         }
+        if self.on_settings(cx) && self.end_settings_search(window, cx) {
+            cx.notify();
+            return;
+        }
         self.step_back(window, cx);
     }
 
@@ -5119,6 +5128,7 @@ impl Shell {
     /// was searched for there, scrolled as it was.
     fn step_back(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(place) = self.trail.back(&self.view) {
+            self.end_settings_search(window, cx);
             self.show(place, window, cx);
         }
     }
@@ -5533,6 +5543,8 @@ impl Shell {
 
     /// Open a page. Where the user was is kept, so Back leads there again.
     fn go(&mut self, view: View, window: &mut Window, cx: &mut Context<Self>) {
+        // First, so that the way back to Settings leads to the page as it is.
+        self.end_settings_search(window, cx);
         let place = self.trail.leave(self.place(cx), view);
         self.show(place, window, cx);
     }
@@ -5606,21 +5618,7 @@ impl Shell {
                         .child(logo(px(26.), p))
                         .child("sympHH"),
                 )
-                .child(
-                    h_flex()
-                        .occlude()
-                        .w(px(440.))
-                        .h(px(36.))
-                        .px_3()
-                        .rounded_full()
-                        .bg(p.surface_container_high)
-                        .child(
-                            Input::new(&self.search)
-                                .appearance(false)
-                                .cleanable(true)
-                                .prefix(Icon::new(IconName::Search).small().text_color(p.on_surface_variant)),
-                        ),
-                )
+                .child(search_box(&self.search, px(440.), p).occlude())
                 .child(
                     // The padding is on what is inside: on the side itself it
                     // would make it wider than the other, and the search box
@@ -8235,527 +8233,563 @@ impl Shell {
     }
 
     fn settings_page(&self, p: Palette, cx: &mut Context<Self>) -> AnyElement {
-        let tab = self.settings_tab;
-        let theme = match self.settings.theme {
-            ThemeChoice::System => 0,
-            ThemeChoice::Light => 1,
-            ThemeChoice::Dark => 2,
-            ThemeChoice::Black => 3,
-        };
-        let card = |title: &'static str| {
+        let query = self.settings_search.read(cx).value().trim().to_string();
+        let searching = !query.is_empty();
+        let mut tabs = segmented(
+            "settings-tab",
+            &SETTINGS_TABS,
+            self.settings_tab,
+            cx.listener(|this, picked: &Vec<usize>, window, cx| {
+                this.settings_tab = picked.first().copied().unwrap_or(0);
+                this.playback_undo = None;
+                this.end_settings_search(window, cx);
+                cx.notify();
+            }),
+        );
+        // What is found comes from every tab, so none is the open one.
+        if searching {
+            tabs.chosen = None;
+        }
+        let page = scroll_page("settings", &self.page_scroll).child(
             v_flex()
-                .p_5()
-                .gap_5()
-                .rounded(px(16.))
-                .bg(p.surface_container_low)
-                .child(div().font_family(DISPLAY_FONT).text_lg().font_weight(FontWeight::MEDIUM).child(title))
-        };
-        scroll_page("settings", &self.page_scroll)
-            .child(
-                v_flex().gap_4().child(headline("Settings")).child(h_flex().child(segmented(
-                    "settings-tab",
-                    &["Appearance", "Home", "Playback", "Lyrics", "Library", "Shortcuts", "About"],
-                    tab,
-                    cx.listener(|this, picked: &Vec<usize>, _, cx| {
-                        this.settings_tab = picked.first().copied().unwrap_or(0);
-                        this.playback_undo = None;
-                        cx.notify();
-                    }),
-                ))),
-            )
-            .children((tab == 2).then(|| self.playback_tab(p, cx)))
-            .children((tab == 1).then(|| {
-                let bars: Vec<AnyElement> = crate::home::arranged(&self.settings.home)
-                    .into_iter()
-                    .map(|(section, on)| self.home_bar(section, on, p, cx))
-                    .collect();
-                card("Home")
-                    .child(
-                        h_flex()
-                            .justify_between()
-                            .items_center()
-                            .gap_4()
-                            // Free to wrap: a line of words is otherwise as wide as
-                            // its words, and pushes Reset out of a narrow card.
-                            .child(div().flex_1().min_w_0().text_sm().text_color(p.on_surface_variant).child(
-                                "What the Home page shows, and in what order. A section with nothing to show yet \
-                                 is left out of the page until it has something.",
-                            ))
-                            .child(
-                                Button::new("home-reset")
-                                    .outline()
-                                    .rounded(ButtonRounded::Size(px(20.)))
-                                    .label("Reset")
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.settings.home.clear();
-                                        this.save_settings();
-                                        cx.notify();
-                                    })),
-                            ),
-                    )
-                    .child(v_flex().gap_2().children(bars))
-            }))
-            .children((tab == 0).then(|| {
-                card("Appearance")
-                    .child(setting_row(
-                        "Theme",
-                        "System follows your desktop. Black is dark with true-black surfaces, for OLED screens.",
-                        segmented(
-                            "theme",
-                            &["System", "Light", "Dark", "Black"],
-                            theme,
-                            cx.listener(|this, picked: &Vec<usize>, window, cx| {
-                                this.settings.theme = match picked.first() {
-                                    Some(1) => ThemeChoice::Light,
-                                    Some(2) => ThemeChoice::Dark,
-                                    Some(3) => ThemeChoice::Black,
-                                    _ => ThemeChoice::System,
-                                };
-                                this.save_settings();
-                                // Black changes surface colours, so the scheme is rebuilt.
-                                let _ = window;
-                                this.recolor(cx);
-                                cx.notify();
-                            }),
-                        ),
-                        p,
-                    ))
-                    .children(interface_size_offered().then(|| {
-                        let sizes = config::INTERFACE_SIZES;
-                        setting_row(
-                            "Interface size",
-                            "How large everything is drawn. Takes effect the next time sympHH starts.",
-                            segmented(
-                                "interface-size",
-                                &["80%", "90%", "100%", "110%", "125%"],
-                                sizes.iter().position(|size| *size == self.settings.interface_size).unwrap_or(2),
-                                cx.listener(move |this, picked: &Vec<usize>, _, cx| {
-                                    let chosen = picked.first().and_then(|&choice| sizes.get(choice));
-                                    this.settings.interface_size = chosen.copied().unwrap_or(100);
-                                    this.save_settings();
-                                    cx.notify();
-                                }),
-                            ),
-                            p,
-                        )
-                    }))
-                    .child(setting_row(
-                        "Now-playing layout",
-                        "Where the cover is on the page of the playing song.",
-                        segmented(
-                            "player-layout",
-                            &["Cover on top", "Cover on the left"],
-                            if self.settings.player_layout == PlayerLayout::Beside { 1 } else { 0 },
-                            cx.listener(|this, picked: &Vec<usize>, _, cx| {
-                                this.settings.player_layout =
-                                    if picked.first() == Some(&1) { PlayerLayout::Beside } else { PlayerLayout::Stacked };
-                                this.save_settings();
-                                cx.notify();
-                            }),
-                        ),
-                        p,
-                    ))
-                    .child(setting_row(
-                        "Names on the now-playing buttons",
-                        "Show Queue, Lyrics and Visualiser as words beside their icons.",
-                        Switch::new("player-names").checked(self.settings.player_names).on_click(cx.listener(
-                            |this, on: &bool, _, cx| {
-                                this.settings.player_names = *on;
-                                this.save_settings();
-                                cx.notify();
-                            },
-                        )),
-                        p,
-                    ))
-                    .child(setting_row(
-                        "Colour from cover art",
-                        "Tint the app to match the playing album. Off uses the palette below.",
-                        Switch::new("cover-color")
-                            .checked(self.settings.cover_color)
-                            .accessibility_label("Colour from cover art")
-                            .on_click(cx.listener(|this, on: &bool, _, cx| {
-                                this.settings.cover_color = *on;
-                                this.save_settings();
-                                this.recolor(cx);
-                                cx.notify();
-                            })),
-                        p,
-                    ))
-                    .child(setting_row(
-                        "Palette",
-                        "Used when colour from cover art is off, or a track has no cover.",
-                        h_flex().gap_2().children(material::PALETTES.iter().enumerate().map(|(i, (name, seed))| {
-                            let (seed, selected) = (*seed, self.settings.palette == *seed);
-                            div()
-                                .id(("palette", i))
-                                .size(px(32.))
-                                .flex()
-                                .items_center()
-                                .justify_center()
-                                .rounded_full()
-                                .bg(rgb(seed))
-                                .cursor_pointer()
-                                .when(selected, |d| {
-                                    d.border_2()
-                                        .border_color(p.on_surface)
-                                        .child(Icon::new(IconName::Check).small().text_color(gpui_kit::white()))
-                                })
-                                .tooltip(move |window, cx| gpui_kit::component::tooltip::Tooltip::new(*name).build(window, cx))
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    this.settings.palette = seed;
-                                    this.save_settings();
-                                    this.recolor(cx);
-                                }))
-                        })),
-                        p,
-                    ))
-                    .child(setting_row(
-                        "Colour style",
-                        "How strongly the colour shows: from calm to bold, or no colour at all.",
-                        segmented(
-                            "color-style",
-                            &["Tonal", "Vibrant", "Expressive", "Faithful", "Mono"],
-                            match self.settings.color_style {
-                                ColorStyle::Tonal => 0,
-                                ColorStyle::Vibrant => 1,
-                                ColorStyle::Expressive => 2,
-                                ColorStyle::Faithful => 3,
-                                ColorStyle::Mono => 4,
-                            },
-                            cx.listener(|this, picked: &Vec<usize>, _, cx| {
-                                this.settings.color_style = match picked.first() {
-                                    Some(1) => ColorStyle::Vibrant,
-                                    Some(2) => ColorStyle::Expressive,
-                                    Some(3) => ColorStyle::Faithful,
-                                    Some(4) => ColorStyle::Mono,
-                                    _ => ColorStyle::Tonal,
-                                };
-                                this.save_settings();
-                                this.recolor(cx);
-                            }),
-                        ),
-                        p,
-                    ))
-                    .child(setting_row(
-                        "Wavy progress bar",
-                        "On the now-playing page, the played part ripples while music plays.",
-                        Switch::new("wavy-seek-setting")
-                            .checked(self.settings.wavy_seek)
-                            .accessibility_label("Wavy progress bar")
-                            .on_click(cx.listener(|this, on: &bool, _, cx| {
-                                this.settings.wavy_seek = *on;
-                                this.save_settings();
-                                cx.notify();
-                            })),
-                        p,
-                    ))
-                    .child(setting_row(
-                        "Animate progress bar",
-                        "The cover's colours flow along the bar while music plays. Off, they stand still.",
-                        Switch::new("animate-progress-setting")
-                            .checked(self.settings.animate_progress)
-                            .accessibility_label("Animate progress bar")
-                            .on_click(cx.listener(|this, on: &bool, _, cx| {
-                                this.settings.animate_progress = *on;
-                                this.save_settings();
-                                cx.notify();
-                            })),
-                        p,
-                    ))
-                    .child(setting_row(
-                        "Visualiser colours",
-                        "Colours from the cover that flow through the drawing, or the theme's one colour.",
-                        segmented(
-                            "visual-colours",
-                            &["Gradient", "Single colour"],
-                            if self.settings.visual_gradient { 0 } else { 1 },
-                            cx.listener(|this, picked: &Vec<usize>, _, cx| {
-                                this.settings.visual_gradient = picked.first() != Some(&1);
-                                this.save_settings();
-                                cx.notify();
-                            }),
-                        ),
-                        p,
-                    ))
-            }))
-            .children((tab == 3).then(|| {
-                card("Lyrics")
-                    .child(setting_row(
-                        "Text size",
-                        "How large lyrics are on the now-playing page.",
-                        segmented(
-                            "lyrics-size",
-                            &["Small", "Medium", "Large", "Huge"],
-                            match self.settings.lyrics_size {
-                                LyricsSize::Small => 0,
-                                LyricsSize::Medium => 1,
-                                LyricsSize::Large => 2,
-                                LyricsSize::Huge => 3,
-                            },
-                            cx.listener(|this, picked: &Vec<usize>, _, cx| {
-                                this.settings.lyrics_size = match picked.first() {
-                                    Some(0) => LyricsSize::Small,
-                                    Some(2) => LyricsSize::Large,
-                                    Some(3) => LyricsSize::Huge,
-                                    _ => LyricsSize::Medium,
-                                };
-                                this.save_settings();
-                                // Line positions change with the size: find the current line again.
-                                this.lyric_line = None;
-                                cx.notify();
-                            }),
-                        ),
-                        p,
-                    ))
-                    .child(setting_row(
-                        "Fade at the edges",
-                        "Lyrics dissolve at the top and bottom of their panel instead of being cut off.",
-                        Switch::new("lyrics-fade")
-                            .checked(self.settings.lyrics_fade)
-                            .accessibility_label("Fade lyrics at the edges")
-                            .on_click(cx.listener(|this, on: &bool, _, cx| {
-                                this.settings.lyrics_fade = *on;
-                                this.save_settings();
-                                cx.notify();
-                            })),
-                        p,
-                    ))
-                    .child(setting_row(
-                        "Furigana over kanji",
-                        "In Japanese lyrics, prints each kanji's reading in small kana above it.",
-                        Switch::new("furigana")
-                            .checked(self.settings.furigana)
-                            .accessibility_label("Furigana over kanji")
-                            .on_click(cx.listener(|this, on: &bool, _, cx| {
-                                this.settings.furigana = *on;
-                                this.save_settings();
-                                this.lyric_line = None;
-                                cx.notify();
-                            })),
-                        p,
-                    ))
-                    .child(setting_row(
-                        "Romanise Chinese, Japanese and Korean",
-                        "Shows how each line is pronounced, in Latin letters, under the original.",
-                        Switch::new("romanize")
-                            .checked(self.settings.romanize_lyrics)
-                            .accessibility_label("Romanise Chinese, Japanese and Korean lyrics")
-                            .on_click(cx.listener(|this, on: &bool, _, cx| {
-                                this.settings.romanize_lyrics = *on;
-                                this.save_settings();
-                                this.lyric_line = None;
-                                cx.notify();
-                            })),
-                        p,
-                    ))
-            }))
-            .children((tab == 3).then(|| self.dictionary_rows(card("Japanese dictionary"), p, cx)))
-            .children((tab == 4).then(|| {
-                card("Library")
-                    .child(setting_row(
-                        "Fetch missing lyrics and covers",
-                        "Looks them up online (lrclib.net, Apple, MusicBrainz) when a track's source has none. \
-                         Sends only the title, artist and album.",
-                        Switch::new("auto-fetch")
-                            .checked(self.settings.auto_fetch)
-                            .accessibility_label("Fetch missing lyrics and covers")
-                            .on_click(cx.listener(|this, on: &bool, _, cx| {
-                                this.settings.auto_fetch = *on;
-                                this.save_settings();
-                                this.lyrics = Lyrics::Unloaded;
-                                this.fetch_online_covers(cx);
-                                cx.notify();
-                            })),
-                        p,
-                    ))
-                    .child(setting_row(
-                        "Scrobble to your server",
-                        "Tells a song's server that the song is on and, once half of it or four minutes \
-                         have been heard, that it was played. The server counts plays by this and may \
-                         pass them on to Last.fm or ListenBrainz. Off: servers are told nothing.",
-                        Switch::new("scrobble")
-                            .checked(self.settings.scrobble)
-                            .accessibility_label("Scrobble to your server")
-                            .on_click(cx.listener(|this, on: &bool, _, cx| {
-                                this.set_scrobbling(*on);
-                                cx.notify();
-                            })),
-                        p,
-                    ))
-                    .child(setting_row(
-                        "Streaming format",
-                        "Original fetches each song's own file. The others ask the server for a smaller copy, \
-                         which starts sooner and uses less data. Opus sounds best for its size. Files on this \
-                         computer are never converted.",
-                        choices(
-                            "streaming-format",
-                            &[
-                                (StreamingFormat::Original, "Original"),
-                                (StreamingFormat::Opus, "Opus"),
-                                (StreamingFormat::Aac, "AAC"),
-                                (StreamingFormat::Mp3, "MP3"),
-                            ],
-                            self.settings.streaming_format,
-                            true,
-                            cx.listener(|this, format: &StreamingFormat, _, cx| {
-                                this.settings.streaming_format = *format;
-                                this.streaming_changed(cx);
-                            }),
-                        ),
-                        p,
-                    ))
-                    .child(setting_row(
-                        "Streaming bitrate",
-                        "A song that is already this small is fetched as it is.",
-                        self.streaming_bitrate_control(p),
-                        p,
-                    ))
-                    .child(setting_row(
-                        "Keep played songs on disk",
-                        "Off: a song from a server is held in memory while it plays, with the next one \
-                         beside it when both fit in 256 MB, and is gone afterwards. On: songs are saved \
-                         to a cache on this computer, use almost no memory, and play again without \
-                         downloading.",
-                        Switch::new("song-cache")
-                            .checked(self.settings.song_cache)
-                            .accessibility_label("Keep played songs on disk")
-                            .on_click(cx.listener(|this, on: &bool, _, cx| {
-                                this.settings.song_cache = *on;
-                                this.save_settings();
-                                cx.notify();
-                            })),
-                        p,
-                    ))
-                    .child(setting_row(
-                        "Song cache size",
-                        "When the cache is full, the songs played longest ago are removed.",
-                        h_flex()
-                            .gap_3()
-                            .items_center()
-                            .when(!self.settings.song_cache, |d| d.opacity(0.5))
-                            .child(
-                                v_flex()
-                                    .w(px(120.))
-                                    .items_end()
-                                    .child(div().text_sm().child(megabytes(self.settings.song_cache_mb as u64)))
-                                    .child(div().text_xs().text_color(p.on_surface_variant).child(format!(
-                                        "{} used",
-                                        megabytes(sources::song_cache_used() / (1024 * 1024))
-                                    ))),
-                            )
-                            .child(
-                                div()
-                                    .w(px(200.))
-                                    .child(Slider::new(&self.song_cache_slider).accessibility_label("Song cache size")),
-                            )
-                            .child(
-                                Button::new("clear-song-cache")
-                                    .ghost()
-                                    .rounded(ButtonRounded::Size(px(20.)))
-                                    .label("Clear")
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        sources::shrink_song_cache(0, &this.songs_in_use());
-                                        cx.notify();
-                                    })),
-                            ),
-                        p,
-                    ))
-                    .child(setting_row(
-                        "Update automatically",
-                        "Looks for a newer release on GitHub when sympHH starts, downloads it, and \
-                         installs it the next time sympHH starts.",
-                        Switch::new("auto-update")
-                            .checked(self.settings.auto_update)
-                            .accessibility_label("Update automatically")
-                            .on_click(cx.listener(|this, on: &bool, _, cx| {
-                                this.settings.auto_update = *on;
-                                this.save_settings();
-                                if *on {
-                                    this.check_for_update(cx);
-                                }
-                                cx.notify();
-                            })),
-                        p,
-                    ))
-                    .child(
-                        h_flex()
-                            .gap_6()
-                            .items_center()
-                            .justify_between()
-                            .child(
-                                v_flex()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .child(div().child(format!("sympHH {}", crate::update::CURRENT)))
-                                    .child(div().text_xs().text_color(p.on_surface_variant).child(match &self.update {
-                                        UpdateState::Idle => "Not checked for updates yet.".to_string(),
-                                        UpdateState::Checking => "Looking for a newer version…".to_string(),
-                                        UpdateState::UpToDate => "This is the newest version.".to_string(),
-                                        UpdateState::Downloading(v) => format!("Downloading {v}…"),
-                                        UpdateState::Ready(v) => {
-                                            format!("{v} is downloaded and will be installed when sympHH next starts.")
-                                        }
-                                        UpdateState::Available(v) => format!(
-                                            "{v} is available. This copy can't update itself; get it from the download page."
-                                        ),
-                                        UpdateState::Failed(why) => format!("Could not update: {why}"),
-                                    })),
-                            )
-                            .child(
-                                Button::new("check-updates")
-                                    .outline()
-                                    .rounded(ButtonRounded::Size(px(20.)))
-                                    .label(if matches!(self.update, UpdateState::Ready(_)) {
-                                        "Restart to update"
-                                    } else {
-                                        "Check now"
-                                    })
-                                    .disabled(matches!(
-                                        self.update,
-                                        UpdateState::Checking | UpdateState::Downloading(_)
-                                    ))
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        if matches!(this.update, UpdateState::Ready(_)) {
-                                            this.restart_to_update(cx);
-                                        } else {
-                                            this.check_for_update(cx);
-                                        }
-                                    })),
-                            ),
-                    )
-                    .child(setting_row(
-                    "Show albums as",
-                    "Also switchable from the Albums page.",
-                    segmented(
-                        "albums-as",
-                        &["Grid", "List"],
-                        if self.settings.albums_grid { 0 } else { 1 },
-                        cx.listener(|this, picked: &Vec<usize>, _, cx| {
-                            this.settings.albums_grid = picked.first() != Some(&1);
-                            this.save_settings();
-                            cx.notify();
-                        }),
-                    ),
-                    p,
-                ))
-            }))
-            .children((tab == 6).then(|| self.about_tab(p, cx)))
-            .children((tab == 5).then(|| {
-                card("Keyboard shortcuts").child(v_flex().gap_3().children(SHORTCUTS.iter().map(|(keys, what)| {
+                .gap_4()
+                .child(
                     h_flex()
+                        .gap_4()
                         .justify_between()
-                        .items_center()
-                        .child(div().child(*what))
-                        .children(Keystroke::parse(keys).ok().map(Kbd::new))
-                })))
-            }))
-            .children((tab == 5).then(|| {
+                        .child(headline("Settings"))
+                        .child(search_box(&self.settings_search, px(300.), p)),
+                )
+                .child(h_flex().child(tabs)),
+        );
+        if searching {
+            let mut found = Vec::new();
+            for tab in SETTINGS_TABS {
+                let cards = self.settings_cards(tab, p, cx).into_iter();
+                found.extend(cards.filter_map(|card| card.found(&query)).map(|card| card.draw(true, p)));
+            }
+            if found.is_empty() {
+                let hint = format!("No setting matches “{query}”. To find music, use the box at the top of the window.");
+                return page.child(empty_state(Lucide::SlidersHorizontal, "Nothing found", &hint, p)).into_any_element();
+            }
+            return page.children(found).into_any_element();
+        }
+        let tab = SETTINGS_TABS[self.settings_tab];
+        page.children(self.settings_cards(tab, p, cx).into_iter().map(|card| card.draw(false, p)))
+            .children((tab == "About").then(|| self.about_tab(p, cx)))
+            .children((tab == "Shortcuts").then(|| {
                 div()
                     .text_sm()
                     .text_color(p.on_surface_variant)
                     .child("Right-click a track, album, artist or queued track for more actions.")
             }))
             .into_any_element()
+    }
+
+    /// The settings of one of `SETTINGS_TABS`. About has none.
+    fn settings_cards(&self, tab: &'static str, p: Palette, cx: &mut Context<Self>) -> Vec<SettingsCard> {
+        match tab {
+            "Appearance" => vec![self.appearance_settings(p, cx)],
+            "Home" => vec![self.home_settings(p, cx)],
+            "Playback" => self.playback_settings(p, cx),
+            "Lyrics" => vec![self.lyrics_settings(p, cx), self.dictionary_settings(p, cx)],
+            "Library" => vec![self.library_settings(p, cx)],
+            "Shortcuts" => vec![shortcut_settings()],
+            _ => Vec::new(),
+        }
+    }
+
+    fn appearance_settings(&self, p: Palette, cx: &mut Context<Self>) -> SettingsCard {
+        let theme = match self.settings.theme {
+            ThemeChoice::System => 0,
+            ThemeChoice::Light => 1,
+            ThemeChoice::Dark => 2,
+            ThemeChoice::Black => 3,
+        };
+        SettingsCard::new("Appearance", "Appearance")
+            .child(setting_row(
+                "Theme",
+                "System follows your desktop. Black is dark with true-black surfaces, for OLED screens.",
+                segmented(
+                    "theme",
+                    &["System", "Light", "Dark", "Black"],
+                    theme,
+                    cx.listener(|this, picked: &Vec<usize>, window, cx| {
+                        this.settings.theme = match picked.first() {
+                            Some(1) => ThemeChoice::Light,
+                            Some(2) => ThemeChoice::Dark,
+                            Some(3) => ThemeChoice::Black,
+                            _ => ThemeChoice::System,
+                        };
+                        this.save_settings();
+                        // Black changes surface colours, so the scheme is rebuilt.
+                        let _ = window;
+                        this.recolor(cx);
+                        cx.notify();
+                    }),
+                ),
+                p,
+            )
+            .also("mode"))
+            .children(interface_size_offered().then(|| {
+                let sizes = config::INTERFACE_SIZES;
+                setting_row(
+                    "Interface size",
+                    "How large everything is drawn. Takes effect the next time sympHH starts.",
+                    segmented(
+                        "interface-size",
+                        &["80%", "90%", "100%", "110%", "125%"],
+                        sizes.iter().position(|size| *size == self.settings.interface_size).unwrap_or(2),
+                        cx.listener(move |this, picked: &Vec<usize>, _, cx| {
+                            let chosen = picked.first().and_then(|&choice| sizes.get(choice));
+                            this.settings.interface_size = chosen.copied().unwrap_or(100);
+                            this.save_settings();
+                            cx.notify();
+                        }),
+                    ),
+                    p,
+                )
+                .also("scale zoom")
+            }))
+            .child(setting_row(
+                "Now-playing layout",
+                "Where the cover is on the page of the playing song.",
+                segmented(
+                    "player-layout",
+                    &["Cover on top", "Cover on the left"],
+                    if self.settings.player_layout == PlayerLayout::Beside { 1 } else { 0 },
+                    cx.listener(|this, picked: &Vec<usize>, _, cx| {
+                        this.settings.player_layout =
+                            if picked.first() == Some(&1) { PlayerLayout::Beside } else { PlayerLayout::Stacked };
+                        this.save_settings();
+                        cx.notify();
+                    }),
+                ),
+                p,
+            ))
+            .child(setting_row(
+                "Names on the now-playing buttons",
+                "Show Queue, Lyrics and Visualiser as words beside their icons.",
+                Switch::new("player-names").checked(self.settings.player_names).on_click(cx.listener(
+                    |this, on: &bool, _, cx| {
+                        this.settings.player_names = *on;
+                        this.save_settings();
+                        cx.notify();
+                    },
+                )),
+                p,
+            ))
+            .child(setting_row(
+                "Colour from cover art",
+                "Tint the app to match the playing album. Off uses the palette you choose.",
+                Switch::new("cover-color")
+                    .checked(self.settings.cover_color)
+                    .accessibility_label("Colour from cover art")
+                    .on_click(cx.listener(|this, on: &bool, _, cx| {
+                        this.settings.cover_color = *on;
+                        this.save_settings();
+                        this.recolor(cx);
+                        cx.notify();
+                    })),
+                p,
+            ))
+            .child(setting_row(
+                "Palette",
+                "Used when colour from cover art is off, or a track has no cover.",
+                h_flex().gap_2().children(material::PALETTES.iter().enumerate().map(|(i, (name, seed))| {
+                    let (seed, selected) = (*seed, self.settings.palette == *seed);
+                    div()
+                        .id(("palette", i))
+                        .size(px(32.))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .rounded_full()
+                        .bg(rgb(seed))
+                        .cursor_pointer()
+                        .when(selected, |d| {
+                            d.border_2()
+                                .border_color(p.on_surface)
+                                .child(Icon::new(IconName::Check).small().text_color(gpui_kit::white()))
+                        })
+                        .tooltip(move |window, cx| gpui_kit::component::tooltip::Tooltip::new(*name).build(window, cx))
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.settings.palette = seed;
+                            this.save_settings();
+                            this.recolor(cx);
+                        }))
+                })),
+                p,
+            )
+            .also(&material::PALETTES.map(|(name, _)| name).join(" ")))
+            .child(setting_row(
+                "Colour style",
+                "How strongly the colour shows: from calm to bold, or no colour at all.",
+                segmented(
+                    "color-style",
+                    &["Tonal", "Vibrant", "Expressive", "Faithful", "Mono"],
+                    match self.settings.color_style {
+                        ColorStyle::Tonal => 0,
+                        ColorStyle::Vibrant => 1,
+                        ColorStyle::Expressive => 2,
+                        ColorStyle::Faithful => 3,
+                        ColorStyle::Mono => 4,
+                    },
+                    cx.listener(|this, picked: &Vec<usize>, _, cx| {
+                        this.settings.color_style = match picked.first() {
+                            Some(1) => ColorStyle::Vibrant,
+                            Some(2) => ColorStyle::Expressive,
+                            Some(3) => ColorStyle::Faithful,
+                            Some(4) => ColorStyle::Mono,
+                            _ => ColorStyle::Tonal,
+                        };
+                        this.save_settings();
+                        this.recolor(cx);
+                    }),
+                ),
+                p,
+            ))
+            .child(setting_row(
+                "Wavy progress bar",
+                "On the now-playing page, the played part ripples while music plays.",
+                Switch::new("wavy-seek-setting")
+                    .checked(self.settings.wavy_seek)
+                    .accessibility_label("Wavy progress bar")
+                    .on_click(cx.listener(|this, on: &bool, _, cx| {
+                        this.settings.wavy_seek = *on;
+                        this.save_settings();
+                        cx.notify();
+                    })),
+                p,
+            ))
+            .child(setting_row(
+                "Animate progress bar",
+                "The cover's colours flow along the bar while music plays. Off, they stand still.",
+                Switch::new("animate-progress-setting")
+                    .checked(self.settings.animate_progress)
+                    .accessibility_label("Animate progress bar")
+                    .on_click(cx.listener(|this, on: &bool, _, cx| {
+                        this.settings.animate_progress = *on;
+                        this.save_settings();
+                        cx.notify();
+                    })),
+                p,
+            ))
+            .child(setting_row(
+                "Visualiser colours",
+                "Colours from the cover that flow through the drawing, or the theme's one colour.",
+                segmented(
+                    "visual-colours",
+                    &["Gradient", "Single colour"],
+                    if self.settings.visual_gradient { 0 } else { 1 },
+                    cx.listener(|this, picked: &Vec<usize>, _, cx| {
+                        this.settings.visual_gradient = picked.first() != Some(&1);
+                        this.save_settings();
+                        cx.notify();
+                    }),
+                ),
+                p,
+            ))
+    }
+
+    fn home_settings(&self, p: Palette, cx: &mut Context<Self>) -> SettingsCard {
+        const WHAT: &str = "What the Home page shows, and in what order. A section with nothing to show yet \
+                            is left out of the page until it has something.";
+        let bars: Vec<Setting> = crate::home::arranged(&self.settings.home)
+            .into_iter()
+            .map(|(section, on)| self.home_bar(section, on, p, cx))
+            .collect();
+        let about = h_flex()
+            .justify_between()
+            .items_center()
+            .gap_4()
+            // Free to wrap: a line of words is otherwise as wide as
+            // its words, and pushes Reset out of a narrow card.
+            .child(div().flex_1().min_w_0().text_sm().text_color(p.on_surface_variant).child(WHAT))
+            .child(
+                Button::new("home-reset")
+                    .outline()
+                    .rounded(ButtonRounded::Size(px(20.)))
+                    .label("Reset")
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.settings.home.clear();
+                        this.save_settings();
+                        cx.notify();
+                    })),
+            );
+        SettingsCard::new("Home", "Home").child(Setting::new(&[WHAT, "Reset"], about)).children(bars)
+    }
+
+    fn lyrics_settings(&self, p: Palette, cx: &mut Context<Self>) -> SettingsCard {
+        SettingsCard::new("Lyrics", "Lyrics")
+            .child(setting_row(
+                "Text size",
+                "How large lyrics are on the now-playing page.",
+                segmented(
+                    "lyrics-size",
+                    &["Small", "Medium", "Large", "Huge"],
+                    match self.settings.lyrics_size {
+                        LyricsSize::Small => 0,
+                        LyricsSize::Medium => 1,
+                        LyricsSize::Large => 2,
+                        LyricsSize::Huge => 3,
+                    },
+                    cx.listener(|this, picked: &Vec<usize>, _, cx| {
+                        this.settings.lyrics_size = match picked.first() {
+                            Some(0) => LyricsSize::Small,
+                            Some(2) => LyricsSize::Large,
+                            Some(3) => LyricsSize::Huge,
+                            _ => LyricsSize::Medium,
+                        };
+                        this.save_settings();
+                        // Line positions change with the size: find the current line again.
+                        this.lyric_line = None;
+                        cx.notify();
+                    }),
+                ),
+                p,
+            ))
+            .child(setting_row(
+                "Fade at the edges",
+                "Lyrics dissolve at the top and bottom of their panel instead of being cut off.",
+                Switch::new("lyrics-fade")
+                    .checked(self.settings.lyrics_fade)
+                    .accessibility_label("Fade lyrics at the edges")
+                    .on_click(cx.listener(|this, on: &bool, _, cx| {
+                        this.settings.lyrics_fade = *on;
+                        this.save_settings();
+                        cx.notify();
+                    })),
+                p,
+            ))
+            .child(setting_row(
+                "Furigana over kanji",
+                "In Japanese lyrics, prints each kanji's reading in small kana above it.",
+                Switch::new("furigana")
+                    .checked(self.settings.furigana)
+                    .accessibility_label("Furigana over kanji")
+                    .on_click(cx.listener(|this, on: &bool, _, cx| {
+                        this.settings.furigana = *on;
+                        this.save_settings();
+                        this.lyric_line = None;
+                        cx.notify();
+                    })),
+                p,
+            ))
+            .child(setting_row(
+                "Romanise Chinese, Japanese and Korean",
+                "Shows how each line is pronounced, in Latin letters, under the original.",
+                Switch::new("romanize")
+                    .checked(self.settings.romanize_lyrics)
+                    .accessibility_label("Romanise Chinese, Japanese and Korean lyrics")
+                    .on_click(cx.listener(|this, on: &bool, _, cx| {
+                        this.settings.romanize_lyrics = *on;
+                        this.save_settings();
+                        this.lyric_line = None;
+                        cx.notify();
+                    })),
+                p,
+            ))
+    }
+
+    fn library_settings(&self, p: Palette, cx: &mut Context<Self>) -> SettingsCard {
+        SettingsCard::new("Library", "Library")
+            .child(setting_row(
+                "Fetch missing lyrics and covers",
+                "Looks them up online (lrclib.net, Apple, MusicBrainz) when a track's source has none. \
+                 Sends only the title, artist and album.",
+                Switch::new("auto-fetch")
+                    .checked(self.settings.auto_fetch)
+                    .accessibility_label("Fetch missing lyrics and covers")
+                    .on_click(cx.listener(|this, on: &bool, _, cx| {
+                        this.settings.auto_fetch = *on;
+                        this.save_settings();
+                        this.lyrics = Lyrics::Unloaded;
+                        this.fetch_online_covers(cx);
+                        cx.notify();
+                    })),
+                p,
+            ))
+            .child(setting_row(
+                "Scrobble to your server",
+                "Tells a song's server that the song is on and, once half of it or four minutes \
+                 have been heard, that it was played. The server counts plays by this and may \
+                 pass them on to Last.fm or ListenBrainz. Off: servers are told nothing.",
+                Switch::new("scrobble")
+                    .checked(self.settings.scrobble)
+                    .accessibility_label("Scrobble to your server")
+                    .on_click(cx.listener(|this, on: &bool, _, cx| {
+                        this.set_scrobbling(*on);
+                        cx.notify();
+                    })),
+                p,
+            ))
+            .child(setting_row(
+                "Streaming format",
+                "Original fetches each song's own file. The others ask the server for a smaller copy, \
+                 which starts sooner and uses less data. Opus sounds best for its size. Files on this \
+                 computer are never converted.",
+                choices(
+                    "streaming-format",
+                    &[
+                        (StreamingFormat::Original, "Original"),
+                        (StreamingFormat::Opus, "Opus"),
+                        (StreamingFormat::Aac, "AAC"),
+                        (StreamingFormat::Mp3, "MP3"),
+                    ],
+                    self.settings.streaming_format,
+                    true,
+                    cx.listener(|this, format: &StreamingFormat, _, cx| {
+                        this.settings.streaming_format = *format;
+                        this.streaming_changed(cx);
+                    }),
+                ),
+                p,
+            ))
+            .child(setting_row(
+                "Streaming bitrate",
+                "A song that is already this small is fetched as it is.",
+                self.streaming_bitrate_control(p),
+                p,
+            )
+            .also("kbps"))
+            .child(setting_row(
+                "Keep played songs on disk",
+                "Off: a song from a server is held in memory while it plays, with the next one \
+                 beside it when both fit in 256 MB, and is gone afterwards. On: songs are saved \
+                 to a cache on this computer, use almost no memory, and play again without \
+                 downloading.",
+                Switch::new("song-cache")
+                    .checked(self.settings.song_cache)
+                    .accessibility_label("Keep played songs on disk")
+                    .on_click(cx.listener(|this, on: &bool, _, cx| {
+                        this.settings.song_cache = *on;
+                        this.save_settings();
+                        cx.notify();
+                    })),
+                p,
+            ))
+            .child(setting_row(
+                "Song cache size",
+                "When the cache is full, the songs played longest ago are removed.",
+                h_flex()
+                    .gap_3()
+                    .items_center()
+                    .when(!self.settings.song_cache, |d| d.opacity(0.5))
+                    .child(
+                        v_flex()
+                            .w(px(120.))
+                            .items_end()
+                            .child(div().text_sm().child(megabytes(self.settings.song_cache_mb as u64)))
+                            .child(div().text_xs().text_color(p.on_surface_variant).child(format!(
+                                "{} used",
+                                megabytes(sources::song_cache_used() / (1024 * 1024))
+                            ))),
+                    )
+                    .child(
+                        div()
+                            .w(px(200.))
+                            .child(Slider::new(&self.song_cache_slider).accessibility_label("Song cache size")),
+                    )
+                    .child(
+                        Button::new("clear-song-cache")
+                            .ghost()
+                            .rounded(ButtonRounded::Size(px(20.)))
+                            .label("Clear")
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                sources::shrink_song_cache(0, &this.songs_in_use());
+                                cx.notify();
+                            })),
+                    ),
+                p,
+            ))
+            .child(setting_row(
+                "Update automatically",
+                "Looks for a newer release on GitHub when sympHH starts, downloads it, and \
+                 installs it the next time sympHH starts.",
+                Switch::new("auto-update")
+                    .checked(self.settings.auto_update)
+                    .accessibility_label("Update automatically")
+                    .on_click(cx.listener(|this, on: &bool, _, cx| {
+                        this.settings.auto_update = *on;
+                        this.save_settings();
+                        if *on {
+                            this.check_for_update(cx);
+                        }
+                        cx.notify();
+                    })),
+                p,
+            ))
+            .child(setting_row(
+                format!("sympHH {}", crate::update::CURRENT),
+                match &self.update {
+                    UpdateState::Idle => "Not checked for updates yet.".to_string(),
+                    UpdateState::Checking => "Looking for a newer version…".to_string(),
+                    UpdateState::UpToDate => "This is the newest version.".to_string(),
+                    UpdateState::Downloading(v) => format!("Downloading {v}…"),
+                    UpdateState::Ready(v) => {
+                        format!("{v} is downloaded and will be installed when sympHH next starts.")
+                    }
+                    UpdateState::Available(v) => format!(
+                        "{v} is available. This copy can't update itself; get it from the download page."
+                    ),
+                    UpdateState::Failed(why) => format!("Could not update: {why}"),
+                },
+                Button::new("check-updates")
+                    .outline()
+                    .rounded(ButtonRounded::Size(px(20.)))
+                    .label(if matches!(self.update, UpdateState::Ready(_)) {
+                        "Restart to update"
+                    } else {
+                        "Check now"
+                    })
+                    .disabled(matches!(self.update, UpdateState::Checking | UpdateState::Downloading(_)))
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        if matches!(this.update, UpdateState::Ready(_)) {
+                            this.restart_to_update(cx);
+                        } else {
+                            this.check_for_update(cx);
+                        }
+                    })),
+                p,
+            ))
+            .child(setting_row(
+                "Show albums as",
+                "Also switchable from the Albums page.",
+                segmented(
+                    "albums-as",
+                    &["Grid", "List"],
+                    if self.settings.albums_grid { 0 } else { 1 },
+                    cx.listener(|this, picked: &Vec<usize>, _, cx| {
+                        this.settings.albums_grid = picked.first() != Some(&1);
+                        this.save_settings();
+                        cx.notify();
+                    }),
+                ),
+                p,
+            ))
+    }
+
+    /// Whether the Settings page is what is seen: no songs found over it, and
+    /// no visualiser.
+    fn on_settings(&self, cx: &App) -> bool {
+        self.view == View::Settings && !self.visualizer_open && self.search.read(cx).value().trim().is_empty()
+    }
+
+    /// Empty the search on the Settings page and take the keyboard out of it:
+    /// left in a field that is no longer drawn, it would be lost to the
+    /// shortcuts. Says whether anything was being searched for.
+    fn end_settings_search(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        let field = self.settings_search.read(cx);
+        let searched = !field.value().trim().is_empty();
+        if field.focus_handle(cx).is_focused(window) {
+            self.focus.focus(window, cx);
+        }
+        self.settings_search.update(cx, |input, cx| input.set_value("", window, cx));
+        if searched {
+            self.page_scroll.set_offset(point(px(0.), px(0.)));
+        }
+        searched
     }
 
     /// Home: its sections in the user's order. Which there are and where
@@ -8794,7 +8828,7 @@ impl Shell {
 
     /// One line of the list Home's sections are arranged in: its name, what
     /// it shows, arrows to move it, and a switch.
-    fn home_bar(&self, section: crate::home::Section, on: bool, p: Palette, cx: &mut Context<Self>) -> AnyElement {
+    fn home_bar(&self, section: crate::home::Section, on: bool, p: Palette, cx: &mut Context<Self>) -> Setting {
         use crate::home;
         let arrow = |id: &'static str, icon: IconName, tip: &'static str, up: bool| {
             Button::new((id, section as usize))
@@ -8809,7 +8843,7 @@ impl Shell {
         // The banner stays at the top: it has a switch, and no arrows.
         let up = section.moves().then(|| arrow("home-up", IconName::ChevronUp, "Move up", true));
         let down = section.moves().then(|| arrow("home-down", IconName::ChevronDown, "Move down", false));
-        h_flex()
+        let bar = h_flex()
             .h(px(56.))
             .pl_4()
             .pr_3()
@@ -8836,8 +8870,8 @@ impl Shell {
                     let on = *on;
                     this.arrange_home(|sections| home::switched(sections, section, on), cx)
                 },
-            )))
-            .into_any_element()
+            )));
+        Setting::new(&[section.name(), section.what()], bar).apart(px(8.))
     }
 
     /// A row of cards under its section's name. It scrolls sideways; the
@@ -11210,7 +11244,9 @@ impl Render for Shell {
                 this.cycle_repeat(cx);
             }))
             .on_action(cx.listener(|this, _: &FocusSearch, window, cx| {
-                this.search.update(cx, |input, cx| input.focus(window, cx));
+                // The Settings page has a search of its own.
+                let field = if this.on_settings(cx) { this.settings_search.clone() } else { this.search.clone() };
+                field.update(cx, |input, cx| input.focus(window, cx));
             }))
             .on_action(cx.listener(|this, _: &ToggleNowPlaying, window, cx| this.toggle_now_playing(window, cx)))
             .on_action(cx.listener(|this, _: &GoBack, window, cx| this.go_back(window, cx)))
@@ -11368,6 +11404,16 @@ fn album_grid(room: f32) -> (usize, f32) {
     const GAP: f32 = 8.;
     let columns = (((room + GAP) / (CARD + GAP)).floor() as usize).max(1);
     (columns, (room + GAP) / columns as f32 - GAP)
+}
+
+/// A field to search with: a glass, what is typed, and a cross to empty it.
+fn search_box(input: &Entity<InputState>, width: Pixels, p: Palette) -> Div {
+    h_flex().w(width).h(px(36.)).px_3().rounded_full().bg(p.surface_container_high).child(
+        Input::new(input)
+            .appearance(false)
+            .cleanable(true)
+            .prefix(Icon::new(IconName::Search).small().text_color(p.on_surface_variant)),
+    )
 }
 
 /// How round the corners of the page's panel are.
@@ -11950,9 +11996,67 @@ fn filter_chip(id: impl Into<ElementId>, label: String, selected: bool, p: Palet
         .child(label)
 }
 
+/// What stands at the right of a setting. The names of its choices are words
+/// the setting is found by.
+trait SettingControl: IntoElement {
+    fn words(&self) -> String {
+        String::new()
+    }
+}
+
+impl SettingControl for Choice {
+    fn words(&self) -> String {
+        self.labels.join(" ")
+    }
+}
+
+impl SettingControl for Switch {}
+impl SettingControl for Button {}
+impl SettingControl for Div {}
+impl SettingControl for AnyElement {}
+
+/// A setting as the Settings page draws it, and what its search finds it by.
+struct Setting {
+    words: Words,
+    body: Div,
+    /// How far it keeps from the settings above and below. Of two that differ,
+    /// the wider counts.
+    gap: Pixels,
+}
+
+impl Setting {
+    fn new(words: &[&str], body: Div) -> Self {
+        Self { words: Words::new(words), body, gap: px(20.) }
+    }
+
+    /// More words to find it by, which its row does not say in so many words.
+    fn also(mut self, words: &str) -> Self {
+        self.words.add(words);
+        self
+    }
+
+    /// Something more that belongs to it, under its row.
+    fn below(mut self, part: impl IntoElement) -> Self {
+        self.body = v_flex().gap_5().child(self.body).child(part);
+        self
+    }
+
+    fn apart(mut self, gap: Pixels) -> Self {
+        self.gap = gap;
+        self
+    }
+}
+
 /// One row on the Settings page: label and detail on the left, control on the right.
-fn setting_row(label: impl IntoElement, detail: impl IntoElement, control: impl IntoElement, p: Palette) -> Div {
-    h_flex()
+fn setting_row(
+    label: impl Into<SharedString>,
+    detail: impl Into<SharedString>,
+    control: impl SettingControl,
+    p: Palette,
+) -> Setting {
+    let (label, detail) = (label.into(), detail.into());
+    let words = Words::new(&[&label, &detail, &control.words()]);
+    let body = h_flex()
         .gap_6()
         .items_center()
         .justify_between()
@@ -11963,7 +12067,86 @@ fn setting_row(label: impl IntoElement, detail: impl IntoElement, control: impl 
                 .child(div().child(label))
                 .child(div().text_xs().text_color(p.on_surface_variant).child(detail)),
         )
-        .child(control)
+        .child(control);
+    Setting { words, body, gap: px(20.) }
+}
+
+/// Settings that stand together on one of `SETTINGS_TABS`, under a heading.
+struct SettingsCard {
+    tab: &'static str,
+    title: Option<&'static str>,
+    settings: Vec<Setting>,
+}
+
+impl SettingsCard {
+    fn new(tab: &'static str, title: &'static str) -> Self {
+        Self { tab, title: Some(title), settings: Vec::new() }
+    }
+
+    fn untitled(tab: &'static str) -> Self {
+        Self { tab, title: None, settings: Vec::new() }
+    }
+
+    fn child(mut self, setting: Setting) -> Self {
+        self.settings.push(setting);
+        self
+    }
+
+    fn children(mut self, settings: impl IntoIterator<Item = Setting>) -> Self {
+        self.settings.extend(settings);
+        self
+    }
+
+    /// The card with only what `query` finds in it, if that is anything. The
+    /// card's heading and its tab's name find all of it.
+    fn found(mut self, query: &str) -> Option<Self> {
+        let (tab, title) = (self.tab, self.title.unwrap_or_default());
+        self.settings.retain_mut(|setting| {
+            setting.words.add(title);
+            setting.words.add(tab);
+            setting.words.found_by(query)
+        });
+        (!self.settings.is_empty()).then_some(self)
+    }
+
+    /// `searching`: it stands among cards of other tabs, so it says which
+    /// tab it is from.
+    fn draw(self, searching: bool, p: Palette) -> Div {
+        let title = self.title.or(searching.then_some(self.tab));
+        let from = (searching && title != Some(self.tab)).then_some(self.tab);
+        // A heading keeps its distance, however close the settings stand.
+        let mut above = title.map(|_| px(20.));
+        let settings = self.settings.into_iter().map(|setting| {
+            let gap = above.map_or(px(0.), |above| above.max(setting.gap));
+            above = Some(setting.gap);
+            setting.body.mt(gap)
+        });
+        v_flex()
+            .p_5()
+            .rounded(px(16.))
+            .bg(p.surface_container_low)
+            .children(title.map(|title| {
+                h_flex()
+                    .items_end()
+                    .gap_2()
+                    .child(div().font_family(DISPLAY_FONT).text_lg().font_weight(FontWeight::MEDIUM).child(title))
+                    // Raised by what the smaller type is lower by, onto the heading's line.
+                    .children(from.map(|tab| div().pb(px(1.)).text_sm().text_color(p.on_surface_variant).child(tab)))
+            }))
+            .children(settings)
+    }
+}
+
+/// The Shortcuts tab: every key and what it does.
+fn shortcut_settings() -> SettingsCard {
+    SettingsCard::new("Shortcuts", "Keyboard shortcuts").children(SHORTCUTS.iter().map(|(keys, what)| {
+        let row = h_flex()
+            .justify_between()
+            .items_center()
+            .child(div().child(*what))
+            .children(Keystroke::parse(keys).ok().map(Kbd::new));
+        Setting::new(&[what, keys], row).apart(px(12.))
+    }))
 }
 
 /// A part of a page under a heading.
@@ -12239,6 +12422,7 @@ mod tests {
         ring_turn, ruby_spread, should_fetch,
         artist_tracks, colour_pieces, drifted, held_tracks, mixed, no_rows_text, seek_redraw, server_playlist_detail, thin_out,
         unknown_tracks, wanted_pictures, gains_to_set, copy_to_ask, still_wanted,
+        SHORTCUTS, Setting, SettingControl as _, SettingsCard, div, segmented, shortcut_settings,
     };
     use crate::sources::{Codec, Conversion};
 
@@ -12991,5 +13175,46 @@ mod tests {
             );
             assert_eq!(no_rows_text(Some(3), loading, false, true), retry);
         }
+    }
+
+    /// A card as on the Playback tab, its rows drawn as nothing.
+    fn between_tracks() -> SettingsCard {
+        SettingsCard::new("Playback", "Between tracks")
+            .child(Setting::new(&["Crossfade", "The end of one track overlaps the start of the next."], div()))
+            .child(Setting::new(&["Fade on pause", "Instead of cutting."], div()).also("soften"))
+            .child(Setting::new(&["Gapless playback", "No silence between them."], div()))
+    }
+
+    fn rows_found(query: &str) -> usize {
+        between_tracks().found(query).map_or(0, |card| card.settings.len())
+    }
+
+    #[test]
+    fn a_search_leaves_a_card_the_settings_it_finds() {
+        assert_eq!(rows_found("fade"), 2);
+        assert_eq!(rows_found("gapless"), 1);
+        assert_eq!(rows_found("soften"), 1, "a word its row does not say");
+        assert!(between_tracks().found("equaliser").is_none(), "an empty card is not shown");
+    }
+
+    #[test]
+    fn a_card_s_heading_and_tab_find_all_that_is_in_it() {
+        assert_eq!(rows_found("between tracks"), 3);
+        assert_eq!(rows_found("playback"), 3);
+        assert_eq!(rows_found("playback pause"), 1);
+    }
+
+    #[test]
+    fn a_setting_is_found_by_the_names_of_its_choices() {
+        let control = segmented("levelling", &["Off", "Track", "Album"], 0, |_, _, _| {});
+        assert_eq!(control.words(), "Off Track Album");
+    }
+
+    #[test]
+    fn every_shortcut_is_found_by_what_it_does() {
+        for (_, what) in SHORTCUTS {
+            assert!(shortcut_settings().found(what).is_some(), "{what}");
+        }
+        assert_eq!(shortcut_settings().found("mute").map(|card| card.settings.len()), Some(1));
     }
 }
