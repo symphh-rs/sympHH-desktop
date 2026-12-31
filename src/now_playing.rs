@@ -20,8 +20,8 @@ pub struct Beside {
     pub art: f32,
     /// How wide the side with the name, the controls and the panel is.
     pub column: f32,
-    /// Volume and speed fit beside the transport, also with one of their
-    /// sliders out. Otherwise they have a row of their own under it.
+    /// Volume and speed fit beside the transport, also with the button for the
+    /// pitch. Otherwise they have a row of their own under it.
     pub pills_beside: bool,
 }
 
@@ -55,8 +55,8 @@ pub fn beside((width, height): (f32, f32)) -> Beside {
     /// The least the other side is left with.
     const REST: f32 = 360.;
     let art = (height - AROUND).min(width * 0.5).min(width - BETWEEN - REST).clamp(200., 720.);
-    /// The transport's 256, the two pills' 188 with 132 for a slider that is
-    /// out, and the gaps between them.
+    /// The transport's 256, the two pills' 188 with 89 for the button that keeps
+    /// the pitch, the gaps between them, and some room to spare.
     const IN_A_ROW: f32 = 588.;
     let column = width - BETWEEN - art;
     Beside { art, column, pills_beside: column >= IN_A_ROW }
@@ -103,8 +103,8 @@ mod tests {
     fn the_cover_on_the_left_leaves_room_for_the_rest() {
         assert_eq!(beside((1180., 608.)), Beside { art: 512., column: 592., pills_beside: true });
         // A tall window: half the width at most. The transport and the two
-        // pills with a slider out need 588, which is not there: the pills
-        // go under the transport.
+        // pills are given 588, which is not there: the pills go under the
+        // transport.
         assert_eq!(beside((1175., 1230.)), Beside { art: 587.5, column: 511.5, pills_beside: false });
         // The narrowest window: the other side keeps 360.
         assert_eq!(beside((860., 508.)), Beside { art: 412., column: 372., pills_beside: false });

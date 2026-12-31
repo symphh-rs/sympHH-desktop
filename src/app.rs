@@ -25,7 +25,7 @@ use gpui_kit::component::kbd::Kbd;
 use gpui_kit::component::menu::{ContextMenuExt as _, DropdownMenu as _, PopupMenuItem};
 use gpui_kit::component::slider::{Slider, SliderEvent, SliderState, SliderValue};
 use gpui_kit::component::{
-    Disableable as _, Icon, IconName, InteractiveElementExt as _, Placement, Selectable as _, Sizable as _, Theme, TitleBar, h_flex, v_flex,
+    Disableable as _, Icon, IconName, InteractiveElementExt as _, Placement, Selectable as _, Side, Sizable as _, Theme, TitleBar, h_flex, v_flex,
 };
 use gpui_kit::prelude::*;
 use gpui_kit::*;
@@ -177,12 +177,13 @@ const ABOUT_SERVICES: [Credit; 7] = [
 ];
 
 /// The software, data and fonts inside sympHH.
-const ABOUT_BUILT_WITH: [Credit; 15] = [
+const ABOUT_BUILT_WITH: [Credit; 16] = [
     Credit { role: "Language", name: "Rust", what: "The language sympHH is written in.", url: "https://www.rust-lang.org", icon: Lucide::Cog, picture: Some("credits/rust.png") },
     Credit { role: "Interface", name: "GPUI", what: "The interface framework from the Zed editor.", url: "https://github.com/zed-industries/gpui", icon: Lucide::AppWindow, picture: Some("credits/gpui.png") },
     Credit { role: "Widgets", name: "GPUI Kit", what: "Buttons, sliders, menus and the rest of the widgets, from Longbridge.", url: "https://github.com/longbridge/gpui-kit", icon: Lucide::Blocks, picture: Some("credits/gpui-kit.png") },
     Credit { role: "Icons", name: "Lucide", what: "The icons.", url: "https://lucide.dev", icon: Lucide::Shapes, picture: Some("credits/lucide.png") },
     Credit { role: "Audio", name: "rodio, Symphonia, opus1 and rubato", what: "Decoding, resampling and playing audio; opus1 decodes Opus.", url: "https://github.com/RustAudio/rodio", icon: Lucide::AudioWaveform, picture: Some("credits/rodio.png") },
+    Credit { role: "Speed", name: "timestretch", what: "Keeping the pitch when music plays faster or slower.", url: "https://github.com/robmorgan/timestretch-rs", icon: Lucide::Gauge, picture: None },
     Credit { role: "Tags", name: "Lofty", what: "Reading tags and embedded covers from music files.", url: "https://github.com/Serial-ATA/lofty-rs", icon: Lucide::Tags, picture: None },
     Credit { role: "Japanese words", name: "Lindera and IPADIC", what: "Splitting Japanese into words and finding their readings, with the IPA dictionary.", url: "https://github.com/lindera/lindera", icon: Lucide::Scissors, picture: Some("credits/lindera.png") },
     Credit { role: "Japanese dictionary", name: "SudachiDict", what: "A larger dictionary for Japanese readings, from Works Applications.", url: "https://github.com/WorksApplications/SudachiDict", icon: Lucide::BookA, picture: Some("credits/sudachidict.png") },
@@ -1641,7 +1642,7 @@ impl Shell {
         this.apply_volume(0.8);
         if let Some(player) = &this.player {
             player.set_effects(&this.settings.playback.effects);
-            player.set_speed(this.settings.playback.speed);
+            player.set_speed(this.settings.playback.speed, this.settings.playback.keep_pitch);
         }
         this.watch_playback_sliders(cx);
         this.watch_equaliser(window, cx);
@@ -4702,7 +4703,7 @@ impl Shell {
         self.playback_undo = None;
         if let Some(player) = &self.player {
             player.set_effects(&self.settings.playback.effects);
-            player.set_speed(self.settings.playback.speed);
+            player.set_speed(self.settings.playback.speed, self.settings.playback.keep_pitch);
             let current = self.current().map_or(0., |track| self.gain_of(track));
             let next = self.next_up.and_then(|n| self.queue.get(n)).map(|track| self.gain_of(track));
             let (playing, lined_up) = gains_to_set(current, next, self.gapless_queued, player.loaded());
@@ -4925,7 +4926,7 @@ impl Shell {
         let sound = card("Sound")
             .child(setting_row(
                 "Speed",
-                "Slower or faster playback. Pitch moves with it.",
+                "Slower or faster playback.",
                 h_flex()
                     .gap_3()
                     .items_center()
@@ -4945,6 +4946,15 @@ impl Shell {
                     ),
                 p,
             ))
+            .child(
+                setting_row(
+                    "Keep the pitch",
+                    "Voices stay as high as they are at any speed. Off, they go up and down with it, as on a tape.",
+                    toggle("keep-pitch", playback.keep_pitch, |this, on| this.settings.playback.keep_pitch = on, cx),
+                    p,
+                )
+                .also("speed tempo key nightcore slowed"),
+            )
             .child(setting_row(
                 "Balance",
                 "Shift the sound towards the left or right speaker.",
@@ -6379,11 +6389,14 @@ impl Shell {
 
         // Volume and speed sit under the transport as two small pills. Each
         // shows its value; hovering one slides its slider out, and pressing
-        // its button mutes, or steps to the next speed.
+        // its button mutes, or steps to the next speed. The slider lies over
+        // what is beside the pill, so that no button moves away from under
+        // the pointer on its way there.
         let volume = single(self.volume.read(cx).value());
         let speed = self.settings.playback.speed;
         let open = self.open_pill;
-        let pill = |id: &'static str| {
+        let pill = |id: &'static str, to: Side| {
+            let out = open == Some(id);
             h_flex()
                 .id(id)
                 // Opened by the pointer arriving; closed by the window's own
@@ -6400,7 +6413,7 @@ impl Shell {
                     let bounds = self.pill_bounds.clone();
                     canvas(
                         move |area, _, _| {
-                            if open == Some(id) {
+                            if out {
                                 bounds.set(area);
                             }
                         },
@@ -6408,6 +6421,11 @@ impl Shell {
                     )
                     .absolute()
                     .inset_0()
+                    // The slider belongs to it.
+                    .when(out, |area| match to {
+                        Side::Left => area.left(-SLIDER_OUT),
+                        Side::Right => area.right(-SLIDER_OUT),
+                    })
                 })
                 .h(px(40.))
                 .px_1()
@@ -6415,12 +6433,29 @@ impl Shell {
                 .items_center()
                 .rounded(px(20.))
                 .hover(|s| s.bg(p.surface_container_high))
+                .when(out, |pill| match to {
+                    Side::Left => pill.bg(p.surface_container_high).rounded_l(px(0.)),
+                    Side::Right => pill.bg(p.surface_container_high).rounded_r(px(0.)),
+                })
         };
         let value = |text: String| div().w(px(48.)).text_sm().text_center().text_color(p.on_surface_variant).child(text);
-        let reveal = |group: &'static str, slider: Slider| {
-            (open == Some(group)).then(|| div().w(px(120.)).mx(px(6.)).child(slider))
+        let reveal = |group: &'static str, to: Side, slider: Slider| {
+            (open == Some(group)).then(|| {
+                let out = h_flex()
+                    .absolute()
+                    .top_0()
+                    .h_full()
+                    .w(SLIDER_OUT)
+                    .occlude()
+                    .bg(p.surface_container_high)
+                    .child(div().flex_1().child(slider));
+                deferred(match to {
+                    Side::Left => out.right(relative(1.)).pl(px(14.)).pr(px(6.)).rounded_l(px(20.)),
+                    Side::Right => out.left(relative(1.)).pl(px(6.)).pr(px(14.)).rounded_r(px(20.)),
+                })
+            })
         };
-        let volume_pill = pill("page-volume")
+        let volume_pill = pill("page-volume", Side::Right)
             .child(
                 icon_button(
                     "page-mute",
@@ -6430,14 +6465,30 @@ impl Shell {
                 .on_click(cx.listener(|this, _, window, cx| this.toggle_mute(window, cx))),
             )
             .child(value(if self.muted.is_some() { "Muted".to_string() } else { format!("{:.0}%", volume * 100.) }))
-            .children(reveal("page-volume", Slider::new(&self.volume).accessibility_label("Volume")));
-        // Mirrored, so this one opens towards the middle too.
-        let speed_pill = pill("page-speed")
-            .children(reveal("page-speed", Slider::new(&self.speed_slider).accessibility_label("Speed")))
+            .children(reveal("page-volume", Side::Right, Slider::new(&self.volume).accessibility_label("Volume")));
+        // Mirrored, so this one opens towards the middle too. Whether the pitch
+        // is kept can be heard only at another speed, so its button stays in
+        // sight there and otherwise comes out with the slider.
+        let (changed, keeps) = ((speed - 1.).abs() > 0.001, self.settings.playback.keep_pitch);
+        let speed_pill = pill("page-speed", Side::Left)
+            .children(reveal("page-speed", Side::Left, Slider::new(&self.speed_slider).accessibility_label("Speed")))
+            .children((changed || open == Some("page-speed")).then(|| {
+                Button::new("page-keep-pitch")
+                    .ghost()
+                    .small()
+                    .rounded(ButtonRounded::Size(px(20.)))
+                    .label("Keep pitch")
+                    .tooltip(if keeps { "Voices stay as high as they are" } else { "Voices go up and down with the speed" })
+                    .selected(keeps)
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.settings.playback.keep_pitch = !this.settings.playback.keep_pitch;
+                        this.playback_changed(true, cx);
+                    }))
+            }))
             .child(value(format!("{speed:.2}×")))
             .child(
                 icon_button("page-speed-step", Lucide::Gauge, "Next speed preset")
-                    .selected((speed - 1.).abs() > 0.001)
+                    .selected(changed)
                     .on_click(cx.listener(|this, _, window, cx| this.step_speed(window, cx))),
             );
 
@@ -12588,6 +12639,10 @@ fn icon_button(id: &'static str, icon: impl Into<Icon>, tooltip: &'static str) -
 /// How lively the music counts as when it isn't being measured, 0..=1.
 const QUIET_ENERGY: f32 = 0.33;
 
+/// How far the slider of the volume and of the speed comes out beside them on
+/// the now-playing page.
+const SLIDER_OUT: Pixels = px(140.);
+
 /// How much of its colour the seek bar's line keeps where the track is not here
 /// yet.
 const YET_TO_COME: f32 = 0.4;
@@ -12800,7 +12855,7 @@ mod tests {
 
     #[test]
     fn every_credit_says_what_for_and_where() {
-        assert_eq!((ABOUT_SERVICES.len(), ABOUT_BUILT_WITH.len(), ABOUT_INSPIRED_BY.len()), (7, 15, 7));
+        assert_eq!((ABOUT_SERVICES.len(), ABOUT_BUILT_WITH.len(), ABOUT_INSPIRED_BY.len()), (7, 16, 7));
         let all: Vec<&Credit> = ABOUT_SERVICES.iter().chain(&ABOUT_BUILT_WITH).chain(&ABOUT_INSPIRED_BY).collect();
         for credit in &all {
             let name = credit.name;
@@ -12837,7 +12892,7 @@ mod tests {
         }
         // Each is told apart by its icon within its act, as far as that goes.
         let icons = |act: &[Credit]| act.iter().map(|credit| format!("{:?}", credit.icon)).collect::<HashSet<_>>().len();
-        assert_eq!((icons(&ABOUT_SERVICES), icons(&ABOUT_BUILT_WITH), icons(&ABOUT_INSPIRED_BY)), (7, 15, 7));
+        assert_eq!((icons(&ABOUT_SERVICES), icons(&ABOUT_BUILT_WITH), icons(&ABOUT_INSPIRED_BY)), (7, 16, 7));
     }
 
     #[test]
