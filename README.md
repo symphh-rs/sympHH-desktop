@@ -165,7 +165,9 @@ Open **Sources** and choose **Add folder** or **Add server**.
 - Your password is used once to sign in and is never saved. Only a sign-in
   token is kept, in the system keychain, or in a file only you can read if no
   keychain is available.
-- Remote tracks are downloaded in full before they play.
+- A song from a server plays while the rest of it is still being fetched. If
+  the connection drops, it is taken up where it stopped; on a line slower than
+  the music the song stops now and then to wait for more.
 - The switch beside a source hides its songs everywhere, without removing it.
   Likes and playlists come back with it when you switch it on again.
 - **Options** beside a Navidrome or other Subsonic server lists its libraries.
