@@ -10,7 +10,7 @@ use std::cell::Cell;
 use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU64};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Duration;
 
 use gpui_kit::assets::IconName as Lucide;
@@ -51,7 +51,7 @@ use crate::resample::{Quality, Resampling};
 use crate::scrobble::{Listening, Reporter};
 use crate::settings_search::Words;
 use crate::sources::subsonic::{PlaylistInfo, ServerLibrary};
-use crate::sources::{self, Conversion, Fetched, ServerKind, Song};
+use crate::sources::{self, Conversion, Fetched, ServerKind, Song, Waiting};
 use crate::words::plural;
 
 const ROW: Pixels = px(56.);
@@ -60,6 +60,10 @@ const ROW: Pixels = px(56.);
 const STILL_PLAYING_EVERY: Duration = Duration::from_secs(30);
 /// How long a track may be waited for before it is said.
 const SAY_AFTER: Duration = Duration::from_millis(500);
+/// A song put on this soon after another one is one of several that are passed
+/// by, and is fetched only once it has been on for a moment.
+const HURRY: Duration = Duration::from_millis(700);
+const SETTLES: Duration = Duration::from_millis(350);
 /// A track that breaks off this few seconds after the place where it did so
 /// before gets no further by being asked for again.
 const NO_FURTHER: f32 = 5.;
@@ -1251,6 +1255,14 @@ pub struct Shell {
     streaming_slider: Entity<SliderState>,
     /// The track being fetched to follow the playing one, and as what copy.
     preloading: Option<(TrackKey, Option<Conversion>)>,
+    /// The fetching of the track that is on, and of the one to follow, while
+    /// they are waited for. Without these they are given up.
+    waiting: Option<Waiting>,
+    waiting_next: Option<Waiting>,
+    /// When the track that is on was put on, and whether that was right after
+    /// another one: somebody is pressing "next" again and again.
+    put_on: Option<std::time::Instant>,
+    hurried: bool,
     /// The next track is already lined up in the player for a gapless join.
     gapless_queued: bool,
     /// What holds the audio of that one, when it is a server's.
@@ -1590,6 +1602,10 @@ impl Shell {
             song_cache_slider,
             streaming_slider,
             preloading: None,
+            waiting: None,
+            waiting_next: None,
+            put_on: None,
+            hurried: false,
             gapless_queued: false,
             lined_up: None,
             blend_next: None,
@@ -3020,9 +3036,12 @@ impl Shell {
         self.close_lyric_timing(cx);
         let (generation, online) = (self.generation, self.settings.auto_fetch);
         let choice = self.lyrics_choice(&track.key());
+        // The same as for the song itself: none are looked for in passing.
+        let settles = self.settles();
+        let executor = cx.background_executor().clone();
         // Lines and their readings are worked out off the UI thread: the first
         // Japanese line loads a dictionary.
-        let task = cx.background_executor().spawn(async move {
+        let find = async move {
             let found = sources::lyrics(&source, &track, online, choice)?;
             let origin = found.as_ref().map(|found| (found.origin, found.other));
             let longer = found.as_ref().is_some_and(|found| crate::library::runs_past(&found.text, track.secs));
@@ -3034,9 +3053,15 @@ impl Shell {
             let texts: Vec<String> = lines.iter().map(|l| l.text.clone()).collect();
             let language = sources::translate::source_language(&texts, japanese);
             anyhow::Ok((lines, readings, ruby, language, origin, longer, read_with))
-        });
+        };
         cx.spawn(async move |this, cx| {
-            let result = task.await;
+            if !settles.is_zero() {
+                executor.timer(settles).await;
+                if !this.update(cx, |this, _| this.generation == generation).unwrap_or(false) {
+                    return;
+                }
+            }
+            let result = executor.spawn(find).await;
             this.update(cx, |this, cx| {
                 // Another track started meanwhile.
                 if this.generation != generation {
@@ -3720,11 +3745,20 @@ impl Shell {
         self.start_current(window, cx);
     }
 
+    /// How long the track that is on has yet to stay on before a server is asked
+    /// for anything of it. Nothing unless it is one of several in a row.
+    fn settles(&self) -> Duration {
+        let on_for = self.put_on.map_or(SETTLES, |put_on| put_on.elapsed());
+        if self.hurried { SETTLES.saturating_sub(on_for) } else { Duration::ZERO }
+    }
+
     /// Forget everything that belonged to the previous track. Leaves the sound alone.
     fn begin_track(&mut self, cx: &mut Context<Self>) {
         self.track_over();
         self.generation += 1;
         self.loading = false;
+        self.waiting = None;
+        self.hurried = self.put_on.replace(std::time::Instant::now()).is_some_and(|before| before.elapsed() < HURRY);
         self.taken_up = None;
         self.elapsed = 0;
         self.gapless_queued = false;
@@ -3892,6 +3926,7 @@ impl Shell {
         self.save_settings();
         self.preloaded = None;
         self.preloading = None;
+        self.waiting_next = None;
         self.plan_next(cx);
         cx.notify();
     }
@@ -3942,7 +3977,7 @@ impl Shell {
             _ => {
                 let (_, _, fetched) = self.preloaded.take()?;
                 let copy = fetched.arrived.converted;
-                match self.take_in(&track, open_song(fetched)) {
+                match self.take_in(&track, open_song(fetched, &AtomicBool::new(false))) {
                     // A copy that will not play: the song itself is fetched in its turn.
                     (Err(err), _) if copy => {
                         log::warn!("a converted copy would not play ({err:#}); the song itself is fetched");
@@ -4006,6 +4041,10 @@ impl Shell {
         // way already, as the one that was to follow.
         self.keep_hold(None);
         self.preloading = None;
+        self.waiting_next = None;
+        let waiting = Waiting::default();
+        let stop = waiting.stop();
+        self.waiting = Some(waiting);
         let begun = self
             .preloaded
             .take_if(|(_, _, fetched)| !fetched.song.is_here())
@@ -4015,18 +4054,25 @@ impl Shell {
             .map(|(_, _, fetched)| fetched);
         let (limit, keep) = (self.song_cache_limit(), self.songs_in_use());
         let wanted_track = track.clone();
-        let task = cx.background_executor().spawn(async move {
-            let fetched = match begun {
-                Some(fetched) => fetched,
-                None => sources::song(&source, &wanted_track, copy, limit, &keep)?,
-            };
-            anyhow::Ok(open_song(fetched))
-        });
+        let settles = if begun.is_none() { self.settles() } else { Duration::ZERO };
+        let executor = cx.background_executor().clone();
         cx.spawn(async move |this, cx| {
+            // A server is not asked for songs that are only passed by.
+            if !settles.is_zero() {
+                executor.timer(settles).await;
+            }
+            let given_up = stop.clone();
+            let task = executor.spawn(async move {
+                let fetched = match begun {
+                    Some(fetched) => fetched,
+                    None => sources::song(&source, &wanted_track, copy, limit, &keep, &stop)?,
+                };
+                anyhow::Ok(open_song(fetched, &stop))
+            });
             let result = task.await;
             this.update(cx, |this, cx| {
                 // Something else was started while this downloaded.
-                if this.generation != generation {
+                if this.generation != generation || given_up.load(Ordering::Relaxed) {
                     return;
                 }
                 let converted = result.as_ref().is_ok_and(|opened| opened.arrived.converted);
@@ -4169,14 +4215,17 @@ impl Shell {
             }
         }
         self.preloading = Some(wanted.clone());
+        let waiting = Waiting::default();
+        let (stop, given_up) = (waiting.stop(), waiting.stop());
+        self.waiting_next = Some(waiting);
         let next = track.clone();
-        let task = cx.background_executor().spawn(async move { sources::song(&source, &next, copy, limit, &keep) });
+        let task = cx.background_executor().spawn(async move { sources::song(&source, &next, copy, limit, &keep, &stop) });
         cx.spawn(async move |this, cx| {
             let result = task.await;
             this.update(cx, |this, _| {
                 // Still the song that is to follow, and still as the settings
                 // ask: they may have been changed while it was on its way.
-                if this.preloading.as_ref() == Some(&wanted) {
+                if this.preloading.as_ref() == Some(&wanted) && !given_up.load(Ordering::Relaxed) {
                     this.preloading = None;
                     let (key, copy) = wanted;
                     match result {
@@ -12028,10 +12077,10 @@ struct Opened {
 }
 
 /// Decode the beginning of what was fetched. Not for the thread that draws:
-/// more of the song may have to come first.
-fn open_song(fetched: Fetched) -> Opened {
+/// more of the song may have to come first. `stop` ends that.
+fn open_song(fetched: Fetched, stop: &AtomicBool) -> Opened {
     let Fetched { song, arrived } = fetched;
-    Opened { audio: song.open(), song, arrived }
+    Opened { audio: song.open_unless(stop), song, arrived }
 }
 
 /// Whether a song that was fetched as `asked` is what would be fetched
