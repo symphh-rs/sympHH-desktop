@@ -7308,7 +7308,7 @@ dependencies = [
 
 [[package]]
 name = "symphh"
-version = "0.0.12-beta"
+version = "0.0.13-beta"
 dependencies = [
  "anyhow",
  "embed-resource",
