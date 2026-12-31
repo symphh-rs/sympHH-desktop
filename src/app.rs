@@ -169,7 +169,7 @@ const ABOUT_SERVICES: [Credit; 7] = [
     Credit { role: "Album covers", name: "Cover Art Archive", what: "Album covers, a joint project of MusicBrainz and the Internet Archive.", url: "https://coverartarchive.org", icon: Lucide::Images, picture: None },
     Credit { role: "Translation", name: "MyMemory", what: "Machine translation of lyrics, within its free daily allowance.", url: "https://mymemory.translated.net", icon: Lucide::Languages, picture: Some("credits/mymemory.png") },
     Credit { role: "Headphone profiles", name: "AutoEq", what: "Equaliser profiles for thousands of measured headphones, by Jaakko Pasanen.", url: "https://github.com/jaakkopasanen/AutoEq", icon: Lucide::Headphones, picture: None },
-    Credit { role: "Code, builds, updates", name: "GitHub", what: "Hosts the source code, builds the releases and serves the updates.", url: "https://github.com/symphh-rs/symphh-player", icon: Lucide::Github, picture: Some("credits/github.png") },
+    Credit { role: "Code, builds, updates", name: "GitHub", what: "Hosts the source code, builds the releases and serves the updates.", url: "https://github.com/symphh-rs/sympHH-desktop", icon: Lucide::Github, picture: Some("credits/github.png") },
 ];
 
 /// The software, data and fonts inside sympHH.
@@ -8264,7 +8264,7 @@ impl Shell {
                                     .primary()
                                     .icon(Icon::new(Lucide::Github))
                                     .label("Source code")
-                                    .on_click(|_, _, cx| cx.open_url("https://github.com/symphh-rs/symphh-player")),
+                                    .on_click(|_, _, cx| cx.open_url("https://github.com/symphh-rs/sympHH-desktop")),
                             )
                             .child(
                                 pill("about-releases")

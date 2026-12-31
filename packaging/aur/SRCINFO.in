@@ -2,7 +2,7 @@ pkgbase = symphh-bin
 	pkgdesc = A Material-style music player for local folders, Navidrome/Subsonic and Jellyfin
 	pkgver = @PKGVER@
 	pkgrel = 1
-	url = https://github.com/symphh-rs/symphh-player
+	url = https://github.com/symphh-rs/sympHH-desktop
 	arch = x86_64
 	license = GPL-3.0-only
 	depends = alsa-lib
@@ -21,7 +21,7 @@ pkgbase = symphh-bin
 	conflicts = symphh
 	options = !strip
 	options = !debug
-	source = https://github.com/symphh-rs/symphh-player/releases/download/v@VERSION@/symphh-@VERSION@-linux-x86_64.tar.gz
+	source = https://github.com/symphh-rs/sympHH-desktop/releases/download/v@VERSION@/symphh-@VERSION@-linux-x86_64.tar.gz
 	sha256sums = @SHA256@
 
 pkgname = symphh-bin

@@ -4,7 +4,7 @@ version = "0.0.15-beta"
 edition = "2024"
 description = "A Material-style music player for local folders, Navidrome/Subsonic and Jellyfin"
 license = "GPL-3.0-only"
-repository = "https://github.com/symphh-rs/symphh-player"
+repository = "https://github.com/symphh-rs/sympHH-desktop"
 
 [dependencies]
 anyhow = "1.0.105"

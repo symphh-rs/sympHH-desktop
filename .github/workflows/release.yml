@@ -10,7 +10,7 @@
 # "latest". Its files have no version in their names, so their links never
 # change:
 #
-#   https://github.com/symphh-rs/symphh-player/releases/download/latest/symphh-latest-linux-x86_64.tar.gz
+#   https://github.com/symphh-rs/sympHH-desktop/releases/download/latest/symphh-latest-linux-x86_64.tar.gz
 #
 # Installed copies never update to it: they only look at version tags.
 #

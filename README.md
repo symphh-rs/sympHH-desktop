@@ -116,7 +116,7 @@ is untested and there is no macOS build yet.
 ## Install
 
 Download the installer for your system from the
-[latest release](https://github.com/symphh-rs/symphh-player/releases).
+[latest release](https://github.com/symphh-rs/sympHH-desktop/releases).
 
 - **Linux** (x86_64): unpack the `.tar.gz` and run `./install.sh`. It
   installs for your user only, into `~/.local`, and adds sympHH to the
@@ -134,9 +134,9 @@ Download the installer for your system from the
 
 Every change to the code is built as well. These links never change and always
 give the newest build:
-[Linux](https://github.com/symphh-rs/symphh-player/releases/download/latest/symphh-latest-linux-x86_64.tar.gz),
-[Windows](https://github.com/symphh-rs/symphh-player/releases/download/latest/symphh-latest-windows-x86_64-setup.exe),
-[macOS](https://github.com/symphh-rs/symphh-player/releases/download/latest/symphh-latest-macos-arm64.dmg).
+[Linux](https://github.com/symphh-rs/sympHH-desktop/releases/download/latest/symphh-latest-linux-x86_64.tar.gz),
+[Windows](https://github.com/symphh-rs/sympHH-desktop/releases/download/latest/symphh-latest-windows-x86_64-setup.exe),
+[macOS](https://github.com/symphh-rs/sympHH-desktop/releases/download/latest/symphh-latest-macos-arm64.dmg).
 They may have bugs that the numbered versions don't, and update themselves only
 to the next numbered version.
 
@@ -199,7 +199,7 @@ With **Settings → Library → Fetch missing lyrics and covers** (on by default
 
 With **Settings → Library → Update automatically** (on by default):
 
-- [GitHub](https://github.com/symphh-rs/symphh-player/releases) for the list
+- [GitHub](https://github.com/symphh-rs/sympHH-desktop/releases) for the list
   of releases and the update itself. Nothing about you or your library is
   sent.
 

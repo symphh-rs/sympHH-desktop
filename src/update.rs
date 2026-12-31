@@ -18,8 +18,8 @@ use anyhow::{Context as _, Result, bail};
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
 
-pub const REPOSITORY: &str = "symphh-rs/symphh-player";
-pub const RELEASES_PAGE: &str = "https://github.com/symphh-rs/symphh-player/releases";
+pub const REPOSITORY: &str = "symphh-rs/sympHH-desktop";
+pub const RELEASES_PAGE: &str = "https://github.com/symphh-rs/sympHH-desktop/releases";
 pub const CURRENT: &str = env!("CARGO_PKG_VERSION");
 /// Where the Windows installer lists sympHH among the installed apps: its
 /// `AppId` in `packaging/windows/symphh.iss`, plus Inno Setup's `_is1`.
