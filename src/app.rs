@@ -3793,10 +3793,21 @@ impl Shell {
 
     /// This is what holds the audio of the track that is on. What held the
     /// one before is let go of, and if that was still on its way it stops
-    /// coming.
+    /// coming. The engine has it for some minutes more, for when it is gone
+    /// back to.
     fn keep_hold(&mut self, song: Option<Song>) {
         self.coming = matches!(&song, Some(Song::Arriving(song)) if !song.is_over());
         self.playing_song = song;
+    }
+
+    /// How much of the track that is on is here, from its beginning on, as a
+    /// part of the whole. 1 where none of it has to come, or nobody can tell.
+    fn loaded(&self) -> f32 {
+        match &self.playing_song {
+            Some(song) => song.loaded().unwrap_or(1.),
+            None if self.loading => 0.,
+            None => 1.,
+        }
     }
 
     /// The song cache's size limit, or `None` when songs are kept in memory.
@@ -5966,7 +5977,8 @@ impl Shell {
 
     /// The seek bar of the now-playing page and the bottom bar, in the colours
     /// of the cover. The played part is a wave while music plays (if that
-    /// setting is on); click anywhere on it to seek.
+    /// setting is on), and the rest is fainter where the track has yet to
+    /// arrive; click anywhere on it to seek.
     fn wavy_seek(
         &self,
         id: &'static str,
@@ -5987,6 +5999,7 @@ impl Shell {
             None if secs > 0 => (position / secs as f32).clamp(0., 1.),
             None => 0.,
         };
+        let loaded = self.loaded();
         let (wavy, animated) = (self.settings.wavy_seek, self.settings.animate_progress);
         let drift = if animated { self.visual_drift } else { 0. };
         let ink = Ink::Flow { colours: self.flow.shown().clone(), drift };
@@ -6050,13 +6063,16 @@ impl Shell {
                         let thumb = Bounds::new(point(split - px(2.), mid - px(10.)), size(px(4.), px(20.)));
                         window.paint_quad(fill(thumb, ink.at(fraction)).corner_radii(px(2.)));
                         let rest_left = split + px(8.);
-                        if rest_left < left + width {
-                            let rest = Bounds::new(
-                                point(rest_left, mid - px(2.)),
-                                size(left + width - rest_left, px(4.)),
-                            );
-                            window.paint_quad(fill(rest, p.secondary_container).corner_radii(px(2.)));
+                        let mut line = |to: Pixels, colour: Hsla| {
+                            if rest_left < to {
+                                let line = Bounds::new(point(rest_left, mid - px(2.)), size(to - rest_left, px(4.)));
+                                window.paint_quad(fill(line, colour).corner_radii(px(2.)));
+                            }
+                        };
+                        if loaded < 1. {
+                            line(left + width, p.secondary_container.opacity(YET_TO_COME));
                         }
+                        line(left + width * loaded.min(1.), p.secondary_container);
                         if every_frame {
                             window.request_animation_frame();
                         }
@@ -11050,7 +11066,11 @@ impl Render for SeekBar {
             let width = f32::from(cell.get().size.width);
             let every_frame = shell.settings.wavy_seek || shell.settings.animate_progress;
             let wait = seek_redraw(every_frame, width, secs, shell.settings.playback.speed);
-            (shell.wavy_seek(id, cell, p, cx).into_any_element(), wait.filter(|_| moving))
+            // A track that is still arriving shows how far it has come, also
+            // while it stands still.
+            let arrives = (shell.coming || shell.loading).then_some(Duration::from_millis(100));
+            let wait = [wait.filter(|_| moving), arrives].into_iter().flatten().min();
+            (shell.wavy_seek(id, cell, p, cx).into_any_element(), wait)
         });
         let Ok((bar, wait)) = drawn else { return div().into_any_element() };
         self.wake = wait.map(|wait| wake_after(wait, cx));
@@ -12379,6 +12399,10 @@ fn icon_button(id: &'static str, icon: impl Into<Icon>, tooltip: &'static str) -
 
 /// How lively the music counts as when it isn't being measured, 0..=1.
 const QUIET_ENERGY: f32 = 0.33;
+
+/// How much of its colour the seek bar's line keeps where the track is not here
+/// yet.
+const YET_TO_COME: f32 = 0.4;
 
 /// How long the seek bar can wait before it is drawn again while music plays.
 /// `None` means it is drawn with every frame of the screen, which the moving

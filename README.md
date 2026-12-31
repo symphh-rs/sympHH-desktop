@@ -168,6 +168,8 @@ Open **Sources** and choose **Add folder** or **Add server**.
 - A song from a server plays while the rest of it is still being fetched. If
   the connection drops, it is taken up where it stopped; on a line slower than
   the music the song stops now and then to wait for more.
+  The seek bar is fainter where the song is not here yet. A song you leave
+  stays for up to ten minutes, so that going back to it need not start over.
 - The switch beside a source hides its songs everywhere, without removing it.
   Likes and playlists come back with it when you switch it on again.
 - **Options** beside a Navidrome or other Subsonic server lists its libraries.
