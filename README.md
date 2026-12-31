@@ -54,16 +54,22 @@ is untested and there is no macOS build yet.
 - **Playback** with a queue, shuffle, repeat, seeking and volume. The queue and
   your place in it come back after a restart. It plays MP3, AAC, FLAC, Vorbis,
   Opus and WAV.
-- **Playback options:** a ten-band equaliser with presets, volume levelling
-  from ReplayGain, crossfade, gapless playback, speed, balance, mono, a sleep
-  timer and stop-after-track. Levelling has a pre-amp, and a level for songs
-  without ReplayGain data. Songs at another sample rate than the output's are
-  converted by a proper resampler with a choice of quality, and loud sound is
-  limited rather than clipped. Songs in 5.1 and other surround layouts are
-  mixed down to stereo, the centre and the surrounds into both sides, at a
-  level you can choose. The now-playing page shows the song's quality, which
-  opens Audio info: the path the sound takes from the file to the output. One
-  button puts all of these options back to how they came.
+- **Equaliser:** ten sliders with presets, or parametric with bands at any
+  frequency that you drag on the curve. It takes profiles for thousands of
+  headphones from [AutoEq](https://github.com/jaakkopasanen/AutoEq), or one
+  from a file for Equalizer APO, keeps your own curves, and can keep a
+  separate one for each output.
+- **Playback options:** volume levelling from ReplayGain, crossfade that can
+  leave albums whole, gapless playback, speed, balance, mono, a sleep timer
+  and stop-after-track. The music can pause when your headphones come out, and
+  go on with other songs when the queue ends. Levelling has a pre-amp, and a
+  level for songs without ReplayGain data. Songs at another sample rate than
+  the output's are converted by a proper resampler with a choice of quality,
+  and loud sound is limited rather than clipped. Songs in 5.1 and other
+  surround layouts are mixed down to stereo, the centre and the surrounds into
+  both sides, at a level you can choose. The now-playing page shows the song's
+  quality, which opens Audio info: the path the sound takes from the file to
+  the output. One button puts all of these options back to how they came.
 - **Tracks, liked songs and playlists.** Likes and the playlists you make in
   sympHH are kept on your computer; they are not synced to a server. Playlists
   kept on a Navidrome or other Subsonic server, smart playlists included, are
@@ -201,6 +207,12 @@ chose is not there:
   dictionary's file as the Lindera project publishes it. It is checked
   against a checksum built into sympHH. Nothing about you or your library is
   sent.
+
+Only when you press **Settings → Equaliser → Find your headphones**:
+
+- [GitHub](https://github.com/jaakkopasanen/AutoEq), for AutoEq's list of
+  headphones, kept for two weeks, and the profile you pick. Nothing about you
+  or your library is sent.
 
 Only when you press **Translate to English** on the lyrics panel:
 
