@@ -12,6 +12,7 @@
 
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use anyhow::{Context as _, Result, bail};
@@ -118,6 +119,8 @@ struct Release {
 #[derive(Deserialize)]
 struct Asset {
     name: String,
+    #[serde(default)]
+    size: u64,
     browser_download_url: String,
 }
 
@@ -128,6 +131,8 @@ pub struct Offer {
     /// Where this system's program file and the checksum list are. `None`
     /// when the release has no file for this system.
     download: Option<(String, String)>,
+    /// How large the program file is, in bytes; 0 when GitHub did not say.
+    pub size: u64,
 }
 
 impl Offer {
@@ -149,10 +154,12 @@ fn newest(reply: &str, current: &str, asset: Option<&str>) -> Result<Option<Offe
         .filter(|(version, _)| *version > current && (current.is_prerelease() || !version.is_prerelease()))
         .max_by(|a, b| a.0.cmp(&b.0));
     Ok(best.map(|(_, release)| {
-        let find = |name: &str| release.assets.iter().find(|a| a.name == name).map(|a| a.browser_download_url.clone());
+        let file = |name: &str| release.assets.iter().find(|a| a.name == name);
+        let find = |name: &str| file(name).map(|a| a.browser_download_url.clone());
         Offer {
             version: release.tag_name.trim_start_matches('v').to_string(),
             download: asset.and_then(|name| Some((find(name)?, find("SHA256SUMS")?))),
+            size: asset.and_then(file).map_or(0, |a| a.size),
         }
     }))
 }
@@ -211,9 +218,42 @@ pub fn staged() -> Option<(String, PathBuf)> {
     Some((version, file))
 }
 
+/// How much of a download has arrived, in percent.
+pub fn percent(got: u64, size: u64) -> u8 {
+    (got * 100 / size.max(1)).min(100) as u8
+}
+
+/// How much of a download has arrived, like "31 of 74 MB".
+pub fn amount(got: u64, size: u64) -> String {
+    let mb = |bytes: u64| (bytes as f64 / 1e6).round();
+    format!("{} of {} MB", mb(got), mb(size.max(got)))
+}
+
+/// Fetch a file and return its checksum. `got` counts the bytes that have
+/// arrived, for whoever shows it. Blocking.
+fn fetch(url: &str, to: &Path, got: &AtomicU64) -> Result<String> {
+    let mut response = agent(1800).get(url).call().context("downloading the update")?;
+    let mut reader = response.body_mut().as_reader();
+    let mut file = std::fs::File::create(to).with_context(|| format!("creating {}", to.display()))?;
+    let mut hasher = Sha256::new();
+    let mut buffer = vec![0; 1 << 16];
+    loop {
+        let read = reader.read(&mut buffer).context("downloading the update")?;
+        if read == 0 {
+            break;
+        }
+        hasher.update(&buffer[..read]);
+        file.write_all(&buffer[..read])?;
+        got.fetch_add(read as u64, Ordering::Relaxed);
+    }
+    file.sync_all()?;
+    Ok(hasher.finalize().iter().map(|byte| format!("{byte:02x}")).collect())
+}
+
 /// Download an offered release and check it against the release's checksum
-/// list. Blocking; afterwards `staged()` returns it.
-pub fn download(offer: &Offer) -> Result<()> {
+/// list. `got` counts the bytes that have arrived. Blocking; afterwards
+/// `staged()` returns it.
+pub fn download(offer: &Offer, got: &AtomicU64) -> Result<()> {
     let name = asset_name().context("releases have no build for this system")?;
     let (program_url, sums_url) = offer.download.as_ref().context("this release has no build for this system")?;
     let sums = agent(30).get(sums_url).call()?.body_mut().read_to_string().context("reading the checksum list")?;
@@ -222,27 +262,9 @@ pub fn download(offer: &Offer) -> Result<()> {
     let dir = staging_dir()?;
     let partial = dir.join("program.part");
     let _ = std::fs::remove_file(dir.join("version"));
-    {
-        let mut response = agent(1800).get(program_url).call().context("downloading the update")?;
-        let mut reader = response.body_mut().as_reader();
-        let mut file = std::fs::File::create(&partial).with_context(|| format!("creating {}", partial.display()))?;
-        let mut hasher = Sha256::new();
-        let mut buffer = vec![0; 1 << 16];
-        loop {
-            let read = reader.read(&mut buffer).context("downloading the update")?;
-            if read == 0 {
-                break;
-            }
-            hasher.update(&buffer[..read]);
-            file.write_all(&buffer[..read])?;
-        }
-        file.sync_all()?;
-        let actual: String = hasher.finalize().iter().map(|byte| format!("{byte:02x}")).collect();
-        if actual != expected {
-            drop(file);
-            let _ = std::fs::remove_file(&partial);
-            bail!("the downloaded update does not match its checksum, so it was thrown away");
-        }
+    if fetch(program_url, &partial, got)? != expected {
+        let _ = std::fs::remove_file(&partial);
+        bail!("the downloaded update does not match its checksum, so it was thrown away");
     }
     std::fs::rename(&partial, dir.join("program"))?;
     std::fs::write(dir.join("version"), &offer.version)?;
@@ -363,7 +385,7 @@ mod tests {
     const LIST: &str = r#"[
         {"tag_name": "v0.0.3-beta", "prerelease": true, "assets": []},
         {"tag_name": "v0.0.2", "assets": [
-            {"name": "symphh-linux-x86_64", "browser_download_url": "https://example.test/linux"},
+            {"name": "symphh-linux-x86_64", "size": 74000000, "browser_download_url": "https://example.test/linux"},
             {"name": "SHA256SUMS", "browser_download_url": "https://example.test/sums"}
         ]},
         {"tag_name": "v9.9.9", "draft": true, "assets": []},
@@ -380,6 +402,7 @@ mod tests {
         let offer = newest(LIST, "0.0.1", Some("symphh-linux-x86_64")).unwrap().unwrap();
         assert_eq!(offer.version, "0.0.2");
         assert_eq!(offer.download, Some(("https://example.test/linux".into(), "https://example.test/sums".into())));
+        assert_eq!(offer.size, 74_000_000);
         // On a pre-release: pre-releases count too.
         assert_eq!(newest(LIST, "0.0.1-beta", None).unwrap().unwrap().version, "0.0.3-beta");
         // Up to date.
@@ -389,6 +412,49 @@ mod tests {
         let offer = newest(LIST, "0.0.1", Some("symphh-macos-arm64")).unwrap().unwrap();
         assert_eq!((offer.version.as_str(), offer.download), ("0.0.2", None));
         assert!(newest("not json", "0.0.1", None).is_err());
+    }
+
+    #[test]
+    fn a_download_counts_what_has_arrived() {
+        // A server that sends half, and the rest only once that has been counted.
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/symphh", listener.local_addr().unwrap());
+        let (go, wait) = std::sync::mpsc::channel::<()>();
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut asked = [0; 1024];
+            let _ = stream.read(&mut asked).unwrap();
+            stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 200000\r\nConnection: close\r\n\r\n").unwrap();
+            stream.write_all(&[7; 100_000]).unwrap();
+            wait.recv().unwrap();
+            stream.write_all(&[7; 100_000]).unwrap();
+        });
+        let file = std::env::temp_dir().join(format!("symphh-fetch-test-{}", std::process::id()));
+        let got = AtomicU64::new(0);
+        let sum = std::thread::scope(|scope| {
+            let fetching = scope.spawn(|| fetch(&url, &file, &got).unwrap());
+            let started = std::time::Instant::now();
+            while got.load(Ordering::Relaxed) < 100_000 {
+                assert!(started.elapsed() < Duration::from_secs(5), "{got:?}");
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            assert_eq!(percent(got.load(Ordering::Relaxed), 200_000), 50);
+            go.send(()).unwrap();
+            fetching.join().unwrap()
+        });
+        server.join().unwrap();
+        assert_eq!(got.load(Ordering::Relaxed), 200_000);
+        assert_eq!(std::fs::read(&file).unwrap(), vec![7; 200_000]);
+        assert_eq!(sum, Sha256::digest(vec![7; 200_000]).iter().map(|byte| format!("{byte:02x}")).collect::<String>());
+        std::fs::remove_file(&file).unwrap();
+    }
+
+    #[test]
+    fn says_how_much_has_arrived() {
+        assert_eq!(amount(30_700_000, 74_000_000), "31 of 74 MB");
+        assert_eq!([percent(0, 74), percent(37, 74), percent(74, 74)], [0, 50, 100]);
+        // Without a size there is no telling, but nothing breaks.
+        assert_eq!((amount(5_000_000, 0).as_str(), percent(0, 0)), ("5 of 5 MB", 0));
     }
 
     #[test]
