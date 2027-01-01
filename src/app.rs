@@ -5,6 +5,7 @@ mod equaliser;
 mod headphones;
 mod output;
 mod queue;
+mod sleep;
 mod start;
 mod volume;
 
@@ -131,6 +132,9 @@ const CLICK_PLAYS: [(TapPlays, &str); 3] =
 
 /// The choices of the sleep timer. `Shell::set_sleep` knows them by their place.
 const SLEEP_CHOICES: [&str; 5] = ["Off", "15 min", "30 min", "60 min", "End of track"];
+
+/// How many seconds the music fades before the sleep timer ends.
+const SLEEP_FADES: [(u32, &str); 5] = [(0, "Off"), (10, "10 s"), (30, "30 s"), (60, "1 min"), (300, "5 min")];
 
 /// Every shortcut, in the order the Settings page lists them. `{step}` stands
 /// for the chosen number of seconds.
@@ -1304,6 +1308,8 @@ pub struct Shell {
     /// Pause at this time, or at the end of the current track.
     sleep_at: Option<std::time::Instant>,
     sleep_after_track: bool,
+    /// How far the music has faded for it.
+    dusk: sleep::Dusk,
     /// Which sleep timer choice is selected (0 is off), for the Settings page.
     sleep_choice: usize,
     /// Sliders of the Playback settings.
@@ -1647,6 +1653,7 @@ impl Shell {
             stop_after: false,
             sleep_at: None,
             sleep_after_track: false,
+            dusk: Default::default(),
             sleep_choice: 0,
             eq_sliders,
             preamp_slider,
@@ -3776,7 +3783,7 @@ impl Shell {
     fn apply_volume(&self, slider: f32) {
         if let Some(player) = &self.player {
             // Squared so the slider feels even to the ear.
-            player.set_volume(slider * slider);
+            player.set_volume(slider * slider * self.dusk_level());
         }
     }
 
@@ -3800,6 +3807,7 @@ impl Shell {
 
     /// Replace the queue with these library tracks and play the one at `start`.
     fn play(&mut self, tracks: Vec<usize>, start: usize, window: &mut Window, cx: &mut Context<Self>) {
+        self.stir();
         self.queue = tracks
             .into_iter()
             .map(|i| {
@@ -3824,6 +3832,7 @@ impl Shell {
     /// Forget everything that belonged to the previous track. Leaves the sound alone.
     fn begin_track(&mut self, cx: &mut Context<Self>) {
         self.track_over();
+        self.sleep_through();
         self.generation += 1;
         self.loading = false;
         self.waiting = None;
@@ -4382,6 +4391,7 @@ impl Shell {
         if self.starts_itself {
             self.start_by_itself(window, cx);
         }
+        self.fade_to_sleep(cx);
         // The sleep timer runs on with no output too.
         if self.sleep_at.is_some_and(|at| std::time::Instant::now() >= at) {
             if self.playing && self.own.sleep_finishes {
@@ -4391,7 +4401,7 @@ impl Shell {
             }
             self.set_sleep(0, cx);
             if self.is_going() {
-                self.toggle_play(window, cx);
+                self.fall_asleep(window, cx);
             }
             cx.notify();
             return;
@@ -4608,6 +4618,9 @@ impl Shell {
             cx.notify();
             return;
         }
+        if !self.playing {
+            self.stir();
+        }
         let Some(player) = &self.player else { return };
         // Whether this pauses the track (true) or takes it up again (false).
         let mut paused = None;
@@ -4665,6 +4678,9 @@ impl Shell {
 
     /// Go to the next track. `auto` is true when the current one just ended.
     fn next(&mut self, auto: bool, window: &mut Window, cx: &mut Context<Self>) {
+        if !auto {
+            self.stir();
+        }
         // An automatic move uses the plan made when the track started.
         let target = if auto { self.next_up.take().or_else(|| self.what_follows()) } else { self.pick_next(false) };
         let Some(target) = target else {
@@ -5200,6 +5216,7 @@ impl Shell {
                         &SLEEP_CHOICES,
                         self.sleep_choice,
                         cx.listener(|this, picked: &Vec<usize>, _, cx| {
+                            this.dusk.begin_anew();
                             this.set_sleep(picked.first().copied().unwrap_or(0), cx)
                         }),
                     ))
@@ -5218,6 +5235,24 @@ impl Shell {
                 own_toggle("sleep-finishes", self.own.sleep_finishes, |own, on| own.sleep_finishes = on, cx),
                 p,
             ))
+            .child(setting_row(
+                "Fade out to sleep",
+                "The music gets quieter before the timer ends.",
+                choices(
+                    "sleep-fade",
+                    &SLEEP_FADES,
+                    self.own.sleep_fade,
+                    true,
+                    cx.listener(|this, secs: &u32, _, cx| {
+                        this.own.sleep_fade = *secs;
+                        this.playback_undo = None;
+                        this.save_own();
+                        cx.notify();
+                    }),
+                ),
+                p,
+            )
+            .also("sleep timer seconds minutes"))
             .child(setting_row(
                 "Arrow keys jump",
                 "How far Left and Right move within a track.",
@@ -5287,6 +5322,7 @@ impl Shell {
         if self.queue.is_empty() {
             return;
         }
+        self.stir();
         self.jump_to(crate::order::before(self.queue.len(), self.position, self.elapsed, self.own.previous_restarts));
         self.start_current(window, cx);
     }
@@ -6177,6 +6213,7 @@ impl Shell {
     /// Jump to a track already in the queue.
     fn play_queued(&mut self, position: usize, window: &mut Window, cx: &mut Context<Self>) {
         if position < self.queue.len() {
+            self.stir();
             self.jump_to(position);
             self.start_current(window, cx);
         }

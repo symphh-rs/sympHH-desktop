@@ -40,6 +40,9 @@ pub struct Own {
     pub goes_on: bool,
     /// The sleep timer lets the song end.
     pub sleep_finishes: bool,
+    /// How many seconds the music fades before the sleep timer ends. 0: it
+    /// does not.
+    pub sleep_fade: u32,
     /// Pause when headphones come out.
     pub unplug_pauses: bool,
     /// Previous starts a song over that has played for a few seconds.
@@ -60,6 +63,7 @@ impl Default for Own {
             albums_whole: true,
             goes_on: false,
             sleep_finishes: true,
+            sleep_fade: 0,
             unplug_pauses: true,
             previous_restarts: true,
             tap_plays: TapPlays::List,
@@ -119,6 +123,7 @@ impl Own {
             albums_whole: of.albums_whole,
             goes_on: of.goes_on,
             sleep_finishes: of.sleep_finishes,
+            sleep_fade: of.sleep_fade,
             unplug_pauses: of.unplug_pauses,
             previous_restarts: of.previous_restarts,
             tap_plays: of.tap_plays,
@@ -190,8 +195,15 @@ mod tests {
     #[test]
     fn playing_is_as_before_until_something_is_chosen() {
         let (own, left_out) = read(b"{}");
-        assert!(!left_out && own.previous_restarts && own.tap_plays == TapPlays::List && !own.plays_on_start);
-        let chosen = Own { previous_restarts: false, tap_plays: TapPlays::Next, plays_on_start: true, ..Own::default() };
+        assert!(!left_out && own.previous_restarts && own.tap_plays == TapPlays::List);
+        assert!(!own.plays_on_start && own.sleep_fade == 0);
+        let chosen = Own {
+            previous_restarts: false,
+            tap_plays: TapPlays::Next,
+            plays_on_start: true,
+            sleep_fade: 30,
+            ..Own::default()
+        };
         let text = serde_json::to_string(&chosen).unwrap();
         assert!(text.contains(r#""tap_plays":"next""#), "as the phone spells it: {text}");
         assert_eq!(read(text.as_bytes()), (chosen.clone(), false));
