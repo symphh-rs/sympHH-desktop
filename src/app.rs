@@ -9114,7 +9114,8 @@ impl Shell {
                 "Scrobble to your server",
                 "Tells a song's server that the song is on and, once half of it or four minutes \
                  have been heard, that it was played. The server counts plays by this and may \
-                 pass them on to Last.fm or ListenBrainz. Off: servers are told nothing.",
+                 pass them on to Last.fm or ListenBrainz. Others on a Navidrome server see \
+                 what you play and can listen along. Off: servers are told nothing.",
                 Switch::new("scrobble")
                     .checked(self.settings.scrobble)
                     .accessibility_label("Scrobble to your server")
