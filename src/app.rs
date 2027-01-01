@@ -5085,6 +5085,7 @@ impl Shell {
                     .child(div().w(px(220.)).child(Slider::new(&self.balance_slider).accessibility_label("Balance"))),
                 p,
             ))
+            .child(self.tone_row(Tone::Width, p))
             .child(setting_row(
                 "Mono",
                 "Play both channels as one, for a single speaker or one earbud.",

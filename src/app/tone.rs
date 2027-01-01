@@ -1,23 +1,26 @@
 //! The sliders of the Playback tab that shape the sound itself: bass and
-//! treble. They work whether or not the equaliser is on.
+//! treble, which work whether or not the equaliser is on, and the stereo width.
 
 use super::*;
-use crate::player::Effects;
+use crate::player::{Effects, WIDEST};
 
 /// What one of these sliders sets.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(super) enum Tone {
     Bass,
     Treble,
+    /// In percent, so that 100 is exactly the sound as it came.
+    Width,
 }
 
 impl Tone {
-    pub(super) const ALL: [Self; 2] = [Self::Bass, Self::Treble];
+    pub(super) const ALL: [Self; 3] = [Self::Bass, Self::Treble, Self::Width];
 
     fn name(self) -> &'static str {
         match self {
             Self::Bass => "Bass",
             Self::Treble => "Treble",
+            Self::Width => "Stereo width",
         }
     }
 
@@ -25,17 +28,24 @@ impl Tone {
         match self {
             Self::Bass => "More or less of the low notes, with the equaliser on or off.",
             Self::Treble => "More or less of the highest notes, with the equaliser on or off.",
+            Self::Width => "How far apart left and right sound. 100% is as the song came.",
         }
     }
 
     /// Words it is found by that its row does not say.
     fn also(self) -> &'static str {
-        "tone low high shelf boost equaliser"
+        match self {
+            Self::Bass | Self::Treble => "tone low high shelf boost equaliser",
+            Self::Width => "wide narrow wider narrower widen",
+        }
     }
 
     /// The least and the most its slider goes to, and its steps.
     fn range(self) -> (f32, f32, f32) {
-        (-EQ_RANGE, EQ_RANGE, 0.5)
+        match self {
+            Self::Bass | Self::Treble => (-EQ_RANGE, EQ_RANGE, 0.5),
+            Self::Width => (0., WIDEST * 100., 5.),
+        }
     }
 
     /// Where its slider stands.
@@ -43,6 +53,7 @@ impl Tone {
         match self {
             Self::Bass => effects.bass,
             Self::Treble => effects.treble,
+            Self::Width => (effects.width * 100.).round(),
         }
     }
 
@@ -51,11 +62,20 @@ impl Tone {
         match self {
             Self::Bass => effects.bass = place,
             Self::Treble => effects.treble = place,
+            Self::Width => effects.width = place / 100.,
         }
     }
 
     fn said(self, effects: &Effects) -> String {
-        equal::said_db(self.place(effects))
+        match self {
+            Self::Bass | Self::Treble => equal::said_db(self.place(effects)),
+            Self::Width => format!("{}%", self.place(effects)),
+        }
+    }
+
+    /// Why it does nothing just now, if that is so.
+    fn idle(self, effects: &Effects) -> Option<&'static str> {
+        (self == Self::Width && effects.mono).then_some("Mono is on, which plays the same on both sides.")
     }
 
     pub(super) fn slider(self, effects: &Effects, cx: &mut Context<Shell>) -> Entity<SliderState> {
@@ -82,15 +102,19 @@ impl Shell {
 
     /// A row of the Sound card.
     pub(super) fn tone_row(&self, tone: Tone, p: Palette) -> Setting {
+        let effects = &self.settings.playback.effects;
+        let idle = tone.idle(effects);
         let slider = Slider::new(&self.tone_sliders[tone as usize]).accessibility_label(tone.name());
         setting_row(
             tone.name(),
-            tone.detail(),
+            idle.unwrap_or(tone.detail()),
             h_flex()
                 .gap_3()
                 .items_center()
-                .child(div().w(px(72.)).text_sm().text_right().child(tone.said(&self.settings.playback.effects)))
-                .child(div().w(px(220.)).child(slider)),
+                // A disabled slider keeps its look, so the control is dimmed here.
+                .when(idle.is_some(), |row| row.opacity(0.5))
+                .child(div().w(px(72.)).text_sm().text_right().child(tone.said(effects)))
+                .child(div().w(px(220.)).child(slider.disabled(idle.is_some()))),
             p,
         )
         .also(tone.also())
@@ -105,8 +129,25 @@ mod tests {
     #[test]
     fn untouched_the_sliders_stand_where_the_sound_is_as_it_came() {
         let effects = Effects::default();
-        assert_eq!(Tone::ALL.map(|tone| tone.place(&effects)), [0., 0.]);
-        assert_eq!(Tone::ALL.map(|tone| tone.said(&effects)), ["0 dB", "0 dB"]);
+        assert_eq!(Tone::ALL.map(|tone| tone.place(&effects)), [0., 0., 100.]);
+        assert_eq!(Tone::ALL.map(|tone| tone.said(&effects)), ["0 dB", "0 dB", "100%"]);
+    }
+
+    #[test]
+    fn the_width_goes_from_one_sound_to_twice_as_wide() {
+        let mut effects = Effects::default();
+        for (place, width, said) in [(0., 0., "0%"), (55., 0.55, "55%"), (100., 1., "100%"), (200., 2., "200%")] {
+            Tone::Width.put(&mut effects, place);
+            assert_eq!((effects.width, Tone::Width.said(&effects).as_str()), (width, said));
+        }
+    }
+
+    #[test]
+    fn mono_leaves_nothing_for_the_width_to_do() {
+        let mut effects = Effects { width: 1.5, ..Effects::default() };
+        assert!(Tone::ALL.iter().all(|tone| tone.idle(&effects).is_none()));
+        effects.mono = true;
+        assert_eq!(Tone::ALL.map(|tone| tone.idle(&effects).is_some()), [false, false, true]);
     }
 
     #[test]
