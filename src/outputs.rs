@@ -35,6 +35,16 @@ pub struct Heard {
     pub unplugged: bool,
 }
 
+/// What a watch tells.
+#[derive(Debug)]
+pub enum News {
+    Heard(Heard),
+    /// The sound system went away, as when it is started again. What played
+    /// through it has stopped, and is not always told so.
+    #[cfg_attr(not(target_os = "linux"), expect(dead_code))]
+    HungUp,
+}
+
 impl Kind {
     fn of_name(name: &str) -> Self {
         let name = name.to_lowercase();
@@ -79,12 +89,18 @@ impl Watch {
 }
 
 #[cfg(target_os = "linux")]
-pub use pulse::watch;
+pub use pulse::{answers, watch};
+
+/// Whether there is a sound system to open an output of.
+#[cfg(not(target_os = "linux"))]
+pub fn answers() -> bool {
+    true
+}
 
 /// Say where the sound goes, now and whenever that changes. The sound follows
 /// the system's own output there, so that is the one to ask for.
 #[cfg(any(windows, target_os = "macos"))]
-pub fn watch(tell: impl Fn(Heard) + Send + 'static) {
+pub fn watch(tell: impl Fn(News) + Send + 'static) {
     use cpal::traits::{DeviceTrait as _, HostTrait as _};
     const EVERY: std::time::Duration = std::time::Duration::from_secs(1);
     let name_of = |device: cpal::Device| device.description().ok().map(|device| device.name().to_string());
@@ -99,7 +115,7 @@ pub fn watch(tell: impl Fn(Heard) + Send + 'static) {
                     Err(_) => true,
                 };
                 if let Some(heard) = watch.look(Place::named(&name), is_there) {
-                    tell(heard);
+                    tell(News::Heard(heard));
                 }
             }
             std::thread::sleep(EVERY);
@@ -122,7 +138,7 @@ mod pulse {
     use pulseaudio::protocol::port_info::{PortAvailable, PortType};
     use pulseaudio::protocol::{self, Command, Prop, SinkInfo, SinkInputInfo, SubscriptionMask};
 
-    use super::{Heard, Kind, Place, Watch};
+    use super::{Kind, News, Place, Watch};
 
     /// How long the sound system may take over an answer.
     const PATIENCE: Duration = Duration::from_secs(5);
@@ -134,7 +150,7 @@ mod pulse {
     /// Say where the sound goes, now and whenever that changes, from a thread
     /// that sleeps in between. Says nothing where there is no PulseAudio and
     /// no PipeWire that speaks for it.
-    pub fn watch(tell: impl Fn(Heard) + Send + 'static) {
+    pub fn watch(tell: impl Fn(News) + Send + 'static) {
         let started = std::thread::Builder::new().name("outputs".into()).spawn(move || {
             let mut watch = Watch::default();
             loop {
@@ -149,9 +165,19 @@ mod pulse {
         }
     }
 
-    fn follow(watch: &mut Watch, tell: &impl Fn(Heard)) -> Result<()> {
-        let mut asks = Line::open()?;
-        let mut events = Line::open()?;
+    /// Whether the sound system can be spoken to.
+    pub fn answers() -> bool {
+        Line::open().is_ok()
+    }
+
+    fn follow(watch: &mut Watch, tell: &impl Fn(News)) -> Result<()> {
+        let (asks, events) = (Line::open()?, Line::open()?);
+        let ended = listen(asks, events, watch, tell);
+        tell(News::HungUp);
+        ended
+    }
+
+    fn listen(mut asks: Line, mut events: Line, watch: &mut Watch, tell: &impl Fn(News)) -> Result<()> {
         let kinds = SubscriptionMask::SINK | SubscriptionMask::SINK_INPUT | SubscriptionMask::SERVER | SubscriptionMask::CARD;
         events.subscribe(kinds)?;
         let (changed, changes) = mpsc::channel();
@@ -165,7 +191,7 @@ mod pulse {
             let server: protocol::ServerInfo = asks.ask(&Command::GetServerInfo)?;
             let used = used(&sinks, &streams, server.default_sink_name.as_deref(), std::process::id());
             if let Some(heard) = used.and_then(|sink| watch.look(place(sink), |key| is_there(&sinks, key))) {
-                tell(heard);
+                tell(News::Heard(heard));
             }
             changes.recv().context("the sound system hung up")?;
             std::thread::sleep(HANDFUL);

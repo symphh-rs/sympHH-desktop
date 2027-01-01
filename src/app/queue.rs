@@ -133,7 +133,7 @@ impl Shell {
     pub(super) fn unline(&mut self, cx: &App) -> bool {
         let (Some(player), Some(track)) = (&self.player, self.current()) else { return false };
         // Nothing reads the song any more, and seeking would wait for that.
-        if player.output_lost() {
+        if self.has_stopped() {
             return false;
         }
         let opened = match (&track.locator, &self.playing_song) {

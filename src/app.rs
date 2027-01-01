@@ -3,6 +3,7 @@
 
 mod equaliser;
 mod headphones;
+mod output;
 mod queue;
 mod volume;
 
@@ -45,7 +46,7 @@ use crate::library::{
 use crate::equal;
 use crate::kept::{self, Files};
 use crate::media::{self, Media};
-use crate::outputs::{self, Heard};
+use crate::outputs::{self, News};
 use crate::own::{self, Own};
 use crate::material::{self, DISPLAY_FONT, Material as _, Palette, art};
 use crate::player::{Audio, EQ_BANDS, EQ_PRESETS, EQ_RANGE, Player};
@@ -1213,7 +1214,12 @@ pub struct Shell {
     results_scroll: UniformListScrollHandle,
     queue_scroll: UniformListScrollHandle,
 
+    /// Away while another output is looked for, and not there before the first.
     player: Option<Player>,
+    /// Set while there is no output to play on.
+    gone: Option<output::Gone>,
+    /// Whether the song that plays gets on.
+    steps: output::Steps,
     /// The system's media controls (MPRIS and the like), when available.
     media: Option<Media>,
     /// Last whole second reported to the system, to report each only once.
@@ -1304,7 +1310,7 @@ pub struct Shell {
     /// Which of our files could not be read, and are left alone.
     files: Files,
     /// Tells when the sound goes to another output.
-    outputs: std::sync::mpsc::Receiver<Heard>,
+    outputs: std::sync::mpsc::Receiver<News>,
     /// How much later the lyrics of every song come.
     every_lyric_slider: Entity<SliderState>,
     levelling_preamp_slider: Entity<SliderState>,
@@ -1355,8 +1361,8 @@ impl Shell {
         });
         let outputs = {
             let (tell, outputs) = std::sync::mpsc::channel();
-            outputs::watch(move |heard| {
-                let _ = tell.send(heard);
+            outputs::watch(move |news| {
+                let _ = tell.send(news);
             });
             outputs
         };
@@ -1440,7 +1446,7 @@ impl Shell {
         let player = match Player::open() {
             Ok(player) => Some(player),
             Err(err) => {
-                files.note(err.to_string());
+                log::warn!("{err:#}");
                 None
             }
         };
@@ -1584,6 +1590,8 @@ impl Shell {
             artists_scroll: UniformListScrollHandle::new(),
             results_scroll: UniformListScrollHandle::new(),
             queue_scroll: UniformListScrollHandle::new(),
+            gone: player.is_none().then(output::Gone::at_start),
+            steps: Default::default(),
             player,
             media: Media::open(window),
             media_second: 0,
@@ -1649,11 +1657,7 @@ impl Shell {
             volume,
             _subscriptions,
         };
-        this.apply_volume(0.8);
-        if let Some(player) = &this.player {
-            player.set_effects(&this.settings.playback.effects);
-            player.set_speed(this.settings.playback.speed, this.settings.playback.keep_pitch);
-        }
+        this.equip_player(cx);
         this.watch_playback_sliders(cx);
         this.watch_equaliser(window, cx);
         this.restore_session(window, cx);
@@ -1689,8 +1693,11 @@ impl Shell {
                 cx.background_executor().timer(Duration::from_millis(100)).await;
                 let alive = this.update_in(cx, |this, window, cx| {
                     this.handle_media_commands(window, cx);
-                    while let Ok(heard) = this.outputs.try_recv() {
-                        this.output_heard(heard, window, cx);
+                    while let Ok(news) = this.outputs.try_recv() {
+                        match news {
+                            News::Heard(heard) => this.output_heard(heard, window, cx),
+                            News::HungUp => this.sound_system_went(cx),
+                        }
                     }
                     this.transitions(window, cx);
                 });
@@ -1876,15 +1883,13 @@ impl Shell {
             return;
         }
         let follows = self.position < self.queue.len();
-        let go_on = (self.playing || self.loading)
+        let go_on = (self.is_going() || self.loading)
             && !self.queue.is_empty()
             && (follows || self.settings.playback.repeat == Repeat::All);
         if !follows {
             self.position = 0;
         }
         self.stop();
-        // Where the song that went was left off means nothing to this one.
-        self.resume_at = None;
         if go_on {
             self.start_current(window, cx);
         } else {
@@ -2549,7 +2554,7 @@ impl Shell {
     fn exact_position(&self) -> f32 {
         match &self.player {
             // Also right while paused, as long as the track is loaded.
-            Some(player) if !self.loading && !player.finished() => player.position().as_secs_f32(),
+            Some(player) if !self.loading && self.gone.is_none() && !player.finished() => player.position().as_secs_f32(),
             _ => self.elapsed as f32,
         }
     }
@@ -3768,7 +3773,9 @@ impl Shell {
         }
         self.playing = false;
         self.loading = false;
-        self.elapsed = 0;
+        self.set_going(false);
+        // Where it was left off means nothing to the next song.
+        self.put_at(0);
         self.next_up = None;
         self.gapless_queued = false;
         self.lined_up = None;
@@ -4060,8 +4067,10 @@ impl Shell {
         // Show the new track right away, even while it is still loading.
         self.publish_media();
         let Some(track) = self.current().cloned() else { return };
-        if self.player.is_none() {
-            self.notice = Some("No audio output device was found, so nothing can play.".into());
+        if self.gone.is_some() {
+            let at = self.pending_seek.take();
+            self.wait_for_output(true, at, cx);
+            self.set_going(true);
             return;
         }
 
@@ -4145,6 +4154,16 @@ impl Shell {
 
     /// Hand decoded audio to the player and settle the bookkeeping around it.
     fn launch(&mut self, audio: anyhow::Result<Audio>, blend: f32, cx: &mut Context<Self>) {
+        // The output went while the song was fetched: it is still to start.
+        self.loading = true;
+        if blend == 0. {
+            self.look_if_read();
+        }
+        let silenced = self.is_silenced(cx);
+        self.loading = false;
+        if silenced {
+            return;
+        }
         let gain = self.current().map(|t| self.gain_of(t)).unwrap_or(0.);
         match (audio, &self.player) {
             (Ok(audio), Some(player)) => {
@@ -4155,15 +4174,23 @@ impl Shell {
                         self.elapsed = at;
                     }
                 }
-                self.track_started();
+                // Still listened to: it goes on after its output was gone.
+                let at = Duration::from_secs(self.elapsed as u64);
+                let taken_up = self.listening.as_mut().map(|listening| {
+                    listening.moved_to(at);
+                    listening.paused(false)
+                });
+                match taken_up {
+                    Some(what) => self.tell(what),
+                    None => self.track_started(),
+                }
             }
             (Err(err), _) => {
                 self.playing = false;
                 self.notice = Some(format!("{err:#}"));
                 // Play tries again from the same place.
                 if let Some(at) = self.pending_seek.take() {
-                    self.elapsed = at;
-                    self.resume_at = Some(at).filter(|at| *at > 0);
+                    self.put_at(at);
                 }
             }
             (Ok(_), None) => {}
@@ -4337,8 +4364,7 @@ impl Shell {
     fn transitions(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.follow_arrival(cx);
         self.follow_wait(cx);
-        let Some(player) = &self.player else { return };
-        player.poll();
+        // The sleep timer runs on with no output too.
         if self.sleep_at.is_some_and(|at| std::time::Instant::now() >= at) {
             if self.playing && self.own.sleep_finishes {
                 // From here on as if the end of this track had been chosen.
@@ -4346,12 +4372,17 @@ impl Shell {
                 return;
             }
             self.set_sleep(0, cx);
-            if self.playing {
+            if self.is_going() {
                 self.toggle_play(window, cx);
             }
             cx.notify();
             return;
         }
+        if !self.tend_output(cx) {
+            return;
+        }
+        let Some(player) = &self.player else { return };
+        player.poll();
         if !self.playing || self.loading {
             return;
         }
@@ -4504,8 +4535,8 @@ impl Shell {
         for event in media.poll() {
             use media::Event;
             match event {
-                Event::Play if !self.playing => self.toggle_play(window, cx),
-                Event::Pause if self.playing => self.toggle_play(window, cx),
+                Event::Play if !self.is_going() => self.toggle_play(window, cx),
+                Event::Pause if self.is_going() => self.toggle_play(window, cx),
                 Event::Toggle => self.toggle_play(window, cx),
                 Event::Next => self.next(false, window, cx),
                 Event::Previous => self.previous(window, cx),
@@ -4515,8 +4546,7 @@ impl Shell {
                     cx.notify();
                 }
                 Event::SetPosition(position) => {
-                    let now = self.player.as_ref().map(|p| p.position().as_secs_f32()).unwrap_or(0.);
-                    self.seek_by(position.0.as_secs_f32() - now, cx);
+                    self.seek_by(position.0.as_secs_f32() - self.exact_position(), cx);
                 }
                 Event::SetVolume(volume) => {
                     self.muted = None;
@@ -4542,13 +4572,17 @@ impl Shell {
             self.stop();
             self.publish_media();
             cx.notify();
-        } else if self.playing {
+        } else if self.is_going() {
             self.toggle_play_with(false, window, cx);
         }
     }
 
     fn toggle_play_with(&mut self, fade: bool, window: &mut Window, cx: &mut Context<Self>) {
         if self.loading || self.current().is_none() {
+            return;
+        }
+        if self.set_going(!self.is_going()) {
+            cx.notify();
             return;
         }
         let Some(player) = &self.player else { return };
@@ -4577,6 +4611,8 @@ impl Shell {
             } else {
                 player.pause();
             }
+        } else if player.finished() && self.listening.is_some() {
+            self.take_up(cx);
         } else if player.finished() {
             // Nothing loaded: fresh from a launch (resume where it was), or
             // stopped at the end of the queue (start over), unless the seek
@@ -5226,6 +5262,12 @@ impl Shell {
     /// Jump forwards or backwards in the playing track.
     fn seek_by(&mut self, delta: f32, cx: &mut Context<Self>) {
         let secs = self.current().map(|t| t.secs).unwrap_or(0);
+        if self.is_silenced(cx) {
+            self.put_at((self.elapsed as f32 + delta).clamp(0., (secs as f32 - 1.).max(0.)) as u32);
+            self.publish_media();
+            cx.notify();
+            return;
+        }
         let Some(player) = &self.player else { return };
         if secs == 0 || self.loading || player.finished() {
             return;
@@ -5610,15 +5652,16 @@ impl Shell {
     fn finish_scrub(&mut self, cx: &mut Context<Self>) {
         let Some(fraction) = self.scrub.take() else { return };
         let secs = self.current().map(|t| t.secs).unwrap_or(0);
-        if let (Some(player), true) = (&self.player, secs > 0 && !self.loading) {
-            let target = Duration::from_secs_f32(fraction * secs as f32);
+        let target = Duration::from_secs_f32(fraction * secs as f32);
+        if self.is_silenced(cx) {
+            self.put_at(target.as_secs() as u32);
+        } else if let (Some(player), true) = (&self.player, secs > 0 && !self.loading) {
             if player.finished() {
                 // Nothing is loaded to seek in: Play takes the song up from
                 // here. Not a song that has only just run out, which the next
                 // tick moves on from.
                 if !self.playing {
-                    self.elapsed = target.as_secs() as u32;
-                    self.resume_at = Some(self.elapsed).filter(|at| *at > 0);
+                    self.put_at(target.as_secs() as u32);
                 }
             } else {
                 match player.seek(target) {
@@ -5956,7 +5999,7 @@ impl Shell {
     }
 
     fn notice_bar(&self, p: Palette, cx: &mut Context<Self>) -> Option<impl IntoElement> {
-        let text = self.notice.clone()?;
+        let text = self.notice.clone().or_else(|| self.output_notice().map(String::from))?;
         Some(
             h_flex()
                 .flex_none()
@@ -5978,7 +6021,9 @@ impl Shell {
                         .icon(Icon::new(IconName::Close))
                         .tooltip("Dismiss")
                         .on_click(cx.listener(|this, _, _, cx| {
-                            this.notice = None;
+                            if this.notice.take().is_none() {
+                                this.dismiss_output_notice();
+                            }
                             cx.notify();
                         })),
                 ),
@@ -6269,7 +6314,7 @@ impl Shell {
         let seek = self.page_seek.clone();
         // The song's quality, which opens the Audio info panel: in words
         // where the header has room for them, else the icon alone.
-        let quality = self.player.as_ref().map(|player| {
+        let quality = self.player.as_ref().filter(|_| self.gone.is_none()).map(|player| {
             let label = audio_info::quality_label(track, player.song_rate(), self.playing_converted().as_ref())
                 .filter(|_| crate::now_playing::quality_fits(self.pane.0, names));
             let surface = p.surface_container_high.into();
@@ -6521,6 +6566,7 @@ impl Shell {
         // The play button: a fixed slot, a rounded square when paused, a wide
         // pill while playing. Smaller where the page is compact.
         let (slot, tall, paused) = if compact { (72., 48., 52.) } else { (88., 56., 60.) };
+        let going = self.is_going();
         let transport = h_flex()
             .flex_none()
             .justify_center()
@@ -6542,11 +6588,11 @@ impl Shell {
                     Button::new("page-play")
                         .primary()
                         .large()
-                        .rounded(ButtonRounded::Size(if self.playing { px(tall / 2.) } else { px(18.) }))
-                        .w(if self.playing { px(slot) } else { px(paused) })
+                        .rounded(ButtonRounded::Size(if going { px(tall / 2.) } else { px(18.) }))
+                        .w(if going { px(slot) } else { px(paused) })
                         .h(px(tall))
-                        .icon(Icon::new(if self.playing { IconName::Pause } else { IconName::Play }))
-                        .tooltip(if self.playing { "Pause" } else { "Play" })
+                        .icon(Icon::new(if going { IconName::Pause } else { IconName::Play }))
+                        .tooltip(if going { "Pause" } else { "Play" })
                         .disabled(self.loading)
                         .on_click(cx.listener(|this, _, window, cx| this.toggle_play(window, cx))),
                 ),
@@ -11046,7 +11092,7 @@ impl Shell {
 
     fn player_bar(&self, p: Palette, cx: &mut Context<Self>) -> impl IntoElement {
         let track = self.current();
-        let idle = track.is_none();
+        let (idle, going) = (track.is_none(), self.is_going());
         let secs = track.map(|t| t.secs).unwrap_or(0);
         let source = track.and_then(|t| self.source(&t.source_id)).map(|s| s.label());
         let bar_seek = self.bar_seek.clone();
@@ -11127,11 +11173,11 @@ impl Shell {
                                 Button::new("play")
                                     .primary()
                                     .large()
-                                    .rounded(ButtonRounded::Size(if self.playing { px(20.) } else { px(14.) }))
-                                    .w(if self.playing { px(72.) } else { px(48.) })
+                                    .rounded(ButtonRounded::Size(if going { px(20.) } else { px(14.) }))
+                                    .w(if going { px(72.) } else { px(48.) })
                                     .h(px(40.))
-                                    .icon(Icon::new(if self.playing { IconName::Pause } else { IconName::Play }))
-                                    .tooltip(if self.playing { "Pause" } else { "Play" })
+                                    .icon(Icon::new(if going { IconName::Pause } else { IconName::Play }))
+                                    .tooltip(if going { "Pause" } else { "Play" })
                                     .disabled(idle || self.loading)
                                     .on_click(cx.listener(|this, _, window, cx| this.toggle_play(window, cx))),
                                 ),
