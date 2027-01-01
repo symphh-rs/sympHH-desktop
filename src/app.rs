@@ -2046,6 +2046,10 @@ impl Shell {
                     }
                     this.fetch_covers(source.clone(), cx);
                     this.fetch_artists(source, cx);
+                } else {
+                    // The songs from before may have ended the lookup for
+                    // the other sources, and nothing else begins it again.
+                    this.fetch_online_covers(cx);
                 }
                 cx.notify();
             })
@@ -2139,15 +2143,14 @@ impl Shell {
                                 this.aside.entry(source.id.clone()).or_default().extend(new);
                             } else {
                                 synced.extend(new);
+                                this.keep_shelf(&source.id, cx);
                             }
                             this.rebuild(cx);
                             this.fetch_covers(source, cx);
                         }
                     }
                     Ok(None) => {
-                        if let Some(kept) = this.server_playlists.get_mut(&source.id) {
-                            kept.forget(&id);
-                        }
+                        this.playlists_told(&source.id, |playlists| playlists.forget(&id), cx);
                     }
                     // On any other page the notice would come out of nowhere.
                     Err(err) => {
