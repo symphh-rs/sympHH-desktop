@@ -147,15 +147,22 @@ fn file() -> Result<PathBuf> {
 }
 
 /// The settings in their file, and whether something there made no sense. That
-/// costs itself alone: the others are as they were set.
+/// costs itself alone, one curve of several for one: the others are as they
+/// were set.
 fn read(bytes: &[u8]) -> (Own, bool) {
     if let Ok(own) = serde_json::from_slice::<Own>(bytes) {
         return (own.tidied(), false);
     }
     let mut fields: Map<String, Value> = serde_json::from_slice(bytes).unwrap_or_default();
     fields.retain(|name, value| {
-        let alone = Map::from_iter([(name.clone(), value.clone())]);
-        serde_json::from_value::<Own>(alone.into()).is_ok()
+        let reads = |value: &Value| {
+            let alone = Map::from_iter([(name.clone(), value.clone())]);
+            serde_json::from_value::<Own>(alone.into()).is_ok()
+        };
+        if let Value::Array(items) = value {
+            items.retain(|item| reads(&Value::Array(vec![item.clone()])));
+        }
+        reads(value)
     });
     (serde_json::from_value::<Own>(fields.into()).unwrap_or_default().tidied(), true)
 }
@@ -242,6 +249,16 @@ mod tests {
         // At the next start it is all there, and nothing more to say.
         let (again, mut files) = load(&file);
         assert_eq!((again, files.said()), (own, None));
+    }
+
+    #[test]
+    fn a_curve_that_makes_no_sense_does_not_take_the_others_with_it() {
+        let curve = |name: &str| Curve { name: name.into(), gains: [1.; 10], bands: Vec::new(), preamp: None };
+        let own = Own { curves: ["Mornings", "Noon", "Evenings"].map(curve).into(), each_output: true, ..Own::default() };
+        let mut file = serde_json::to_value(&own).unwrap();
+        file["curves"][1]["gains"] = "flat".into();
+        let curves = vec![curve("Mornings"), curve("Evenings")];
+        assert_eq!(read(file.to_string().as_bytes()), (Own { curves, ..own }, true));
     }
 
     #[test]
