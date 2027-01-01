@@ -30,8 +30,9 @@ pub(super) struct Undo {
 impl Undo {
     fn said(&self) -> String {
         match self.taken.as_slice() {
-            [(_, one)] => format!("“{}” was taken out", one.title),
-            many => format!("{} were taken out", plural(many.len(), "track")),
+            // The title last, as a long one is cut off at its end.
+            [(_, one)] => format!("Removed “{}”", one.title),
+            many => format!("Removed {}", plural(many.len(), "track")),
         }
     }
 }
@@ -299,7 +300,7 @@ impl Shell {
 
 #[cfg(test)]
 mod tests {
-    use super::{EDGE, FASTEST, edge_speed};
+    use super::{EDGE, FASTEST, Instant, Locator, Track, Undo, edge_speed};
 
     #[test]
     fn a_song_held_at_an_end_scrolls_the_list_there() {
@@ -309,5 +310,19 @@ mod tests {
         assert_eq!([speed(100.), speed(700.)], [-FASTEST, FASTEST]);
         assert_eq!([speed(0.), speed(900.)], [-FASTEST, FASTEST], "also past it, and no faster");
         assert!(speed(690.) > speed(670.) && speed(670.) > 0.);
+    }
+
+    #[test]
+    fn what_was_removed_is_named_last() {
+        let song: Track = serde_json::from_value(serde_json::json!({
+            "source_id": "home", "locator": Locator::Subsonic("1".into()), "title": "Alone", "artist": "A", "album": "A",
+            "album_artist": "A", "disc": 1, "number": 1, "secs": 60, "added": 0, "cover": null, "cover_id": null,
+        }))
+        .unwrap();
+        let said = |many: usize| {
+            let taken = (0..many).map(|n| (n, song.clone().into())).collect();
+            Undo { taken, asked: 0, after: None, filled: Vec::new(), until: Instant::now() }.said()
+        };
+        assert_eq!([said(1), said(2)], ["Removed “Alone”", "Removed 2 tracks"]);
     }
 }

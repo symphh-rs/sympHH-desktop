@@ -5624,7 +5624,10 @@ impl Shell {
     }
 
     /// Put this beside the player on the now-playing page, or nothing.
-    fn show_panel(&mut self, panel: PlayerPanel, cx: &mut Context<Self>) {
+    fn show_panel(&mut self, panel: PlayerPanel, window: &mut Window, cx: &mut Context<Self>) {
+        // The field for the queue's name goes with the queue, and the
+        // keyboard must not stay in it.
+        self.stop_asking(window, cx);
         if matches!(panel, PlayerPanel::Queue | PlayerPanel::Lyrics) {
             self.last_panel = panel;
         }
@@ -5643,6 +5646,7 @@ impl Shell {
             return;
         }
         self.close_lyric_timing(cx);
+        self.stop_asking(window, cx);
         self.audio_info_open = false;
         self.visualizer_open = true;
         self.visual_lyric_at = None;
@@ -6711,11 +6715,11 @@ impl Shell {
                             .rounded(px(22.))
                             .bg(p.surface_container_high)
                             .child(switch("panel-queue", Lucide::ListMusic, "Queue", panel == PlayerPanel::Queue).on_click(
-                                cx.listener(|this, _, _, cx| this.show_panel(PlayerPanel::Queue, cx)),
+                                cx.listener(|this, _, window, cx| this.show_panel(PlayerPanel::Queue, window, cx)),
                             ))
                             .child(
                                 switch("panel-lyrics", Lucide::TextQuote, "Lyrics", panel == PlayerPanel::Lyrics).on_click(
-                                    cx.listener(|this, _, _, cx| this.show_panel(PlayerPanel::Lyrics, cx)),
+                                    cx.listener(|this, _, window, cx| this.show_panel(PlayerPanel::Lyrics, window, cx)),
                                 ),
                             )
                             .child(switch("panel-visualiser", Lucide::AudioLines, "Visualiser", false).on_click(
@@ -6731,13 +6735,13 @@ impl Shell {
                             if panel == PlayerPanel::None { "Leave Focus" } else { "Focus" },
                         )
                         .selected(panel == PlayerPanel::None)
-                        .on_click(cx.listener(|this, _, _, cx| {
+                        .on_click(cx.listener(|this, _, window, cx| {
                             let to = if this.settings.player_panel == PlayerPanel::None {
                                 this.last_panel
                             } else {
                                 PlayerPanel::None
                             };
-                            this.show_panel(to, cx);
+                            this.show_panel(to, window, cx);
                         })),
                     ),
             );

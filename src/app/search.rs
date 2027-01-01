@@ -174,12 +174,12 @@ impl Shell {
 
     /// Before the window is drawn: the results in a list `room` wide.
     pub(super) fn arrange_results(&mut self, room: f32, window: &mut Window, cx: &mut Context<Self>) {
-        // The keyboard would be lost in a list that is no longer there.
-        if self.results.query.is_empty() && self.results.keys.is_focused(window) {
-            self.focus.focus(window, cx);
-        }
         self.results.columns = (artist_columns(room), self.columns);
         self.results.arrange();
+        // The keyboard would be lost in a list that is no longer there.
+        if self.results.rows.count() == 0 && self.results.keys.is_focused(window) {
+            self.focus.focus(window, cx);
+        }
     }
 
     fn play_result(&mut self, n: usize, window: &mut Window, cx: &mut Context<Self>) {
@@ -288,6 +288,8 @@ impl Shell {
                     .when(marked && !self.is_current(&self.library.tracks[track]), |row| row.bg(p.hover()))
                     .when(marked, |row| row.border_1().border_color(p.primary))
                     .on_click(cx.listener(move |this, event: &ClickEvent, window, cx| {
+                        // A click gives the list the keyboard, which goes on from here.
+                        this.results.at = n;
                         this.clicked(this.results.found.tracks.clone(), n, event.click_count(), window, cx)
                     }));
                 self.track_menu(row, track, cx)
