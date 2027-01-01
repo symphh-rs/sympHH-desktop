@@ -2,13 +2,14 @@
 //! anywhere, the curves that are kept, and an equaliser for each output.
 
 use gpui_kit::component::input;
-use symphh_engine::equaliser::{Band, GAIN, MOST, Shape, loudest};
+use symphh_engine::equaliser::{Band, GAIN, MOST, Shape};
 
 use super::headphones::Finder;
 use super::*;
 use crate::equal::{self, Curve, Tuned};
 use crate::graph::{self, Grasp, Touch};
 use crate::outputs::{Heard, Place};
+use crate::player::Effects;
 
 /// What the pre-amp can be set to: profiles for headphones go a long way down.
 const PREAMP: (f32, f32) = (-24., 12.);
@@ -245,7 +246,8 @@ impl Shell {
     pub(super) fn show_equaliser(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let effects = &self.settings.playback.effects;
         let singles = [(&self.preamp_slider, effects.preamp), (&self.balance_slider, effects.balance)];
-        for (slider, value) in self.eq_sliders.iter().zip(effects.eq).chain(singles) {
+        let tones = self.tone_sliders.iter().zip(Tone::ALL.map(|tone| tone.place(effects)));
+        for (slider, value) in self.eq_sliders.iter().zip(effects.eq).chain(singles).chain(tones) {
             if single(slider.read(cx).value()) != value {
                 slider.update(cx, |slider, cx| slider.set_value(value, window, cx));
             }
@@ -423,14 +425,15 @@ impl Shell {
         .below(self.curve_chips(p, cx))
         .below(if free { self.free_controls(p, cx) } else { self.ten_sliders(p) });
 
-        let raises = if effects.eq_on { equal::tenth_up(loudest(&effects.bands())) } else { 0. };
+        let raises = equal::tenth_up(effects.raises());
         let lacks_room = raises + effects.preamp > 0.05;
         let preamp = setting_row(
             "Pre-amp",
             if lacks_room {
-                format!("This curve raises some of the sound by {raises:.1} dB, which can distort. Make room for it here.")
+                let what = what_raises(effects);
+                format!("{what} some of the sound by {raises:.1} dB, which can distort. Make room for it here.")
             } else {
-                "The level before the equaliser, also when that is off. Low enough that this curve cannot distort.".into()
+                "The level before the equaliser, also when that is off. Low enough that what is raised cannot distort.".into()
             },
             h_flex()
                 .flex_none()
@@ -698,6 +701,15 @@ impl Shell {
     }
 }
 
+/// What makes some of the sound louder, to begin a sentence with.
+fn what_raises(effects: &Effects) -> &'static str {
+    match (effects.eq_on, effects.bass > 0. || effects.treble > 0.) {
+        (true, true) => "This curve with bass and treble raises",
+        (false, true) => "Bass and treble raise",
+        _ => "This curve raises",
+    }
+}
+
 pub(super) fn pill(id: &'static str) -> Button {
     Button::new(id).rounded(ButtonRounded::Size(px(20.)))
 }
@@ -705,7 +717,7 @@ pub(super) fn pill(id: &'static str) -> Button {
 #[cfg(test)]
 mod tests {
     // Not `super::*`: GPUI has a `test` attribute of its own.
-    use super::{Band, Shape, What};
+    use super::{Band, Effects, Shape, What, equal, what_raises};
 
     #[test]
     fn a_slider_put_where_it_stands_changes_nothing() {
@@ -724,6 +736,20 @@ mod tests {
         let of = |shape, q| What::Width.place(&Band { shape, q, ..Band::default() });
         assert!(of(Shape::Peak, 0.5) > of(Shape::Peak, 2.));
         assert!(of(Shape::LowShelf, 0.5) < of(Shape::LowShelf, 2.));
+    }
+
+    #[test]
+    fn room_is_made_for_bass_and_treble_as_well() {
+        let mut effects = Effects { eq: [6.; 10], ..Effects::default() };
+        let raises = |effects: &Effects| equal::tenth_up(effects.raises());
+        assert_eq!(raises(&effects), 0., "the equaliser is off");
+        effects.bass = 4.;
+        assert_eq!((raises(&effects), what_raises(&effects)), (4., "Bass and treble raise"));
+        effects.eq_on = true;
+        assert!(raises(&effects) > 9., "both lift the low notes");
+        assert_eq!(what_raises(&effects), "This curve with bass and treble raises");
+        effects.bass = -4.;
+        assert_eq!(what_raises(&effects), "This curve raises");
     }
 
     #[test]

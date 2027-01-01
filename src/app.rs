@@ -7,6 +7,7 @@ mod output;
 mod queue;
 mod sleep;
 mod start;
+mod tone;
 mod volume;
 
 use std::collections::{HashMap, HashSet};
@@ -59,6 +60,8 @@ use crate::settings_search::Words;
 use crate::sources::subsonic::{PlaylistInfo, ServerLibrary};
 use crate::sources::{self, Conversion, Fetched, ServerKind, Song, Waiting};
 use crate::words::plural;
+
+use self::tone::Tone;
 
 const ROW: Pixels = px(56.);
 /// How often a Jellyfin server is told that a song is still on. It takes
@@ -1336,6 +1339,8 @@ pub struct Shell {
     /// The cutoff in percent while its slider is held: it is set on release.
     cutoff_dragged: Option<f32>,
     balance_slider: Entity<SliderState>,
+    /// In the order of `Tone::ALL`.
+    tone_sliders: [Entity<SliderState>; Tone::ALL.len()],
     crossfade_slider: Entity<SliderState>,
     speed_slider: Entity<SliderState>,
     rng: u64,
@@ -1398,6 +1403,7 @@ impl Shell {
         });
         let balance_slider =
             cx.new(|_| SliderState::new().min(-1.).max(1.).step(0.05).default_value(playback.effects.balance));
+        let tone_sliders = Tone::ALL.map(|tone| tone.slider(&playback.effects, cx));
         let song_cache_slider = cx.new(|_| {
             SliderState::new().min(0.).max(1.).step(0.005).default_value(cache_slider_position(settings.song_cache_mb))
         });
@@ -1667,6 +1673,7 @@ impl Shell {
             cutoff_slider,
             cutoff_dragged: None,
             balance_slider,
+            tone_sliders,
             crossfade_slider,
             speed_slider,
             rng: std::time::SystemTime::now()
@@ -1680,6 +1687,7 @@ impl Shell {
         };
         this.equip_player(cx);
         this.watch_playback_sliders(cx);
+        this.watch_tone(cx);
         this.watch_equaliser(window, cx);
         this.restore_session(window, cx);
         this.plan_start();
@@ -5061,6 +5069,8 @@ impl Shell {
                 )
                 .also("speed tempo key nightcore slowed"),
             )
+            .child(self.tone_row(Tone::Bass, p))
+            .child(self.tone_row(Tone::Treble, p))
             .child(setting_row(
                 "Balance",
                 "Shift the sound towards the left or right speaker.",

@@ -74,6 +74,11 @@ pub struct Tuned {
     pub bands: Vec<Band>,
     pub preamp: f32,
     pub balance: f32,
+    /// Not there in what was noted before there were these.
+    #[serde(default)]
+    pub bass: f32,
+    #[serde(default)]
+    pub treble: f32,
 }
 
 impl Tuned {
@@ -86,6 +91,8 @@ impl Tuned {
             bands: effects.bands.clone(),
             preamp: effects.preamp,
             balance: effects.balance,
+            bass: effects.bass,
+            treble: effects.treble,
         }
     }
 
@@ -93,6 +100,7 @@ impl Tuned {
         (effects.eq_on, effects.eq) = (self.on, self.gains);
         (effects.parametric, effects.bands) = (self.parametric, self.bands.clone());
         (effects.preamp, effects.balance) = (self.preamp, self.balance);
+        (effects.bass, effects.treble) = (self.bass, self.treble);
     }
 }
 
@@ -297,17 +305,29 @@ mod tests {
 
     #[test]
     fn each_output_has_its_own() {
-        let (mut tuned, mut effects) = (Vec::new(), Effects { balance: 0.2, ..Default::default() });
+        let speakers = Effects { balance: 0.2, bass: 3., ..Default::default() };
+        let (mut tuned, mut effects) = (Vec::new(), speakers.clone());
         note(&mut tuned, Tuned::of("speakers".into(), &effects));
         free("IEM", 5.).set(&mut effects);
+        (effects.bass, effects.treble) = (-1.5, 2.);
         note(&mut tuned, Tuned::of("ears".into(), &effects));
         note(&mut tuned, Tuned::of("ears".into(), &effects));
         assert_eq!(tuned.len(), 2);
         let before = effects.clone();
         tuned[0].set(&mut effects);
-        assert_eq!(effects, Effects { balance: 0.2, ..Default::default() });
+        assert_eq!(effects, speakers);
         tuned[1].set(&mut effects);
         assert_eq!(effects, before);
+    }
+
+    #[test]
+    fn what_was_noted_for_an_output_before_bass_and_treble_is_read() {
+        let old = r#"{"output":"ears","on":true,"gains":[1,1,1,1,1,1,1,1,1,1],"parametric":false,"bands":[],
+            "preamp":-2.0,"balance":0.1}"#;
+        let tuned: Tuned = serde_json::from_str(old).unwrap();
+        let mut effects = Effects { bass: 6., treble: 6., ..Default::default() };
+        tuned.set(&mut effects);
+        assert_eq!(effects, Effects { eq_on: true, eq: [1.; 10], preamp: -2., balance: 0.1, ..Default::default() });
     }
 
     #[test]
@@ -315,8 +335,10 @@ mod tests {
         let mut playback = Playback { crossfade: 3., ..Playback::default() };
         free("IEM", 5.).set(&mut playback.effects);
         playback.effects.mono = true;
+        (playback.effects.bass, playback.effects.treble) = (3., -3.);
         let reset = with_equaliser_of(Playback::default(), &playback);
         assert_eq!((reset.crossfade, reset.effects.mono), (0., false));
+        assert_eq!((reset.effects.bass, reset.effects.treble), (0., 0.), "they stand on that tab");
         assert!(free("IEM", 5.).is_on(&reset.effects) && reset.effects.eq_on);
         assert_eq!(reset.effects.preamp, -5.);
     }
