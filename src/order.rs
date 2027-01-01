@@ -2,6 +2,7 @@
 //! in them of the sound or the window, so that they can be tested as they are.
 
 use crate::config::Repeat;
+use crate::library::Track;
 
 /// Where things are in the queue. They move along when songs are put in or
 /// taken out.
@@ -25,6 +26,23 @@ pub fn before(len: usize, position: usize, elapsed: u32, restarts: bool) -> usiz
         0 => len.saturating_sub(1),
         _ => position - 1,
     }
+}
+
+/// Whether `next` comes right after `song` on the album both are on.
+pub fn follows_on(song: &Track, next: &Track) -> bool {
+    let of = |track: &Track| (track.source_id.clone(), track.album.clone(), track.album_artist.clone());
+    let number = match song.disc == next.disc {
+        true => next.number == song.number + 1,
+        false => next.disc == song.disc + 1 && next.number <= 1,
+    };
+    number && !song.album.is_empty() && of(song) == of(next)
+}
+
+/// Whether the song at `n` plays as part of its album: the one in front of it or
+/// behind it in the queue is its neighbour there too, and is not picked by chance.
+pub fn in_order(queue: &[Track], n: usize, shuffle: bool) -> bool {
+    let follow = |first: usize| matches!(queue.get(first..first + 2), Some([song, next]) if follows_on(song, next));
+    !shuffle && (follow(n) || n.checked_sub(1).is_some_and(follow))
 }
 
 /// The song to play next because it was asked for, if there is one.
@@ -124,11 +142,34 @@ impl Places {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::config::{Levelling, Playback};
+    use crate::library::Locator;
 
     const HERE: Places = Places { position: 0, next_up: None, asked: 0 };
 
     fn never(_: usize) -> usize {
         panic!("nothing random was wanted")
+    }
+
+    /// A song of an album, by its disc and number there.
+    fn on(disc: u32, number: u32, album: &str) -> Track {
+        serde_json::from_value(serde_json::json!({
+            "source_id": "src",
+            "locator": Locator::Subsonic(format!("{album} {number}")),
+            "title": "a",
+            "artist": "a",
+            "album": album,
+            "album_artist": "a",
+            "disc": disc,
+            "number": number,
+            "secs": 0,
+            "added": 0,
+            "cover": null,
+            "cover_id": null,
+            "gain_track": -9.,
+            "gain_album": -4.,
+        }))
+        .unwrap()
     }
 
     /// A queue of letters with the playing one, and the next one if it is
@@ -142,6 +183,45 @@ mod tests {
     /// The queue again, the playing song, the next one, and how many were asked for.
     fn told(places: &Places, queue: &[char]) -> (String, char, Option<char>, usize) {
         (queue.iter().collect(), queue[places.position], places.next_up.map(|next| queue[next]), places.asked)
+    }
+
+    #[test]
+    fn only_the_next_song_of_the_same_album_follows_on() {
+        let first = on(1, 3, "Live");
+        assert!(follows_on(&first, &on(1, 4, "Live")));
+        assert!(follows_on(&first, &on(2, 1, "Live")), "from one disc to the next");
+        for other in [on(1, 5, "Live"), on(1, 2, "Live"), on(2, 2, "Live"), on(1, 4, "Studio")] {
+            assert!(!follows_on(&first, &other));
+        }
+        assert!(!follows_on(&on(0, 0, ""), &on(0, 1, "")), "songs with no album are on none together");
+        assert!(!follows_on(&first, &Track { source_id: "other".into(), ..on(1, 4, "Live") }));
+    }
+
+    #[test]
+    fn a_song_is_in_order_beside_its_neighbour_on_the_album() {
+        let in_order = |queue: &[Track], shuffle| (0..queue.len()).map(|n| in_order(queue, n, shuffle)).collect::<Vec<_>>();
+        let album = [1, 2, 3].map(|number| on(1, number, "Live"));
+        assert_eq!(in_order(&album, false), [true; 3]);
+        assert_eq!(in_order(&album, true), [false; 3], "chance picks what follows");
+        // The last song of an album still belongs to the one before it, and a
+        // song on its own to none, also where others of its album are near.
+        let mixed = [on(1, 7, "Studio"), on(1, 2, "Live"), on(1, 3, "Live"), on(1, 9, "Studio"), on(1, 1, "Live"), on(1, 3, "Live")];
+        assert_eq!(in_order(&mixed, false), [false, true, true, false, false, false]);
+        assert_eq!(in_order(&album[..1], false), [false]);
+        assert!(!super::in_order(&[], 0, false) && !super::in_order(&album, 9, false), "no such song");
+    }
+
+    #[test]
+    fn a_song_out_of_order_is_levelled_by_itself_only_where_that_is_chosen() {
+        let queue = [on(1, 1, "Live"), on(1, 2, "Live"), on(1, 1, "Studio")];
+        let gains = |album_in_order_only, shuffle| {
+            let playback = Playback { levelling: Levelling::Album, album_in_order_only, ..Playback::default() };
+            [0, 1, 2].map(|n| playback.levelling_in(&queue[n], in_order(&queue, n, shuffle)).db)
+        };
+        assert_eq!(gains(false, false), [-4.; 3], "as it comes");
+        assert_eq!(gains(false, true), [-4.; 3]);
+        assert_eq!(gains(true, false), [-4., -4., -9.]);
+        assert_eq!(gains(true, true), [-9.; 3]);
     }
 
     #[test]

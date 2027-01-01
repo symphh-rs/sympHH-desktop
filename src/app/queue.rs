@@ -196,7 +196,7 @@ impl Shell {
         if left < TOO_LATE || player.loaded() < 2 {
             return false;
         }
-        let gain = self.gain_of(track);
+        let gain = self.gain_here();
         // It is the same song on both sides of this: one that faded out first
         // would be heard twice.
         player.set_cuts(0., 0.);

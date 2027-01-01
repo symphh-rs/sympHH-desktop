@@ -52,6 +52,7 @@ use crate::equal;
 use crate::kept::{self, Files};
 use crate::media::{self, Media};
 use crate::outputs::{self, News};
+use crate::order;
 use crate::own::{self, Own, TapPlays};
 use crate::material::{self, DISPLAY_FONT, Material as _, Palette, art};
 use crate::player::{Audio, EQ_BANDS, EQ_PRESETS, EQ_RANGE, Player};
@@ -1252,6 +1253,8 @@ pub struct Shell {
     loading: bool,
     elapsed: u32,
     shuffle: bool,
+    /// The track plays as part of its album, as it was when it was put on.
+    in_order: bool,
     /// The queue position that follows the current track on its own, if any.
     /// Chosen when a track starts, so preloading and shuffle agree.
     next_up: Option<usize>,
@@ -1631,6 +1634,7 @@ impl Shell {
             loading: false,
             elapsed: 0,
             shuffle: false,
+            in_order: false,
             next_up: None,
             asked: 0,
             preloaded: None,
@@ -2859,7 +2863,7 @@ impl Shell {
         let report = audio_info::report(&audio_info::Facts {
             track,
             playback: &self.settings.playback,
-            levelled: self.settings.playback.levelling_of(track),
+            levelled: self.settings.playback.levelling_in(track, self.in_order),
             volume: if self.muted.is_some() { 0. } else { single(self.volume.read(cx).value()) },
             snapshot: &player.snapshot(),
             converted: self.playing_converted(),
@@ -3839,6 +3843,7 @@ impl Shell {
         self.generation += 1;
         self.loading = false;
         self.waiting = None;
+        self.in_order = order::in_order(&self.queue, self.position, self.shuffle);
         self.hurried = self.put_on.replace(std::time::Instant::now()).is_some_and(|before| before.elapsed() < HURRY);
         self.taken_up = None;
         self.elapsed = 0;
@@ -3945,9 +3950,24 @@ impl Shell {
         }
     }
 
-    /// Volume-levelling gain for a track under the current setting, in decibels.
-    fn gain_of(&self, track: &Track) -> f32 {
-        self.settings.playback.levelling_of(track).db
+    /// Volume-levelling gain of the track that is on under the current
+    /// setting, in decibels.
+    fn gain_here(&self) -> f32 {
+        self.current().map_or(0., |track| self.settings.playback.levelling_in(track, self.in_order).db)
+    }
+
+    /// The same of one that is to follow, where it is in the queue.
+    fn gain_at(&self, next: usize) -> f32 {
+        let in_order = order::in_order(&self.queue, next, self.shuffle);
+        self.queue.get(next).map_or(0., |track| self.settings.playback.levelling_in(track, in_order).db)
+    }
+
+    /// Have the songs in the player as loud as the settings want them.
+    fn set_gains(&self) {
+        let Some(player) = &self.player else { return };
+        let next = self.next_up.map(|next| self.gain_at(next));
+        let (playing, lined_up) = gains_to_set(self.gain_here(), next, self.gapless_queued, player.loaded());
+        player.set_gains(playing, lined_up);
     }
 
     /// Song-cache files that must not be removed: the one playing, the one
@@ -4193,7 +4213,7 @@ impl Shell {
         if silenced {
             return;
         }
-        let gain = self.current().map(|t| self.gain_of(t)).unwrap_or(0.);
+        let gain = self.gain_here();
         match (audio, &self.player) {
             (Ok(audio), Some(player)) => {
                 let at = self.pending_seek.take();
@@ -4444,6 +4464,11 @@ impl Shell {
                 self.track_ended();
                 self.go_on_to(next);
                 self.begin_track(cx);
+                // The queue may have changed around it since it was lined up.
+                if let Some(player) = &self.player {
+                    let gain = self.gain_here();
+                    player.set_gains(gain, gain);
+                }
                 self.keep_hold(song);
                 self.playing = true;
                 self.track_started();
@@ -4478,7 +4503,7 @@ impl Shell {
         let left = (secs - player.position().as_secs_f32()) / playback.speed.max(0.25);
         let crossfade = playback.crossfade;
         let next_song = self.queue.get(next);
-        let whole = self.own.albums_whole && self.current().zip(next_song).is_some_and(|(song, next)| follows_on(song, next));
+        let whole = self.own.albums_whole && self.current().zip(next_song).is_some_and(|(song, next)| order::follows_on(song, next));
         if crossfade > 0. && !whole {
             // Not on tracks too short to carry two fades.
             if left <= crossfade && secs > crossfade * 2.5 && self.is_ready(next) {
@@ -4488,7 +4513,7 @@ impl Shell {
                 self.start_current(window, cx);
             }
         } else if (playback.gapless || crossfade > 0.) && !self.gapless_queued && left <= 4. && self.is_ready(next) {
-            let gain = self.queue.get(next).map(|t| self.gain_of(t)).unwrap_or(0.);
+            let gain = self.gain_at(next);
             match self.ready_audio(next) {
                 Some((Ok(audio), song)) => {
                     if let Some(player) = &self.player {
@@ -4521,6 +4546,7 @@ impl Shell {
         self.elapsed = if same_track { session.elapsed } else { 0 };
         self.resume_at = same_track.then_some(session.elapsed);
         self.shuffle = session.shuffle;
+        self.in_order = order::in_order(&self.queue, self.position, self.shuffle);
         if let Some(volume) = session.volume {
             self.set_volume(volume, window, cx);
         }
@@ -4826,11 +4852,8 @@ impl Shell {
         if let Some(player) = &self.player {
             player.set_effects(&self.settings.playback.effects);
             player.set_speed(self.settings.playback.speed, self.settings.playback.keep_pitch);
-            let current = self.current().map_or(0., |track| self.gain_of(track));
-            let next = self.next_up.and_then(|n| self.queue.get(n)).map(|track| self.gain_of(track));
-            let (playing, lined_up) = gains_to_set(current, next, self.gapless_queued, player.loaded());
-            player.set_gains(playing, lined_up);
         }
+        self.set_gains();
         self.set_cuts();
         if save {
             self.save_settings();
@@ -4948,6 +4971,20 @@ impl Shell {
                 p,
             )
             .also("normalise"))
+            .children((playback.levelling == Levelling::Album).then(|| {
+                setting_row(
+                    "Albums only when played in order",
+                    "Shuffled songs, and single ones from an album, are levelled by themselves.",
+                    toggle(
+                        "album-in-order",
+                        playback.album_in_order_only,
+                        |this, on| this.settings.playback.album_in_order_only = on,
+                        cx,
+                    ),
+                    p,
+                )
+                .also("shuffle mixed playlist levelling")
+            }))
             .child(level_row(
                 "Pre-amp",
                 "Added to every song that has ReplayGain data. Raise it if levelled music is too quiet.",
@@ -5340,7 +5377,9 @@ impl Shell {
 
     fn toggle_shuffle(&mut self, cx: &mut Context<Self>) {
         self.shuffle = !self.shuffle;
+        self.in_order = order::in_order(&self.queue, self.position, self.shuffle);
         self.plan_next(cx);
+        self.set_gains();
         cx.notify();
     }
 
@@ -5349,7 +5388,7 @@ impl Shell {
             return;
         }
         self.stir();
-        self.jump_to(crate::order::before(self.queue.len(), self.position, self.elapsed, self.own.previous_restarts));
+        self.jump_to(order::before(self.queue.len(), self.position, self.elapsed, self.own.previous_restarts));
         self.start_current(window, cx);
     }
 
@@ -12977,16 +13016,6 @@ fn thin_out<T>(
 }
 
 /// `items` in a random order. `random` gives a number below the one it gets.
-/// Whether `next` comes right after `song` on the album both are on.
-fn follows_on(song: &Track, next: &Track) -> bool {
-    let of = |track: &Track| (track.source_id.clone(), track.album.clone(), track.album_artist.clone());
-    let number = match song.disc == next.disc {
-        true => next.number == song.number + 1,
-        false => next.disc == song.disc + 1 && next.number <= 1,
-    };
-    number && !song.album.is_empty() && of(song) == of(next)
-}
-
 fn mixed<T>(mut items: Vec<T>, mut random: impl FnMut(usize) -> usize) -> Vec<T> {
     // From the end, swap each with one of those not placed yet, or itself.
     for last in (1..items.len()).rev() {
@@ -13031,25 +13060,12 @@ mod tests {
         lyric_block,
         readings_of,
         ring_turn, ruby_spread, should_fetch,
-        artist_tracks, colour_pieces, drifted, follows_on, held_tracks, mixed, no_rows_text, seek_redraw, server_playlist_detail, thin_out,
+        artist_tracks, colour_pieces, drifted, held_tracks, mixed, no_rows_text, seek_redraw, server_playlist_detail, thin_out,
         unknown_tracks, wanted_pictures, gains_to_set, copy_to_ask, still_wanted,
         Length, SHORTCUTS, Setting, SettingControl as _, SettingsCard, Styled as _, div, relative, segmented,
         settings_column, shortcut_does, shortcut_settings,
     };
     use crate::sources::{Codec, Conversion};
-
-    #[test]
-    fn only_the_next_song_of_the_same_album_follows_on() {
-        let on = |disc, number, album: &str| Track { disc, number, album: album.into(), ..song("a") };
-        let first = on(1, 3, "Live");
-        assert!(follows_on(&first, &on(1, 4, "Live")));
-        assert!(follows_on(&first, &on(2, 1, "Live")), "from one disc to the next");
-        for other in [on(1, 5, "Live"), on(1, 2, "Live"), on(2, 2, "Live"), on(1, 4, "Studio")] {
-            assert!(!follows_on(&first, &other));
-        }
-        assert!(!follows_on(&on(0, 0, ""), &on(0, 1, "")), "songs with no album are on none together");
-        assert!(!follows_on(&first, &Track { source_id: "other".into(), ..on(1, 4, "Live") }));
-    }
 
     #[test]
     fn the_new_gains_go_to_the_song_that_is_sounding() {
