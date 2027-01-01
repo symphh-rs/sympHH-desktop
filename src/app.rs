@@ -1,6 +1,7 @@
 //! The main window: title bar with search, navigation rail, library pages,
 //! sources management and the now-playing bar.
 
+mod album;
 mod along;
 mod arrange;
 mod equaliser;
@@ -10468,7 +10469,7 @@ impl Shell {
         let count = tracks.len();
         // Tracks whose source is still loading, or was removed, can't be shown.
         let hidden = saved - count;
-        let play_all = tracks.clone();
+        let all = tracks.clone();
         let list = self.playlist_rows(tracks, id.clone(), cx);
         let asked = id.as_deref().and_then(|id| self.playlist(id)).and_then(|list| self.asked_about(list, p, cx));
         let change = id.clone().into_iter().flat_map(|id| {
@@ -10483,44 +10484,9 @@ impl Shell {
                 button.on_click(cx.listener(move |this, _, window, cx| this.ask(asking.clone(), window, cx)))
             })
             .collect();
+        let head = self.song_list_head(name, track_count(count, hidden), change, all, p, cx);
         list_page()
-            .child(
-                v_flex()
-                    .flex_none()
-                    .px_8()
-                    .pt_6()
-                    .pb_4()
-                    .gap_3()
-                    .child(back_button(
-                        self.back_label(),
-                        cx.listener(|this, _, window, cx| this.step_back(window, cx)),
-                    ))
-                    .child(
-                        h_flex()
-                            .gap_4()
-                            .items_end()
-                            .justify_between()
-                            .child(
-                                v_flex().gap_1().min_w_0().child(headline_text(name)).child(
-                                    div().text_sm().text_color(p.on_surface_variant).child(track_count(count, hidden)),
-                                ),
-                            )
-                            .child(
-                                h_flex().gap_2().flex_none().children(change).child(
-                                    Button::new("play-list")
-                                        .primary()
-                                        .rounded(ButtonRounded::Size(px(20.)))
-                                        .icon(Icon::new(IconName::Play))
-                                        .label("Play")
-                                        .disabled(count == 0)
-                                        .on_click(cx.listener(move |this, _, window, cx| {
-                                            this.play(play_all.clone(), 0, window, cx)
-                                        })),
-                                ),
-                            ),
-                    )
-                    .children(asked),
-            )
+            .child(head.children(asked))
             .child(if count == 0 {
                 div()
                     .flex_1()
@@ -10559,63 +10525,19 @@ impl Shell {
             // Until they are fetched, the server's own count stands in.
             None => (info.map_or(0, |list| list.songs), 0),
         };
-        let play_all = tracks.clone();
+        let all = tracks.clone();
         let list = self.playlist_rows(tracks, None, cx);
         let (from, playlist) = (source.to_string(), id.to_string());
+        let refresh = Button::new("refresh-playlist")
+            .ghost()
+            .rounded(ButtonRounded::Size(px(20.)))
+            .icon(Icon::new(Lucide::RefreshCw))
+            .label("Refresh")
+            .disabled(loading)
+            .on_click(cx.listener(move |this, _, _, cx| this.fetch_playlist(&from, &playlist, cx)));
+        let detail = server_playlist_detail(smart, shown, hidden, &host);
         list_page()
-            .child(
-                v_flex()
-                    .flex_none()
-                    .px_8()
-                    .pt_6()
-                    .pb_4()
-                    .gap_3()
-                    .child(back_button(
-                        self.back_label(),
-                        cx.listener(|this, _, window, cx| this.step_back(window, cx)),
-                    ))
-                    .child(
-                        h_flex()
-                            .gap_4()
-                            .items_end()
-                            .justify_between()
-                            .child(
-                                v_flex().gap_1().min_w_0().child(headline_text(name)).child(
-                                    div()
-                                        .text_sm()
-                                        .text_color(p.on_surface_variant)
-                                        .child(server_playlist_detail(smart, shown, hidden, &host)),
-                                ),
-                            )
-                            .child(
-                                h_flex()
-                                    .gap_2()
-                                    .flex_none()
-                                    .child(
-                                        Button::new("refresh-playlist")
-                                            .ghost()
-                                            .rounded(ButtonRounded::Size(px(20.)))
-                                            .icon(Icon::new(Lucide::RefreshCw))
-                                            .label("Refresh")
-                                            .disabled(loading)
-                                            .on_click(cx.listener(move |this, _, _, cx| {
-                                                this.fetch_playlist(&from, &playlist, cx)
-                                            })),
-                                    )
-                                    .child(
-                                        Button::new("play-list")
-                                            .primary()
-                                            .rounded(ButtonRounded::Size(px(20.)))
-                                            .icon(Icon::new(IconName::Play))
-                                            .label("Play")
-                                            .disabled(count == 0)
-                                            .on_click(cx.listener(move |this, _, window, cx| {
-                                                this.play(play_all.clone(), 0, window, cx)
-                                            })),
-                                    ),
-                            ),
-                    ),
-            )
+            .child(self.song_list_head(name, detail, vec![refresh], all, p, cx))
             .child(if count == 0 {
                 div().flex_1().px_8().text_sm().text_color(p.on_surface_variant).child(no_rows_text(
                     fetched,
@@ -10849,22 +10771,7 @@ impl Shell {
         let songs = artist::songs(&self.library, &albums);
         let secs: u32 = songs.iter().map(|&song| self.library.tracks[song].secs).sum();
         let sizes = artist::banner(self.pane.1);
-        let pill = |id: &'static str| Button::new(id).rounded(ButtonRounded::Size(px(20.)));
-        let (play, shuffle, queue) = (songs.clone(), songs.clone(), songs.clone());
-        let buttons = h_flex()
-            .gap_2()
-            .child(pill("artist-play").primary().icon(Icon::new(IconName::Play)).label("Play").on_click(cx.listener(
-                move |this, _, window, cx| {
-                    this.shuffle = false;
-                    this.play(play.clone(), 0, window, cx)
-                },
-            )))
-            .child(pill("artist-shuffle").icon(Icon::new(Lucide::Shuffle)).label("Shuffle").on_click(cx.listener(
-                move |this, _, window, cx| this.shuffle_all(shuffle.clone(), window, cx),
-            )))
-            .child(pill("artist-queue").outline().icon(Icon::new(Lucide::ListPlus)).label("Add to queue").on_click(
-                cx.listener(move |this, _, window, cx| this.enqueue(queue.clone(), false, window, cx)),
-            ));
+        let buttons = self.song_buttons("artist-songs", songs.clone(), cx);
 
         // Behind the banner: the artist's picture, blurred to its colours, or
         // until there is one the two colours of their placeholder.
@@ -11029,62 +10936,6 @@ impl Shell {
                     ))
                     .child(section("Songs", v_flex().children(rows).children(more_songs))),
             )
-            .into_any_element()
-    }
-
-    fn album_page(&self, artist: &str, title: &str, p: Palette, cx: &mut Context<Self>) -> AnyElement {
-        let Some(album) = self.library.albums.iter().find(|a| a.artist == artist && a.title == title) else {
-            return empty_state(Lucide::Disc3, "Album not found", "It may have been removed from its source.", p)
-                .into_any_element();
-        };
-        let tracks = album.tracks.clone();
-        let total: u32 = tracks.iter().map(|&i| self.library.tracks[i].secs).sum();
-        let play_all = tracks.clone();
-        let rows: Vec<_> = tracks
-            .iter()
-            .enumerate()
-            .map(|(n, &i)| {
-                let queue = tracks.clone();
-                let row = self
-                    .track_row(("album-track", n), i, Some(self.library.tracks[i].number), p)
-                    .on_click(cx.listener(move |this, event: &ClickEvent, window, cx| this.clicked(queue.clone(), n, event.click_count(), window, cx)));
-                self.track_menu(row, i, cx)
-            })
-            .collect();
-        scroll_page("album", &self.page_scroll)
-            .child(back_button(self.back_label(), cx.listener(|this, _, window, cx| this.step_back(window, cx))))
-            .child(
-                h_flex()
-                    .gap_6()
-                    .items_end()
-                    .child(cover(album.cover.as_ref(), &album.title, px(168.), px(20.)))
-                    .child(
-                        v_flex()
-                            .flex_1()
-                            .min_w_0()
-                            .gap_2()
-                            .child(headline_text(album.title.clone()))
-                            .child(div().text_sm().text_color(p.on_surface_variant).child(format!(
-                                "{} · {} · {}",
-                                album.artist,
-                                plural(tracks.len(), "track"),
-                                format_time(total)
-                            )))
-                            .child(
-                                h_flex().pt_2().child(
-                                    Button::new("play-album")
-                                        .primary()
-                                        .rounded(ButtonRounded::Size(px(20.)))
-                                        .icon(Icon::new(IconName::Play))
-                                        .label("Play")
-                                        .on_click(cx.listener(move |this, _, window, cx| {
-                                            this.play(play_all.clone(), 0, window, cx)
-                                        })),
-                                ),
-                            ),
-                    ),
-            )
-            .child(v_flex().children(rows))
             .into_any_element()
     }
 
