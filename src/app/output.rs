@@ -136,9 +136,11 @@ impl Steps {
     /// Whether the last song may fade out under the next one. Nobody looks then
     /// whether the output still reads, so that has to be known, or not to
     /// matter: with a free place in the player nothing waits for it. `at_once`:
-    /// the next one is here, and does not find out later.
-    fn let_fade(&self, at_once: bool) -> bool {
-        self.unheard < Self::UNHEARD || at_once && self.since < Self::LATE
+    /// the next one is here, and does not find out later. `within`: it goes on
+    /// from a place within the song, which `launch` does with a cut, and a cut
+    /// waits for the output.
+    fn let_fade(&self, at_once: bool, within: bool) -> bool {
+        !within && (self.unheard < Self::UNHEARD || at_once && self.since < Self::LATE)
     }
 
     /// A song is put on that begins once the last one is down, in so many seconds.
@@ -267,7 +269,7 @@ impl Shell {
     pub(super) fn make_way(&self, at_once: bool) -> Option<f32> {
         let player = self.player.as_ref()?;
         let (skip, _) = self.own.cuts();
-        if skip > 0. && self.steps.let_fade(at_once) && !self.may_have_stopped() {
+        if skip > 0. && self.steps.let_fade(at_once, self.pending_seek.is_some()) && !self.may_have_stopped() {
             player.stop_softly();
             return Some(skip);
         }
@@ -553,17 +555,18 @@ mod tests {
         steps.look(start);
         steps.begin_softly(0.5);
         steps.look(start);
-        assert!(steps.let_fade(true), "it read a moment ago");
-        assert!(!steps.let_fade(false), "but who knows, once the song has come");
+        assert!(steps.let_fade(true, false), "it read a moment ago");
+        assert!(!steps.let_fade(false, false), "but who knows, once the song has come");
         steps.begin_softly(0.5);
         steps.look(start);
-        assert!(!steps.let_fade(true));
+        assert!(!steps.let_fade(true, false));
         steps.look(Some(Duration::from_millis(50)));
-        assert!(steps.let_fade(false), "one of them sounds");
+        assert!(steps.let_fade(false, false), "one of them sounds");
         // A single song may come as late as it likes.
         steps.begin_softly(0.5);
         (0..100).for_each(|_| steps.look(None));
-        assert!(steps.let_fade(false));
+        assert!(steps.let_fade(false, false));
+        assert!(!steps.let_fade(false, true) && !steps.let_fade(true, true), "taken up within, it is waited for");
     }
 
     #[test]
