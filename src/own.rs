@@ -10,9 +10,10 @@ use anyhow::Result;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
-use crate::config;
+use crate::config::{self, Playback};
 use crate::equal::{Curve, Tuned};
 use crate::kept::{self, Files};
+use crate::player::LONGEST_CUT;
 use crate::sorting::{AlbumSort, ArtistSort, TrackSort};
 
 /// What a click on a song in a list does. Spelled as in the phone app.
@@ -45,6 +46,13 @@ pub struct Own {
     /// How many seconds the music fades before the sleep timer ends. 0: it
     /// does not.
     pub sleep_fade: u32,
+    /// How many seconds the short fades take, where there are any: on a pause,
+    /// a skip or a jump.
+    pub fade_secs: f32,
+    /// A jump within a song fades out and in.
+    pub fade_seek: bool,
+    /// A song that is skipped fades out.
+    pub fade_skip: bool,
     /// Pause when headphones come out.
     pub unplug_pauses: bool,
     /// Previous starts a song over that has played for a few seconds.
@@ -84,6 +92,9 @@ impl Default for Own {
             goes_on: false,
             sleep_finishes: true,
             sleep_fade: 0,
+            fade_secs: 0.15,
+            fade_seek: false,
+            fade_skip: false,
             unplug_pauses: true,
             previous_restarts: true,
             tap_plays: TapPlays::List,
@@ -107,6 +118,9 @@ impl Default for Own {
 /// The most that lyrics are moved for every song: Bluetooth takes up to about
 /// a third of a second, a television some more.
 pub const DELAY_MOST: f32 = 2.;
+
+/// How long the short fades can be. The player takes no longer for a cut.
+pub const FADE: RangeInclusive<f32> = 0.05..=LONGEST_CUT;
 
 /// What the visualiser's strength, smoothness and size go from and to. At 100
 /// it has all of its room: larger, it would be cut off or cover the lyrics.
@@ -161,6 +175,9 @@ impl Own {
             goes_on: of.goes_on,
             sleep_finishes: of.sleep_finishes,
             sleep_fade: of.sleep_fade,
+            fade_secs: of.fade_secs,
+            fade_seek: of.fade_seek,
+            fade_skip: of.fade_skip,
             unplug_pauses: of.unplug_pauses,
             previous_restarts: of.previous_restarts,
             tap_plays: of.tap_plays,
@@ -181,6 +198,17 @@ impl Own {
         }
     }
 
+    /// How many seconds the player is to soften a skip and a jump by.
+    pub fn cuts(&self) -> (f32, f32) {
+        let secs = |on: bool| if on { self.fade_secs } else { 0. };
+        (secs(self.fade_skip), secs(self.fade_seek))
+    }
+
+    /// Whether any of the short fades is on, so that their length counts.
+    pub fn fades(&self, playback: &Playback) -> bool {
+        playback.fade_on_pause || self.fade_skip || self.fade_seek
+    }
+
     pub fn visual_is_default(&self) -> bool {
         *self == self.with_visual_of(&Self::default())
     }
@@ -192,6 +220,8 @@ impl Own {
         self.visual_smoothness = within(self.visual_smoothness, VISUAL_SMOOTHNESS);
         self.visual_size = within(self.visual_size, VISUAL_SIZE);
         self.visual_hides_after = self.visual_hides_after.min(60);
+        let fade = self.fade_secs;
+        self.fade_secs = if fade.is_finite() { fade.clamp(*FADE.start(), *FADE.end()) } else { Self::default().fade_secs };
         let delay = self.lyrics_delay;
         self.lyrics_delay = if delay.is_finite() { delay.clamp(-DELAY_MOST, DELAY_MOST) } else { 0. };
         let bands = self.curves.iter_mut().map(|curve| &mut curve.bands).chain(self.tuned.iter_mut().map(|tuned| &mut tuned.bands));
@@ -229,7 +259,7 @@ fn read(bytes: &[u8]) -> (Own, bool) {
 mod tests {
     use std::path::Path;
 
-    use super::{Own, TapPlays, read};
+    use super::{Own, Playback, TapPlays, read};
     use crate::equal::Curve;
     use crate::kept::{Files, Folder, MORE_SETTINGS};
     use crate::sorting::{AlbumSort, ArtistSort, TrackSort};
@@ -276,6 +306,26 @@ mod tests {
         // The Playback tab's Reset takes them back, and leaves the rest.
         let mine = Own { lyrics_delay: 1., ..chosen };
         assert_eq!(mine.with_playback_of(&Own::default()), Own { lyrics_delay: 1., ..Own::default() });
+    }
+
+    #[test]
+    fn skips_and_jumps_are_cuts_until_a_fade_is_chosen() {
+        let (own, left_out) = read(br#"{"goes_on": true}"#);
+        assert!(!left_out);
+        assert_eq!((own.fade_secs, own.cuts()), (0.15, (0., 0.)));
+        let chosen = Own { fade_secs: 0.3, fade_skip: true, ..own.clone() };
+        assert_eq!(chosen.cuts(), (0.3, 0.));
+        let chosen = Own { fade_seek: true, ..chosen };
+        assert_eq!(chosen.cuts(), (0.3, 0.3));
+        assert_eq!(read(serde_json::to_string(&chosen).unwrap().as_bytes()), (chosen.clone(), false));
+        // The Playback tab's Reset takes them back, and leaves the rest.
+        let mine = Own { lyrics_delay: 1., ..chosen };
+        assert_eq!(mine.with_playback_of(&Own::default()), Own { lyrics_delay: 1., ..Own::default() });
+        // The length counts for a pause too, which fades as it comes.
+        let pause = |fade_on_pause| Playback { fade_on_pause, ..Playback::default() };
+        assert!(own.fades(&Playback::default()) && !own.fades(&pause(false)) && mine.fades(&pause(false)));
+        let long = |secs: &str| read(format!(r#"{{"fade_secs": {secs}}}"#).as_bytes()).0.fade_secs;
+        assert_eq!([long("9"), long("0"), long("0.25")], [0.5, 0.05, 0.25]);
     }
 
     #[test]

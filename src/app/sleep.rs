@@ -6,8 +6,9 @@ use super::*;
 /// How much louder or quieter the music gets with one look, of which there are
 /// ten in a second: all the way takes half a second.
 const STEP: f32 = 0.2;
-/// After so many looks a pause has faded out, and nobody hears the level move.
-const SILENT: u32 = 3;
+/// After so many looks a pause has faded out, however long that takes, and
+/// nobody hears the level move.
+const SILENT: u32 = 6;
 
 /// How loud the music is for the timer, besides its volume.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -123,7 +124,7 @@ impl Shell {
 
 #[cfg(test)]
 mod tests {
-    use super::{Dusk, faded, left};
+    use super::{Dusk, SILENT, faded, left};
 
     /// Ten looks a second from so many seconds left until there are `to`.
     fn fade(dusk: &mut Dusk, from: u32, to: u32, secs: u32) -> Vec<f32> {
@@ -145,7 +146,9 @@ mod tests {
         assert!(jumps(&levels) < 0.01);
         // Paused by the timer, it is at full level for the next Play, but not
         // while the pause may still be heard.
-        (0..3).for_each(|_| { dusk.look(None, 30, false); });
+        let fade = super::fades::until_down(*crate::own::FADE.end());
+        assert!(fade.as_secs_f32() * 10. < SILENT as f32);
+        (0..SILENT).for_each(|_| { dusk.look(None, 30, false); });
         assert_eq!(dusk.level, 0.);
         dusk.look(None, 30, false);
         assert_eq!(dusk.level, 1.);

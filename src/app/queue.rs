@@ -197,6 +197,9 @@ impl Shell {
             return false;
         }
         let gain = self.gain_of(track);
+        // It is the same song on both sides of this: one that faded out first
+        // would be heard twice.
+        player.set_cuts(0., 0.);
         if self.playing {
             player.play(audio, gain, SEAM);
         } else {
@@ -209,6 +212,7 @@ impl Shell {
         if let Err(err) = player.seek(at) {
             log::warn!("putting the playing track on again: {err:#}");
         }
+        self.set_cuts();
         if !self.playing {
             player.pause();
             self.apply_volume(single(self.volume.read(cx).value()));

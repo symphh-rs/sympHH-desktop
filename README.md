@@ -61,9 +61,10 @@ is untested and there is no macOS build yet.
   from a file for Equalizer APO, keeps your own curves, and can keep a
   separate one for each output.
 - **Playback options:** volume levelling from ReplayGain, crossfade that can
-  leave albums whole, gapless playback, speed with or without a change of
-  pitch, bass and treble, balance, stereo width, crossfeed for headphones,
-  mono, a sleep timer that can fade out, and stop-after-track.
+  leave albums whole, gapless playback, short fades when you pause, skip or
+  jump, speed with or without a change of pitch, bass and treble, balance,
+  stereo width, crossfeed for headphones, mono, a sleep timer that can fade
+  out, and stop-after-track.
   The music can pause when your headphones come out, go on with other songs when
   the queue ends, and start with the app. A click on a song plays its list from
   there, only the song, or puts it next. Levelling has a pre-amp, and a level

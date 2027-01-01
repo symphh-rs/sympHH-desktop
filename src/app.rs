@@ -2,6 +2,7 @@
 //! sources management and the now-playing bar.
 
 mod equaliser;
+mod fades;
 mod headphones;
 mod output;
 mod queue;
@@ -1246,6 +1247,8 @@ pub struct Shell {
     /// Bumped for every track start, so a slow download can't start a stale track.
     generation: u64,
     playing: bool,
+    /// How many pauses have faded out, to tell them apart.
+    pauses: u32,
     loading: bool,
     elapsed: u32,
     shuffle: bool,
@@ -1335,6 +1338,7 @@ pub struct Shell {
     /// In the order of `Tone::ALL`.
     tone_sliders: [Entity<SliderState>; Tone::ALL.len()],
     crossfade_slider: Entity<SliderState>,
+    fade_slider: Entity<SliderState>,
     speed_slider: Entity<SliderState>,
     rng: u64,
 
@@ -1403,6 +1407,7 @@ impl Shell {
             SliderState::new().min(0.).max(last).step(1.).default_value(bitrate_place(settings.streaming_bitrate) as f32)
         });
         let crossfade_slider = cx.new(|_| SliderState::new().min(0.).max(12.).step(0.5).default_value(playback.crossfade));
+        let fade_slider = fades::slider(&own, cx);
         let speed_slider = cx.new(|_| SliderState::new().min(0.5).max(2.).step(0.05).default_value(playback.speed));
         let most = LyricsTiming::DELAY_MOST;
         let lyric_delay_slider = cx.new(|_| SliderState::new().min(-most).max(most).step(0.1).default_value(0.));
@@ -1622,6 +1627,7 @@ impl Shell {
             position: 0,
             generation: 0,
             playing: false,
+            pauses: 0,
             loading: false,
             elapsed: 0,
             shuffle: false,
@@ -1667,6 +1673,7 @@ impl Shell {
             balance_slider,
             tone_sliders,
             crossfade_slider,
+            fade_slider,
             speed_slider,
             rng: std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
@@ -1680,6 +1687,7 @@ impl Shell {
         this.equip_player(cx);
         this.watch_playback_sliders(cx);
         this.watch_tone(cx);
+        this.watch_fades(cx);
         this.watch_visual(cx);
         this.watch_equaliser(window, cx);
         this.restore_session(window, cx);
@@ -4066,7 +4074,8 @@ impl Shell {
     }
 
     /// Start the current queue position. Cuts straight in, unless a crossfade
-    /// was asked for (an automatic transition, or "crossfade when skipping").
+    /// was asked for (an automatic transition, or "crossfade when skipping"),
+    /// or the old track is to fade out first ("fade on skip").
     fn start_current(&mut self, _: &mut Window, cx: &mut Context<Self>) {
         let wanted = self.blend_next.take().or_else(|| {
             let playback = &self.settings.playback;
@@ -4075,9 +4084,7 @@ impl Shell {
         // A crossfade needs the new audio at once; otherwise the old track is cut.
         let blend = wanted.filter(|secs| *secs > 0. && self.is_ready(self.position)).unwrap_or(0.);
         if blend == 0. {
-            if let Some(player) = &self.player {
-                player.stop();
-            }
+            self.make_way(self.is_ready(self.position));
             self.playing = false;
         }
         self.next_up = None;
@@ -4189,12 +4196,19 @@ impl Shell {
         let gain = self.current().map(|t| self.gain_of(t)).unwrap_or(0.);
         match (audio, &self.player) {
             (Ok(audio), Some(player)) => {
+                let at = self.pending_seek.take();
+                if at.is_some() {
+                    // It begins there. A jump that fades would let some of its
+                    // beginning be heard.
+                    player.set_cuts(0., 0.);
+                }
                 player.play(audio, gain, blend);
                 self.playing = true;
-                if let Some(at) = self.pending_seek.take() {
+                if let Some(at) = at {
                     if player.seek(Duration::from_secs(at as u64)).is_ok() {
                         self.elapsed = at;
                     }
+                    self.set_cuts();
                 }
                 // Still listened to: it goes on after its output was gone.
                 let at = Duration::from_secs(self.elapsed as u64);
@@ -4631,11 +4645,14 @@ impl Shell {
             paused = Some(true);
             if fade {
                 // Dip the level, then pause once it is down.
-                player.fade_to(0., 0.15);
+                player.fade_to(0., self.own.fade_secs);
+                self.pauses += 1;
+                let (pause, down) = (self.pauses, fades::until_down(self.own.fade_secs));
                 cx.spawn(async move |this, cx| {
-                    cx.background_executor().timer(Duration::from_millis(170)).await;
+                    cx.background_executor().timer(down).await;
                     this.update(cx, |this, cx| {
-                        if let (Some(player), false) = (&this.player, this.playing) {
+                        // Played and paused again since, it has yet to get down.
+                        if let (Some(player), false) = (&this.player, this.playing || this.pauses != pause) {
                             player.pause();
                             // Only now does the limiter rest, and no tick tells of it.
                             if this.audio_info_open {
@@ -4659,7 +4676,7 @@ impl Shell {
             self.start_current(window, cx);
         } else {
             player.resume();
-            player.fade_to(1., if fade { 0.15 } else { 0.01 });
+            player.fade_to(1., if fade { self.own.fade_secs } else { 0.01 });
             self.playing = true;
             paused = Some(false);
         }
@@ -4814,6 +4831,7 @@ impl Shell {
             let (playing, lined_up) = gains_to_set(current, next, self.gapless_queued, player.loaded());
             player.set_gains(playing, lined_up);
         }
+        self.set_cuts();
         if save {
             self.save_settings();
             self.note_output();
@@ -4841,6 +4859,7 @@ impl Shell {
             (&self.cutoff_slider, cutoff),
             (&self.balance_slider, playback.effects.balance),
             (&self.crossfade_slider, playback.crossfade),
+            (&self.fade_slider, self.own.fade_secs),
             (&self.speed_slider, playback.speed),
         ];
         for (slider, value) in singles {
@@ -5134,7 +5153,8 @@ impl Shell {
                 "Fade out and in briefly when pausing and resuming, instead of cutting.",
                 toggle("fade-pause", playback.fade_on_pause, |this, on| this.settings.playback.fade_on_pause = on, cx),
                 p,
-            ));
+            ))
+            .children(self.fade_rows(p, cx));
 
         // ---- Queue and timer
         let left = self.sleep_at.map(|at| at.saturating_duration_since(std::time::Instant::now()).as_secs());
