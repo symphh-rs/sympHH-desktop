@@ -217,11 +217,11 @@ impl Shell {
             player.play(audio, gain, 0.);
             player.fade_to(0., 0.);
         }
-        if let Err(err) = player.seek(at) {
+        if let Err(err) = self.seek_to(at) {
             log::warn!("putting the playing track on again: {err:#}");
         }
         self.set_cuts();
-        if !self.playing {
+        if let (Some(player), false) = (&self.player, self.playing) {
             player.pause();
             self.apply_volume(single(self.volume.read(cx).value()));
         }

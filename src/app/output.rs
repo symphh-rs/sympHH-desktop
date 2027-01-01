@@ -93,6 +93,8 @@ pub(super) struct Steps {
     begins: Duration,
     /// When the one before it has faded out.
     down: Option<Instant>,
+    /// Where the song was to go when it turned out that nothing reads it.
+    missed: Option<Duration>,
 }
 
 impl Steps {
@@ -117,6 +119,9 @@ impl Steps {
             }
             Some(at) if at != self.begins => (self.due, self.unheard) = (0, 0),
             _ => {}
+        }
+        if at.is_some_and(|at| at != self.at) {
+            self.missed = None;
         }
         self.still = if at == Some(self.at) { self.still + 1 } else { 0 };
         let gets_on = at.is_some() && self.still == 0;
@@ -161,6 +166,16 @@ impl Steps {
     /// The song that was just put on does not begin at its beginning.
     pub(super) fn begin_at(&mut self, place: Duration) {
         self.begins = place;
+    }
+
+    /// The song was to go to this place, and is where it is `now`.
+    fn miss(&mut self, place: Duration, now: Duration) {
+        (self.missed, self.at) = (Some(place), now);
+    }
+
+    /// Where the song goes on that the player has at `heard`, if it has one.
+    fn place(&self, heard: Option<Duration>) -> Option<Duration> {
+        heard.map(|heard| self.missed.unwrap_or(heard))
     }
 
     /// The song that is on is told to fade out in so many seconds. One that is
@@ -353,11 +368,12 @@ impl Shell {
     /// Whether there is no output. Asked before each call that would wait for it.
     pub(super) fn is_silenced(&mut self, cx: &mut Context<Self>) -> bool {
         if self.gone.is_none() && self.has_stopped() {
+            let heard = self.player.as_ref().filter(|player| !player.finished()).map(Player::position);
             let scene = Scene {
                 playing: self.playing,
                 loading: self.loading,
                 wanted: self.pending_seek,
-                heard: self.player.as_ref().filter(|player| !player.finished()).map(Player::position),
+                heard: self.steps.place(heard),
                 resume_at: self.resume_at,
                 stops: self.stops_with_output(),
             };
@@ -379,6 +395,19 @@ impl Shell {
             self.steps.stop();
         }
         self.is_silenced(cx)
+    }
+
+    /// Go to this place in the song that is on. Where the output turns out to
+    /// have stopped that fails, and the song goes on from there with the next one.
+    pub(super) fn seek_to(&mut self, place: Duration) -> anyhow::Result<()> {
+        let Some(player) = &self.player else { return Ok(()) };
+        let sought = player.seek(place);
+        let now = player.position();
+        self.steps.missed = None;
+        if sought.is_err() && self.has_stopped() {
+            self.steps.miss(place, now);
+        }
+        sought
     }
 
     /// Look after the output with every look at the music. False while there is none.
@@ -631,6 +660,22 @@ mod tests {
         assert_eq!(steps.down, down);
         steps.down = Some(Instant::now());
         assert!(steps.still_fades().is_zero());
+    }
+
+    #[test]
+    fn a_jump_the_output_did_not_live_to_see_is_made_on_the_next_one() {
+        let secs = Duration::from_secs_f32;
+        let mut steps = Steps::default();
+        steps.look(Some(secs(10.)));
+        assert_eq!(steps.place(Some(secs(10.))), Some(secs(10.)));
+        // Put on again for it, the song is at its beginning.
+        steps.miss(secs(90.), Duration::ZERO);
+        steps.look(Some(Duration::ZERO));
+        assert_eq!(steps.place(Some(Duration::ZERO)), Some(secs(90.)));
+        assert_eq!(steps.place(None), None, "the song is no more");
+        // The output only took its time: the song is where the player has it.
+        steps.look(Some(secs(90.1)));
+        assert_eq!(steps.place(Some(secs(90.1))), Some(secs(90.1)));
     }
 
     #[test]

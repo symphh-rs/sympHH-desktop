@@ -4245,13 +4245,18 @@ impl Shell {
                 }
                 player.play(audio, gain, blend);
                 self.playing = true;
-                let from = at.filter(|at| player.seek(*at + fades).is_ok());
-                if let Some(at) = from {
+                let from = at.filter(|at| self.seek_to(*at + fades).is_ok());
+                if let (Some(at), Some(player)) = (from, &self.player) {
                     self.elapsed = at.as_secs() as u32;
                     self.steps.begin_at(player.position());
                 }
                 if at.is_some() {
                     self.set_cuts();
+                    // The output went just now, and no server is told of a song
+                    // that did not begin.
+                    if from.is_none() && self.is_silenced(cx) {
+                        return;
+                    }
                 }
                 // Still listened to: it goes on after its output was gone.
                 let from = from.unwrap_or(Duration::from_secs(self.elapsed as u64));
@@ -5494,13 +5499,14 @@ impl Shell {
         }
         let target = (player.position().as_secs_f32() + delta).clamp(0., secs as f32 - 1.);
         let target = Duration::from_secs_f32(target.max(0.));
-        match player.seek(target) {
+        match self.seek_to(target) {
             Ok(()) => {
                 self.elapsed = target.as_secs() as u32;
                 if let Some(listening) = &mut self.listening {
                     listening.moved_to(target);
                 }
             }
+            Err(_) if self.is_silenced(cx) => {}
             Err(err) => self.notice = Some(format!("{err:#}")),
         }
         self.publish_media();
@@ -5898,13 +5904,14 @@ impl Shell {
                     self.put_at(target.as_secs() as u32);
                 }
             } else {
-                match player.seek(target) {
+                match self.seek_to(target) {
                     Ok(()) => {
                         self.elapsed = target.as_secs() as u32;
                         if let Some(listening) = &mut self.listening {
                             listening.moved_to(target);
                         }
                     }
+                    Err(_) if self.is_silenced(cx) => {}
                     Err(err) => self.notice = Some(format!("{err:#}")),
                 }
             }

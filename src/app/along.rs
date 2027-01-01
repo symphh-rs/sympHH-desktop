@@ -457,15 +457,17 @@ impl Shell {
         if self.is_cut_off(cx) {
             return;
         }
-        let Some(player) = &self.player else { return };
-        match player.seek(place) {
+        match self.seek_to(place) {
             Ok(()) => {
                 self.elapsed = place.as_secs() as u32;
                 if let Some(listening) = &mut self.listening {
                     listening.moved_to(place);
                 }
             }
-            Err(err) => log::warn!("going to where they are: {err:#}"),
+            Err(err) => {
+                log::warn!("going to where they are: {err:#}");
+                self.is_silenced(cx);
+            }
         }
         self.publish_media();
         cx.notify();
