@@ -130,7 +130,7 @@ impl Shell {
     /// the playing one, which is therefore put on again where it is, and fades
     /// into itself there. False when that cannot be: it has not all arrived, is
     /// as good as over, or its output is gone.
-    fn unline(&mut self, cx: &App) -> bool {
+    pub(super) fn unline(&mut self, cx: &App) -> bool {
         let (Some(player), Some(track)) = (&self.player, self.current()) else { return false };
         // Nothing reads the song any more, and seeking would wait for that.
         if player.output_lost() {

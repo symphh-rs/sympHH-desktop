@@ -1858,6 +1858,11 @@ impl Shell {
     /// Take songs out of the queue whose source was switched off or removed.
     /// If one of them is current, the next one left takes over.
     fn drop_hidden_songs(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        // The one lined up to follow goes too, if the player still gives it back.
+        let hidden = |n: usize| self.queue.get(n).is_some_and(|t| !self.is_enabled(&t.source_id));
+        if self.gapless_queued && self.next_up.is_some_and(hidden) && !hidden(self.position) {
+            self.unline(cx);
+        }
         let mut queue = std::mem::take(&mut self.queue);
         let lined_up = self.next_up.filter(|_| self.gapless_queued);
         let thinned = thin_out(&mut queue, self.position, self.asked, lined_up, |t| !self.is_enabled(&t.source_id));
