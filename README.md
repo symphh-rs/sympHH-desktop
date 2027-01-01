@@ -77,9 +77,11 @@ is untested and there is no macOS build yet.
   the sound takes from the file to the output. One button puts all of these
   options back to how they came.
 - **Tracks, liked songs and playlists.** Likes and the playlists you make in
-  sympHH are kept on your computer; they are not synced to a server. Playlists
-  kept on a Navidrome or other Subsonic server, smart playlists included, are
-  listed as the server has them; they can be played but not changed.
+  sympHH are kept on your computer; they are not synced to a server. Whole
+  albums, artists and other playlists can go into one, and one that was deleted
+  can be brought back. Playlists kept on a Navidrome or other Subsonic server,
+  smart playlists included, are listed as the server has them; they can be
+  played but not changed.
 - **Scrobbling to your server.** A Navidrome, other Subsonic or Jellyfin
   server is told which song is on and when it has been played, so its play
   counts, smart playlists and its own scrobbling to Last.fm or ListenBrainz

@@ -5,6 +5,7 @@ mod equaliser;
 mod fades;
 mod headphones;
 mod output;
+mod playlists;
 mod queue;
 mod sleep;
 mod start;
@@ -65,6 +66,7 @@ use crate::sources::subsonic::{PlaylistInfo, ServerLibrary};
 use crate::sources::{self, Conversion, Fetched, ServerKind, Song, Waiting};
 use crate::words::plural;
 
+use self::playlists::{Asking, Deleted};
 use self::tone::Tone;
 
 const ROW: Pixels = px(56.);
@@ -313,9 +315,11 @@ fn playlist_items(
     menu.item(menu_item(
         shell,
         "Add to playlist…",
-        Rc::new(move |this, _, cx| {
+        Rc::new(move |this, window, cx| {
             let picked = this.keys_of(tracks(this));
             if !picked.is_empty() {
+                // It has a field for a name too, which is the same one.
+                this.stop_asking(window, cx);
                 this.adding = Some(picked);
                 cx.notify();
             }
@@ -499,6 +503,11 @@ impl Trail {
     /// `from` belongs under when the way to it is not known.
     fn back(&mut self, from: &View) -> Option<Place> {
         self.0.pop().or_else(|| from.parent().map(Place::top_of))
+    }
+
+    /// This page is no more: Back does not lead to it.
+    fn forget(&mut self, page: &View) {
+        self.0.retain(|place| place.view != *page);
     }
 
     /// Where `back` would lead, without going there.
@@ -1013,14 +1022,14 @@ pub struct Shell {
     track_plays: HashMap<usize, u32>,
     tracks_scroll: UniformListScrollHandle,
     playlist_scroll: UniformListScrollHandle,
-    /// Name field for a new playlist, and whether it is showing.
+    /// Field for the name of a playlist, a new one or one that is renamed.
     new_playlist: Entity<InputState>,
-    naming_playlist: bool,
+    asking: Option<Asking>,
+    /// The playlist deleted last, for Undo.
+    deleted: Option<Deleted>,
     /// Tracks waiting for a playlist to be picked in the Add to playlist dialog.
     /// By key: the library may be rebuilt while it is open.
     adding: Option<Vec<TrackKey>>,
-    /// Playlist id waiting for a second click on Delete.
-    confirm_delete: Option<String>,
     /// Show only albums with tracks from this source id.
     source_filter: Option<String>,
     /// Album indices after the filter and sort, as the Albums page shows them.
@@ -1506,9 +1515,9 @@ impl Shell {
             tracks_scroll: UniformListScrollHandle::new(),
             playlist_scroll: UniformListScrollHandle::new(),
             new_playlist,
-            naming_playlist: false,
+            asking: None,
+            deleted: None,
             adding: None,
-            confirm_delete: None,
             source_filter: None,
             album_view: Vec::new(),
             artist_view: Vec::new(),
@@ -1692,6 +1701,7 @@ impl Shell {
         this.watch_playback_sliders(cx);
         this.watch_tone(cx);
         this.watch_fades(cx);
+        this.watch_playlist_name(window, cx);
         this.watch_visual(cx);
         this.watch_equaliser(window, cx);
         this.restore_session(window, cx);
@@ -2382,16 +2392,6 @@ impl Shell {
         self.collections.liked.iter().rev().filter_map(|k| self.library.by_key.get(k).copied()).collect()
     }
 
-    fn playlist(&self, id: &str) -> Option<&Playlist> {
-        self.collections.playlists.iter().find(|p| p.id == id)
-    }
-
-    fn playlist_tracks(&self, id: &str) -> Vec<usize> {
-        self.playlist(id)
-            .map(|p| p.tracks.iter().filter_map(|k| self.library.by_key.get(k).copied()).collect())
-            .unwrap_or_default()
-    }
-
     /// Library indices of a server playlist's songs, in the server's order.
     /// `None` until they have been fetched.
     fn server_playlist_tracks(&self, source: &str, id: &str) -> Option<Vec<usize>> {
@@ -2399,64 +2399,8 @@ impl Shell {
         Some(held_tracks(&self.library, songs))
     }
 
-    /// Create a playlist from the name field. Returns its id.
-    fn create_playlist(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Option<String> {
-        let name = self.new_playlist.read(cx).value().trim().to_string();
-        if name.is_empty() {
-            return None;
-        }
-        let id = config::new_id();
-        self.collections.playlists.push(Playlist { id: id.clone(), name, tracks: Vec::new() });
-        self.save_collections();
-        self.naming_playlist = false;
-        self.new_playlist.update(cx, |input, cx| input.set_value("", window, cx));
-        // The name field is about to disappear; keep focus in the window so shortcuts work.
-        self.focus.focus(window, cx);
-        cx.notify();
-        Some(id)
-    }
-
     fn keys_of(&self, tracks: Vec<usize>) -> Vec<TrackKey> {
         tracks.into_iter().map(|i| self.library.tracks[i].key()).collect()
-    }
-
-    /// Add tracks to a playlist, skipping ones already in it or no longer in
-    /// the library.
-    fn add_to_playlist(&mut self, id: &str, tracks: Vec<TrackKey>, cx: &mut Context<Self>) {
-        let keys = self.keys_of(held_tracks(&self.library, &tracks));
-        if keys.is_empty() {
-            return;
-        }
-        let Some(playlist) = self.collections.playlists.iter_mut().find(|p| p.id == id) else { return };
-        let before = playlist.tracks.len();
-        for key in keys {
-            if !playlist.tracks.contains(&key) {
-                playlist.tracks.push(key);
-            }
-        }
-        let (added, name) = (playlist.tracks.len() - before, playlist.name.clone());
-        self.notice = Some(if added == 0 {
-            format!("Already in {name}.")
-        } else {
-            format!("Added {} to {name}.", plural(added, "track"))
-        });
-        self.save_collections();
-        cx.notify();
-    }
-
-    fn remove_from_playlist(&mut self, id: &str, key: &TrackKey, cx: &mut Context<Self>) {
-        if let Some(playlist) = self.collections.playlists.iter_mut().find(|p| p.id == id) {
-            playlist.tracks.retain(|k| k != key);
-            self.save_collections();
-            cx.notify();
-        }
-    }
-
-    fn delete_playlist(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
-        self.collections.playlists.retain(|p| p.id != id);
-        self.confirm_delete = None;
-        self.save_collections();
-        self.go(View::Playlists, window, cx);
     }
 
     fn save_settings(&mut self) {
@@ -5573,6 +5517,9 @@ impl Shell {
             cx.notify();
             return;
         }
+        if self.stop_asking(window, cx) {
+            return;
+        }
         if self.close_finder(window, cx) || (self.on_settings(cx) && self.leave_equaliser_field(window, cx)) {
             return;
         }
@@ -5652,8 +5599,7 @@ impl Shell {
             View::Album { title, .. } => title.clone(),
             View::Artist(name) => name.clone(),
             View::Playlist(id) => {
-                let list = self.collections.playlists.iter().find(|list| list.id == *id);
-                list.map_or_else(|| "Playlist".to_string(), |list| list.name.clone())
+                self.playlist(id).map_or_else(|| "Playlist".to_string(), |list| list.name.clone())
             }
             View::ServerPlaylist { source, id } => {
                 let list = self.server_playlists.get(source).and_then(|kept| kept.lists.iter().find(|l| l.id == *id));
@@ -5680,8 +5626,7 @@ impl Shell {
         let liked = self.is_liked(&key);
         let album = View::Album { artist: track.album_artist.clone(), title: track.album.clone() };
         let artist = View::Artist(track.album_artist.clone());
-        let playlists: Vec<(String, String)> =
-            self.collections.playlists.iter().map(|p| (p.id.clone(), p.name.clone())).collect();
+        let playlists = self.playlist_names();
         row.context_menu(move |menu, _, _| {
             let (album, artist, key) = (album.clone(), artist.clone(), key.clone());
             let clicked: Clicked = {
@@ -5729,8 +5674,7 @@ impl Shell {
         let (name, title) = (album.artist.clone(), album.title.clone());
         let artist = View::Artist(name.clone());
         let clicked: Clicked = Rc::new(move |this| album_tracks(&this.library, &name, &title));
-        let playlists: Vec<(String, String)> =
-            self.collections.playlists.iter().map(|p| (p.id.clone(), p.name.clone())).collect();
+        let playlists = self.playlist_names();
         row.context_menu(move |menu, _, _| {
             let artist = artist.clone();
             menu.item(menu_item(&shell, "Play", play_clicked(&clicked)))
@@ -5754,11 +5698,15 @@ impl Shell {
         let shell = cx.weak_entity();
         let name = self.library.artists[index].name.clone();
         let clicked: Clicked = Rc::new(move |this| artist_tracks(&this.library, &name));
+        let playlists = self.playlist_names();
         row.context_menu(move |menu, _, _| {
-            menu.item(menu_item(&shell, "Play all", play_clicked(&clicked))).item(menu_item(&shell, "Add to queue", {
-                let clicked = clicked.clone();
-                Rc::new(move |this, w, cx| this.enqueue(clicked(this), false, w, cx))
-            }))
+            menu.item(menu_item(&shell, "Play all", play_clicked(&clicked)))
+                .item(menu_item(&shell, "Add to queue", {
+                    let clicked = clicked.clone();
+                    Rc::new(move |this, w, cx| this.enqueue(clicked(this), false, w, cx))
+                }))
+                .separator()
+                .map(|menu| playlist_items(menu, &shell, &playlists, None, clicked.clone()))
         })
         .into_any_element()
     }
@@ -6028,8 +5976,7 @@ impl Shell {
         self.recent_scroll.set_offset(place.recent);
         self.results_scroll.0.borrow().base_handle.set_offset(place.results);
         self.confirm_remove = None;
-        self.confirm_delete = None;
-        self.naming_playlist = false;
+        self.stop_asking(window, cx);
         self.about_open = false;
         self.biographies.visit();
         // The banner of the artist's page seen last is kept, so that coming
@@ -6176,6 +6123,13 @@ impl Shell {
                 .text_sm()
                 .text_color(p.on_secondary_container)
                 .child(div().flex_1().min_w_0().child(text))
+                .children(self.notice_undoes().then(|| {
+                    Button::new("undo-delete")
+                        .ghost()
+                        .small()
+                        .label("Undo")
+                        .on_click(cx.listener(|this, _, _, cx| this.undo_delete(cx)))
+                }))
                 .child(
                     Button::new("dismiss-notice")
                         .ghost()
@@ -6203,7 +6157,7 @@ impl Shell {
         }
         match self.view {
             View::Settings | View::Sources | View::Player => false,
-            View::Playlists => !self.naming_playlist,
+            View::Playlists | View::Playlist(_) => self.asking.is_none(),
             _ => true,
         }
     }
@@ -9586,12 +9540,14 @@ impl Shell {
                 let mut cards: Vec<AnyElement> = Vec::new();
                 if !self.collections.liked.is_empty() {
                     let said = plural(self.collections.liked.len(), "song");
-                    cards.push(self.playlist_card(cards.len(), "Liked songs", said, &self.liked_tracks(), View::Liked, p, cx));
+                    let card = self.playlist_card(cards.len(), "Liked songs", said, &self.liked_tracks(), View::Liked, p, cx);
+                    cards.push(card.into_any_element());
                 }
                 for list in &self.collections.playlists {
                     let tracks = self.playlist_tracks(&list.id);
                     let said = plural(list.tracks.len(), "song");
-                    cards.push(self.playlist_card(cards.len(), &list.name, said, &tracks, View::Playlist(list.id.clone()), p, cx));
+                    let card = self.playlist_card(cards.len(), &list.name, said, &tracks, View::Playlist(list.id.clone()), p, cx);
+                    cards.push(self.playlist_menu(card, &list.id, cx));
                 }
                 for source in self.enabled_sources() {
                     for list in self.server_playlists.get(&source.id).into_iter().flat_map(|kept| &kept.lists) {
@@ -9599,7 +9555,8 @@ impl Shell {
                         let said = plural(list.songs, "song");
                         let said = if list.smart { format!("Smart · {said}") } else { said };
                         let view = View::ServerPlaylist { source: source.id.clone(), id: list.id.clone() };
-                        cards.push(self.playlist_card(cards.len(), &list.name, said, &tracks, view, p, cx));
+                        let card = self.playlist_card(cards.len(), &list.name, said, &tracks, view, p, cx);
+                        cards.push(card.into_any_element());
                     }
                 }
                 if cards.is_empty() {
@@ -9831,7 +9788,7 @@ impl Shell {
         view: View,
         p: Palette,
         cx: &mut Context<Self>,
-    ) -> AnyElement {
+    ) -> Stateful<Div> {
         // Four different covers make a square of four; fewer, the first alone.
         let mut covers: Vec<&PathBuf> = Vec::new();
         for path in tracks.iter().filter_map(|&track| self.library.cover_of(track)) {
@@ -9878,7 +9835,6 @@ impl Shell {
                     .child(div().text_sm().font_weight(FontWeight::MEDIUM).truncate().child(name.to_string()))
                     .child(div().text_xs().text_color(p.on_surface_variant).truncate().child(said)),
             )
-            .into_any_element()
     }
 
     fn album_card(&self, index: usize, p: Palette, cx: &mut Context<Self>) -> AnyElement {
@@ -10139,7 +10095,10 @@ impl Shell {
             .iter()
             .enumerate()
             .map(|(n, list)| {
-                entry(
+                if let Some(asked) = self.asked_about(list, p, cx) {
+                    return asked.into_any_element();
+                }
+                let row = entry(
                     ("playlist", n).into(),
                     Icon::new(Lucide::ListMusic),
                     list.name.clone(),
@@ -10147,7 +10106,8 @@ impl Shell {
                     list.tracks.len(),
                     View::Playlist(list.id.clone()),
                     cx,
-                )
+                );
+                self.playlist_menu(row, &list.id, cx)
             })
             .collect();
         let servers: Vec<_> = self
@@ -10204,41 +10164,7 @@ impl Shell {
                 )
             })
             .collect();
-        let naming = self.naming_playlist.then(|| {
-            h_flex()
-                .p_4()
-                .gap_3()
-                .items_end()
-                .rounded(px(16.))
-                .bg(p.surface_container_low)
-                .child(
-                    v_flex()
-                        .flex_1()
-                        .gap_1()
-                        .child(div().text_xs().text_color(p.on_surface_variant).child("Playlist name"))
-                        .child(Input::new(&self.new_playlist)),
-                )
-                .child(
-                    Button::new("cancel-playlist")
-                        .ghost()
-                        .rounded(ButtonRounded::Size(px(20.)))
-                        .label("Cancel")
-                        .on_click(cx.listener(|this, _, window, cx| {
-                            this.naming_playlist = false;
-                            this.focus.focus(window, cx);
-                            cx.notify();
-                        })),
-                )
-                .child(
-                    Button::new("create-playlist")
-                        .primary()
-                        .rounded(ButtonRounded::Size(px(20.)))
-                        .label("Create playlist")
-                        .on_click(cx.listener(|this, _, window, cx| {
-                            this.create_playlist(window, cx);
-                        })),
-                )
-        });
+        let naming = (self.asking == Some(Asking::NewName)).then(|| self.name_panel("Create playlist", p, cx));
         scroll_page("playlists", &self.page_scroll)
             .child(
                 h_flex()
@@ -10250,7 +10176,7 @@ impl Shell {
                             div()
                                 .text_sm()
                                 .text_color(p.on_surface_variant)
-                                .child("Your playlists are kept on this computer. Right-click a track or album to add it to one."),
+                                .child("Your playlists are kept on this computer. Right-click a track, album or artist to add it to one."),
                         ),
                     )
                     .child(
@@ -10260,9 +10186,7 @@ impl Shell {
                             .icon(Icon::new(IconName::Plus))
                             .label("New playlist")
                             .on_click(cx.listener(|this, _, window, cx| {
-                                this.naming_playlist = true;
-                                this.new_playlist.update(cx, |input, cx| input.focus(window, cx));
-                                cx.notify();
+                                this.ask(Asking::NewName, window, cx);
                             })),
                     ),
             )
@@ -10312,23 +10236,21 @@ impl Shell {
         let count = tracks.len();
         // Tracks whose source is still loading, or was removed, can't be shown.
         let hidden = saved - count;
-        let confirming = id.is_some() && self.confirm_delete == id;
         let play_all = tracks.clone();
         let list = self.playlist_rows(tracks, id.clone(), cx);
-        let delete = id.clone().map(|id| {
-            let button = Button::new("delete-playlist")
-                .rounded(ButtonRounded::Size(px(20.)))
-                .label(if confirming { "Confirm delete" } else { "Delete playlist" });
-            let button = if confirming { button.danger() } else { button.ghost() };
-            button.on_click(cx.listener(move |this, _, window, cx| {
-                if this.confirm_delete.as_ref() == Some(&id) {
-                    this.delete_playlist(&id, window, cx);
-                } else {
-                    this.confirm_delete = Some(id.clone());
-                    cx.notify();
-                }
-            }))
+        let asked = id.as_deref().and_then(|id| self.playlist(id)).and_then(|list| self.asked_about(list, p, cx));
+        let change = id.clone().into_iter().flat_map(|id| {
+            [
+                ("rename-playlist", "Rename", Asking::Rename(id.clone())),
+                ("delete-playlist", "Delete playlist", Asking::Delete(id)),
+            ]
         });
+        let change: Vec<_> = change
+            .map(|(name, label, asking)| {
+                let button = Button::new(name).ghost().rounded(ButtonRounded::Size(px(20.))).label(label);
+                button.on_click(cx.listener(move |this, _, window, cx| this.ask(asking.clone(), window, cx)))
+            })
+            .collect();
         list_page()
             .child(
                 v_flex()
@@ -10352,7 +10274,7 @@ impl Shell {
                                 ),
                             )
                             .child(
-                                h_flex().gap_2().flex_none().children(delete).child(
+                                h_flex().gap_2().flex_none().children(change).child(
                                     Button::new("play-list")
                                         .primary()
                                         .rounded(ButtonRounded::Size(px(20.)))
@@ -10364,7 +10286,8 @@ impl Shell {
                                         })),
                                 ),
                             ),
-                    ),
+                    )
+                    .children(asked),
             )
             .child(if count == 0 {
                 div()
@@ -13275,6 +13198,19 @@ mod tests {
         trail.leave(Place::top_of(View::Player), artist.clone());
         trail.leave(searched(artist.clone(), "tuki"), View::Player);
         assert_eq!(trail.back(&View::Player), Some(searched(artist, "tuki")));
+    }
+
+    #[test]
+    fn back_does_not_lead_to_a_playlist_that_was_deleted() {
+        let list = |id: &str| View::Playlist(id.into());
+        let mut trail = Trail::default();
+        for (from, to) in [(View::Home, list("1")), (list("1"), list("2")), (list("2"), View::Player)] {
+            trail.leave(Place::top_of(from), to);
+        }
+        trail.forget(&list("1"));
+        assert_eq!(trail.back(&View::Player).map(|place| place.view), Some(list("2")));
+        assert_eq!(trail.back(&list("2")).map(|place| place.view), Some(View::Home));
+        assert_eq!(trail.back(&list("2")).map(|place| place.view), Some(View::Playlists));
     }
 
     #[test]
