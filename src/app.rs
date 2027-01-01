@@ -5297,8 +5297,18 @@ impl Shell {
     }
 
     /// Add library tracks to the queue: right after the playing track, or at
-    /// the end. With nothing queued, they start playing.
+    /// the end. Where somebody who listens along would be lost by them, that is
+    /// asked about first.
     fn enqueue(&mut self, tracks: Vec<usize>, next: bool, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(lost) = self.lost_by(&tracks) {
+            self.ask_to_lose(lost, &tracks, next, cx);
+        } else {
+            self.add_to_queue(tracks, next, window, cx);
+        }
+    }
+
+    /// The same without asking. With nothing queued, they start playing.
+    fn add_to_queue(&mut self, tracks: Vec<usize>, next: bool, window: &mut Window, cx: &mut Context<Self>) {
         if tracks.is_empty() {
             return;
         }
@@ -5497,7 +5507,7 @@ impl Shell {
             cx.notify();
             return;
         }
-        if self.adding.take().is_some() {
+        if self.adding.take().is_some() || self.company.doubt.take().is_some() {
             self.focus.focus(window, cx);
             cx.notify();
             return;
@@ -11725,6 +11735,7 @@ impl Render for Shell {
         let bar = if covered { None } else { self.sliding_bar(immersive, p, cx) };
         let visualizer = self.visualizer_open.then(|| self.visualizer_view(window, p, cx).into_any_element());
         let company = if covered { None } else { self.company_panel(p, cx) };
+        let doubt = self.lost_dialog(p, cx);
         let finder = self.equaliser.finder.as_ref().map(|finder| self.finder_dialog(finder, p, cx).into_any_element());
         let picker = self.adding.clone().map(|tracks| self.playlist_picker(&tracks, p, cx).into_any_element());
         let shortcuts = self.show_shortcuts.then(|| self.shortcuts_overlay(p, cx).into_any_element());
@@ -11819,6 +11830,7 @@ impl Render for Shell {
             .children(visualizer)
             .children(company)
             .children(picker)
+            .children(doubt)
             .children(finder)
             .children(shortcuts)
             .children(dictionaries)

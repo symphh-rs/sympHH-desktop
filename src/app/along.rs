@@ -23,15 +23,23 @@ const OUT_OF_REACH: Duration = Duration::from_secs(60);
 /// Somebody this few seconds from one's own place in the same song listens
 /// along: a pause or a skip of one's own takes them a moment.
 const WITH_ME: f32 = 2.5;
+/// They are taken to do so for this long after they were last seen to: the
+/// server is asked only now and then, and just after a new song began here they
+/// are still on the one before.
+const STILL_WITH_ME: Duration = Duration::from_secs(45);
 
 #[derive(Default)]
 pub(super) struct Company {
     /// Who has a song on, by the source they were seen on.
     people: HashMap<String, Vec<Listener>>,
     asked: HashMap<String, Asking>,
+    /// Who was seen to listen along with the user, by source and name, and when.
+    beside: HashMap<(String, String), Instant>,
     /// Whether the panel is open.
     pub(super) open: bool,
     following: Option<Following>,
+    /// Songs that wait for an answer before they go into the queue.
+    pub(super) doubt: Option<Doubt>,
 }
 
 /// What came of asking a server.
@@ -60,6 +68,59 @@ pub(super) struct Kept {
     pub(super) queue: Vec<Track>,
     pub(super) position: usize,
     pub(super) elapsed: u32,
+}
+
+/// Songs that were to go into the queue, and who would be lost by them.
+pub(super) struct Doubt {
+    lost: Lost,
+    songs: Vec<TrackKey>,
+    /// Right after the playing one, and not at the end.
+    next: bool,
+}
+
+/// Who would be lost by songs that are about to go into the queue: they listen
+/// along on a server, and some of the songs are not from there.
+#[derive(Clone, Debug, PartialEq)]
+pub(super) struct Lost {
+    names: Vec<String>,
+    /// How many songs they cannot hear, of how many.
+    strange: usize,
+    all: usize,
+}
+
+impl Lost {
+    /// `names` listen along with what plays from `source`.
+    fn by<'a>(names: Vec<String>, source: &str, songs: impl IntoIterator<Item = &'a Track>) -> Option<Self> {
+        let (mut strange, mut all) = (0, 0);
+        for song in songs {
+            all += 1;
+            strange += usize::from(song.source_id != source);
+        }
+        (strange > 0 && !names.is_empty()).then_some(Self { names, strange, all })
+    }
+
+    pub(super) fn title(&self) -> String {
+        let name = |n: usize| shortened(&self.names[n], 14);
+        match self.names.len() {
+            1 => format!("{} is listening with you", name(0)),
+            2 => format!("{} and {} are listening with you", name(0), name(1)),
+            many => format!("{} and {} others are listening with you", name(0), many - 1),
+        }
+    }
+
+    pub(super) fn text(&self) -> String {
+        let (what, when) = match (self.strange, self.all) {
+            (1, 1) => ("This song is".to_string(), "it comes"),
+            (1, all) => (format!("1 of these {all} songs is"), "it comes"),
+            (strange, all) if strange == all => ("These songs are".to_string(), "one comes"),
+            (strange, all) => (format!("{strange} of these {all} songs are"), "one comes"),
+        };
+        let who = match &self.names[..] {
+            [one] => format!("{} can't hear it and stops", shortened(one, 14)),
+            _ => "they can't hear it and stop".to_string(),
+        };
+        format!("{what} from another source. When {when} on, {who} listening along.")
+    }
 }
 
 impl Company {
@@ -104,6 +165,20 @@ impl Company {
             None => NOW_AND_THEN,
         };
         !asked.busy && now.saturating_duration_since(asked.when) >= every
+    }
+
+    /// Somebody was seen to listen along with the user.
+    fn saw_with_me(&mut self, listener: &Listener, now: Instant) {
+        self.beside.insert((listener.source_id.clone(), listener.user.clone()), now);
+    }
+
+    /// Who listens along with the user to what plays from `source`, by name.
+    fn with_me(&self, source: &str, now: Instant) -> Vec<String> {
+        let still = |seen: &Instant| now.saturating_duration_since(*seen) < STILL_WITH_ME;
+        let here = self.beside.iter().filter(|((on, _), seen)| on == source && still(seen));
+        let mut names: Vec<String> = here.map(|((_, user), _)| user.clone()).collect();
+        names.sort_by_key(|name| (name.to_lowercase(), name.clone()));
+        names
     }
 }
 
@@ -227,6 +302,11 @@ impl Shell {
         if self.company.open || !before.iter().map(shown).eq(listeners.iter().map(shown)) {
             cx.notify();
         }
+        for listener in &listeners {
+            if self.is_with_me(listener) {
+                self.company.saw_with_me(listener, Instant::now());
+            }
+        }
         let speed = self.speed();
         if let Some(following) = &mut self.company.following {
             following.along.hear(&listeners);
@@ -270,6 +350,14 @@ impl Shell {
         let same_song = self.current().is_some_and(|track| track.key() == listener.track.key());
         let place = listener.place(Instant::now()).as_secs_f32();
         self.listening.is_some() && same_song && (place - self.exact_position()).abs() < WITH_ME
+    }
+
+    /// Who would be lost by these songs of the library, were they put in the
+    /// queue. Nobody is by one's own queue while somebody else chooses the songs.
+    pub(super) fn lost_by(&self, places: &[usize]) -> Option<Lost> {
+        let source = &self.current().filter(|_| !self.company.leads())?.source_id;
+        let songs = places.iter().filter_map(|&place| self.library.tracks.get(place));
+        Lost::by(self.company.with_me(source, Instant::now()), source, songs)
     }
 
     // ---- Playing along -------------------------------------------------
@@ -459,7 +547,62 @@ impl Shell {
         cx.notify();
     }
 
+    /// Ask before songs go into the queue that lose somebody.
+    pub(super) fn ask_to_lose(&mut self, lost: Lost, tracks: &[usize], next: bool, cx: &mut Context<Self>) {
+        // Places in the library may be others by the time there is an answer.
+        let songs = tracks.iter().map(|&i| self.library.tracks[i].key()).collect();
+        self.company.doubt = Some(Doubt { lost, songs, next });
+        cx.notify();
+    }
+
+    /// The answer to that.
+    fn answer_doubt(&mut self, add: bool, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(doubt) = self.company.doubt.take().filter(|_| add) {
+            self.add_to_queue(held_tracks(&self.library, &doubt.songs), doubt.next, window, cx);
+        }
+        self.focus.focus(window, cx);
+        cx.notify();
+    }
+
     // ---- What is seen of it --------------------------------------------
+
+    /// The question whether songs are to go into the queue although somebody
+    /// is lost by them. A click beside it leaves them out.
+    pub(super) fn lost_dialog(&self, p: Palette, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let lost = &self.company.doubt.as_ref()?.lost;
+        let button = |id, label| Button::new(id).rounded(ButtonRounded::Size(px(20.))).label(label);
+        let no = button("add-not", "Don't add").ghost();
+        let yes = button("add-anyway", "Add anyway").primary();
+        let card = v_flex()
+            .id("lost-card")
+            .w(px(440.))
+            .p_6()
+            .gap_4()
+            .rounded(px(28.))
+            .bg(p.surface_container_high)
+            .on_click(|_, _, cx| cx.stop_propagation())
+            .child(div().font_family(DISPLAY_FONT).text_size(px(22.)).line_height(px(28.)).child(lost.title()))
+            .child(div().text_sm().text_color(p.on_surface_variant).child(lost.text()))
+            .child(
+                h_flex()
+                    .justify_end()
+                    .gap_2()
+                    .child(no.on_click(cx.listener(|this, _, window, cx| this.answer_doubt(false, window, cx))))
+                    .child(yes.on_click(cx.listener(|this, _, window, cx| this.answer_doubt(true, window, cx)))),
+            );
+        let scrim = div()
+            .id("lost-scrim")
+            .absolute()
+            .inset_0()
+            .occlude()
+            .flex()
+            .items_center()
+            .justify_center()
+            .bg(gpui_kit::black().opacity(0.5))
+            .on_click(cx.listener(|this, _, window, cx| this.answer_doubt(false, window, cx)))
+            .child(card);
+        Some(scrim.into_any_element())
+    }
 
     /// The button in the title bar, there while somebody else has a song on.
     pub(super) fn company_button(&self, p: Palette, cx: &mut Context<Self>) -> Option<AnyElement> {
@@ -711,7 +854,8 @@ impl Shell {
 mod tests {
     // Not `super::*`: GPUI has a `test` attribute of its own.
     use super::{
-        Along, Asking, Company, Duration, Following, Instant, Kept, Listener, SourceConfig, SourceKind, one_each,
+        Along, Asking, Company, Duration, Following, Instant, Kept, Listener, Lost, SourceConfig, SourceKind,
+        one_each,
     };
 
     fn on(source: &str, user: &str, player: &str, paused: bool) -> Listener {
@@ -801,5 +945,54 @@ mod tests {
             ..home.clone()
         };
         assert!(company.is_due(&moved, now));
+    }
+
+    #[test]
+    fn whoever_listened_along_a_moment_ago_still_does() {
+        let now = Instant::now();
+        let after = |secs| now + Duration::from_secs(secs);
+        let mut company = Company::default();
+        for (source, user) in [("home", "sam"), ("home", "Alex"), ("work", "noor")] {
+            company.saw_with_me(&on(source, user, "web", false), now);
+        }
+        assert_eq!(company.with_me("home", now), ["Alex", "sam"]);
+        // The server was asked again just as the song changed: they were still
+        // on the one before. The next time is twenty seconds later.
+        assert_eq!(company.with_me("home", after(41)), ["Alex", "sam"]);
+        company.saw_with_me(&on("home", "sam", "web", false), after(41));
+        assert_eq!(company.with_me("home", after(60)), ["sam"]);
+        assert!(company.with_me("home", after(100)).is_empty());
+    }
+
+    #[test]
+    fn only_songs_from_elsewhere_lose_somebody() {
+        let songs = |sources: &[&str]| sources.iter().map(|source| on(source, "", "", false).track).collect::<Vec<_>>();
+        let lost = |names: &[&str], sources: &[&str]| {
+            let names = names.iter().map(|name| name.to_string()).collect();
+            Lost::by(names, "home", &songs(sources)).map(|lost| (lost.strange, lost.all))
+        };
+        assert_eq!(lost(&["sam"], &["home", "home"]), None);
+        assert_eq!(lost(&["sam"], &["phone"]), Some((1, 1)));
+        assert_eq!(lost(&["sam"], &["home", "phone", "work"]), Some((2, 3)));
+        assert_eq!(lost(&[], &["phone"]), None, "nobody is there to be lost");
+    }
+
+    #[test]
+    fn it_is_said_who_is_lost_and_by_what() {
+        let lost = |names: &[&str], strange, all| {
+            let lost = Lost { names: names.iter().map(|name| name.to_string()).collect(), strange, all };
+            (lost.title(), lost.text())
+        };
+        let (title, text) = lost(&["sam"], 1, 1);
+        assert_eq!(title, "sam is listening with you");
+        assert_eq!(text, "This song is from another source. When it comes on, sam can't hear it and stops listening along.");
+        let (title, text) = lost(&["sam", "noor"], 3, 3);
+        assert_eq!(title, "sam and noor are listening with you");
+        assert_eq!(text, "These songs are from another source. When one comes on, they can't hear it and stop listening along.");
+        let (title, text) = lost(&["sam", "noor", "alex"], 1, 12);
+        assert_eq!(title, "sam and 2 others are listening with you");
+        assert_eq!(text, "1 of these 12 songs is from another source. When it comes on, they can't hear it and stop listening along.");
+        let (_, text) = lost(&["sam"], 2, 12);
+        assert_eq!(text, "2 of these 12 songs are from another source. When one comes on, sam can't hear it and stops listening along.");
     }
 }
