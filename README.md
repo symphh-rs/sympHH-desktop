@@ -54,8 +54,10 @@ is untested and there is no macOS build yet.
   cached locally. Tracks, albums and artists can
   each be sorted in several ways, either way round, and stay as you sorted them.
 - **Playback** with a queue, shuffle, repeat, seeking and volume. Shuffle can
-  play every song once before one comes again. The queue and your place in it
-  come back after a restart. It plays MP3, AAC, FLAC, Vorbis,
+  play every song once before one comes again. Songs in the queue are dragged
+  into order, what follows can be cleared and brought back, and the queue saved
+  as a playlist. The queue and your place in it come back after a restart. It
+  plays MP3, AAC, FLAC, Vorbis,
   Opus and WAV.
 - **Equaliser:** ten sliders with presets, or parametric with bands at any
   frequency that you drag on the curve. It takes profiles for thousands of

@@ -2,6 +2,7 @@
 //! sources management and the now-playing bar.
 
 mod along;
+mod arrange;
 mod equaliser;
 mod fades;
 mod headphones;
@@ -155,7 +156,7 @@ const SLEEP_FADES: [(u32, &str); 5] = [(0, "Off"), (10, "10 s"), (30, "30 s"), (
 
 /// Every shortcut, in the order the Settings page lists them. `{step}` stands
 /// for the chosen number of seconds.
-const SHORTCUTS: [(&str, &str); 24] = [
+const SHORTCUTS: [(&str, &str); 28] = [
     ("space", "Play or pause"),
     (sec!("right"), "Next track"),
     (sec!("left"), "Previous track"),
@@ -168,6 +169,10 @@ const SHORTCUTS: [(&str, &str); 24] = [
     ("r", "Repeat"),
     (sec!("f"), "Search"),
     ("n", "Open or close now playing"),
+    ("down", "Go through the songs in the queue"),
+    ("alt-up", "Move a song up in the queue"),
+    ("alt-down", "Move a song down in the queue"),
+    ("delete", "Take a song out of the queue"),
     ("v", "Open or close the visualiser"),
     ("escape", "Back"),
     ("l", "Like or unlike the playing track"),
@@ -1287,6 +1292,10 @@ pub struct Shell {
     asked: usize,
     /// Which of the queue were on, for Previous and for shuffle.
     heard: Heard,
+    /// What was just taken out of the queue.
+    undo: Option<arrange::Undo>,
+    /// The song in the queue that the keys are at.
+    queue_mark: Option<order::Id>,
     /// The next track's audio, downloaded ahead of time (remote tracks only),
     /// with the copy it was asked for as.
     preloaded: Option<(TrackKey, Option<Conversion>, Fetched)>,
@@ -1662,6 +1671,8 @@ impl Shell {
             next_up: None,
             asked: 0,
             heard: Heard::default(),
+            undo: None,
+            queue_mark: None,
             preloaded: None,
             arrived: HashMap::new(),
             unconvertible: HashSet::new(),
@@ -3812,6 +3823,7 @@ impl Shell {
             })
             .collect();
         self.heard = Heard::default();
+        self.undo = None;
         self.position = start.min(self.queue.len().saturating_sub(1));
         self.asked = 0;
         self.queue_rev += 1;
@@ -4319,6 +4331,7 @@ impl Shell {
         let before = self.queue.len();
         self.queue.extend(added);
         self.queue_rev += 1;
+        self.filled_up(before);
         self.queue.len() > before
     }
 
@@ -5879,7 +5892,7 @@ impl Shell {
     fn queue_menu(&self, row: Stateful<Div>, n: usize, cx: &mut Context<Self>) -> AnyElement {
         let shell = cx.weak_entity();
         let track = &self.queue[n];
-        let current = n == self.position;
+        let (current, id) = (n == self.position, track.id);
         let album = View::Album { artist: track.album_artist.clone(), title: track.album.clone() };
         let artist = View::Artist(track.album_artist.clone());
         row.context_menu(move |menu, _, _| {
@@ -5887,11 +5900,16 @@ impl Shell {
             let menu = if current {
                 menu
             } else {
-                menu.item(menu_item(&shell, "Play next", Rc::new(move |this, _, cx| this.queue_next(n, cx))))
+                menu.item(menu_item(&shell, "Play next", Rc::new(move |this, _, cx| this.queue_next(id, cx))))
+                    .item(menu_item(
+                        &shell,
+                        "Move to the end",
+                        Rc::new(move |this, _, cx| this.move_queued(id, this.queue.len().saturating_sub(1), cx)),
+                    ))
                     .item(menu_item(
                         &shell,
                         "Remove from queue",
-                        Rc::new(move |this, _, cx| this.remove_queued(n, cx)),
+                        Rc::new(move |this, _, cx| this.remove_queued(id, cx)),
                     ))
                     .separator()
             };
@@ -5953,6 +5971,7 @@ impl Shell {
 
     fn tick(&mut self, _: &mut Window, cx: &mut Context<Self>) {
         self.save_session_if_changed(cx);
+        self.forget_taken(cx);
         if self.told.elapsed() >= STILL_PLAYING_EVERY {
             let jellyfin = self.listening.as_ref().filter(|l| matches!(l.track.locator, Locator::Jellyfin(_)));
             if let Some(what) = jellyfin.map(|listening| listening.still(!self.playing)) {
@@ -6141,6 +6160,7 @@ impl Shell {
         self.recent_scroll.set_offset(place.recent);
         self.confirm_remove = None;
         self.stop_asking(window, cx);
+        self.queue_mark = None;
         self.about_open = false;
         self.biographies.visit();
         // The banner of the artist's page seen last is kept, so that coming
@@ -6915,7 +6935,13 @@ impl Shell {
             );
         // The queue or the lyrics, which fade in as the page opens.
         let panel_pane = matches!(panel, PlayerPanel::Queue | PlayerPanel::Lyrics).then(|| {
-            let side = div().flex_1().child(self.side_pane.clone().cached(StyleRefinement::default().size_full()));
+            // A text field changes without the shell, so the panel with one is
+            // built with every frame.
+            let pane = self.side_pane.clone();
+            let side = div().flex_1().map(|side| match self.asking {
+                None => side.child(pane.cached(StyleRefinement::default().size_full())),
+                Some(_) => side.child(pane),
+            });
             // Beside the player it has the height, under the controls the width.
             let side = match layout {
                 PlayerLayout::Stacked => side.min_w_0().h_full(),
@@ -7095,13 +7121,7 @@ impl Shell {
                     }),
                 );
                 Some(
-                    panel_frame(
-                        "Queue",
-                        format!("{} of {}", self.position + 1, plural(self.queue.len(), "track")),
-                        None,
-                        p,
-                    )
-                    .child(scrolling_list(queue, &self.queue_scroll, p)),
+                    self.queue_frame(p, cx).child(scrolling_list(queue, &self.queue_scroll, p)),
                 )
             }
             PlayerPanel::Lyrics => {
@@ -7394,12 +7414,13 @@ impl Shell {
 
     fn queue_row(&self, n: usize, p: Palette, cx: &mut Context<Self>) -> AnyElement {
         let row = self.queue_row_plain(n, p, cx);
+        let row = self.draggable(row, n, p, cx);
         self.queue_menu(row, n, cx)
     }
 
     fn queue_row_plain(&self, n: usize, p: Palette, cx: &mut Context<Self>) -> Stateful<Div> {
         let track = &self.queue[n];
-        let current = n == self.position;
+        let (current, id) = (n == self.position, track.id);
         h_flex()
             .id(("queue-row", n))
             .group("queue-row")
@@ -7413,6 +7434,7 @@ impl Shell {
             .cursor_pointer()
             .when(current, |d| d.bg(p.secondary_container))
             .when(!current, |d| d.hover(|s| s.bg(p.hover())))
+            .when(self.queue_mark == Some(id), |d| d.border_1().border_color(p.primary))
             .on_click(cx.listener(move |this, _, window, cx| this.play_queued(n, window, cx)))
             .child(cover(track.cover.as_ref(), &track.album, px(40.), px(8.)))
             .child(
@@ -7438,7 +7460,7 @@ impl Shell {
                         .tooltip("Play next")
                         .on_click(cx.listener(move |this, _, _, cx| {
                             cx.stop_propagation();
-                            this.queue_next(n, cx);
+                            this.queue_next(id, cx);
                         })),
                 )
                 .child(
@@ -7449,7 +7471,7 @@ impl Shell {
                         .tooltip("Remove from queue")
                         .on_click(cx.listener(move |this, _, _, cx| {
                             cx.stop_propagation();
-                            this.remove_queued(n, cx);
+                            this.remove_queued(id, cx);
                         })),
                 )
             })
@@ -8830,13 +8852,13 @@ impl Shell {
     fn shortcuts_overlay(&self, p: Palette, cx: &mut Context<Self>) -> impl IntoElement {
         let (half, step) = (SHORTCUTS.len().div_ceil(2), self.settings.playback.seek_step);
         let column = |rows: &[(&'static str, &'static str)]| {
-            v_flex().flex_1().gap_3().children(rows.iter().map(|(keys, what)| {
+            v_flex().flex_1().min_w_0().gap_3().children(rows.iter().map(|(keys, what)| {
                 h_flex()
                     .gap_4()
                     .justify_between()
                     .items_center()
-                    .child(div().text_sm().child(shortcut_does(what, step)))
-                    .children(Keystroke::parse(keys).ok().map(Kbd::new))
+                    .child(div().min_w_0().text_sm().child(shortcut_does(what, step)))
+                    .children(Keystroke::parse(keys).ok().map(|keys| div().flex_none().child(Kbd::new(keys))))
             }))
         };
         div()
@@ -11605,6 +11627,9 @@ impl Render for Pane {
                     if shell.settings.player_panel == PlayerPanel::Lyrics {
                         shell.follow_lyrics(window);
                     }
+                    if shell.settings.player_panel == PlayerPanel::Queue {
+                        shell.scroll_to_drag(window, cx);
+                    }
                     (h_flex().children(shell.side_panel(p, cx)), shell.lyrics_wait())
                 }
             }
@@ -11830,6 +11855,7 @@ impl Render for Shell {
             .image_cache(self.covers.clone())
             .key_context("Shell")
             .track_focus(&self.focus)
+            .on_key_down(cx.listener(Self::queue_key))
             .on_action(cx.listener(|this, _: &TogglePlay, window, cx| this.toggle_play(window, cx)))
             .on_action(cx.listener(|this, _: &NextTrack, window, cx| this.next(false, window, cx)))
             .on_action(cx.listener(|this, _: &PreviousTrack, window, cx| this.previous(window, cx)))

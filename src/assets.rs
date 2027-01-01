@@ -25,6 +25,7 @@ gpui_kit::assets::icon_assets!(
         Gauge,
         ListStart,
         ListPlus,
+        ListX,
         TextQuote,
         AudioLines,
         Maximize2,

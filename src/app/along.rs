@@ -317,6 +317,8 @@ impl Shell {
             return;
         }
         self.stir();
+        // The name asked for the queue.
+        self.stop_asking(window, cx);
         let kept = match self.company.following.take() {
             // From one person to another: the queue kept is still one's own.
             Some(before) => before.kept,

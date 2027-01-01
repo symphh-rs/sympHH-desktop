@@ -16,6 +16,8 @@ pub(super) enum Asking {
     /// By id, like the next.
     Rename(String),
     Delete(String),
+    /// The name for the queue, in the panel it is shown in.
+    SaveQueue,
 }
 
 /// A playlist that was deleted, and where among the others it was.
@@ -117,6 +119,12 @@ impl Shell {
                 }
                 self.stop_asking(window, cx);
             }
+            Some(Asking::SaveQueue) => {
+                let keys: Vec<TrackKey> = self.own_queue().iter().map(|track| track.key()).collect();
+                if let Some(id) = self.create_playlist(window, cx) {
+                    self.fill_playlist(&id, &keys, cx);
+                }
+            }
             Some(Asking::Delete(_)) | None => {}
         }
     }
@@ -139,11 +147,14 @@ impl Shell {
     /// the library.
     pub(super) fn add_to_playlist(&mut self, id: &str, tracks: Vec<TrackKey>, cx: &mut Context<Self>) {
         let keys = self.keys_of(held_tracks(&self.library, &tracks));
-        if keys.is_empty() {
-            return;
+        if !keys.is_empty() {
+            self.fill_playlist(id, &keys, cx);
         }
+    }
+
+    fn fill_playlist(&mut self, id: &str, keys: &[TrackKey], cx: &mut Context<Self>) {
         let Some(playlist) = self.collections.playlists.iter_mut().find(|p| p.id == id) else { return };
-        let (added, there) = add(&mut playlist.tracks, &keys);
+        let (added, there) = add(&mut playlist.tracks, keys);
         self.notice = Some(said_added(&playlist.name, added, there));
         if added > 0 {
             self.save_collections();
@@ -421,6 +432,16 @@ mod tests {
         assert_eq!(add(&mut tracks, &songs(&["a", "b", "c", "d", "a"])), (2, 2));
         assert_eq!(tracks, songs(&["x", "b", "d", "a", "c"]), "what was in it stays in its order");
         assert_eq!(add(&mut tracks, &songs(&["a", "b"])), (0, 2));
+    }
+
+    #[test]
+    fn a_queue_is_saved_in_its_order_with_each_song_once() {
+        let mut queue = songs(&["c", "a", "c", "b"]);
+        // Two servers can give their songs the same ids.
+        queue.push(TrackKey { source_id: "other".into(), ..queue[1].clone() });
+        let mut tracks = Vec::new();
+        assert_eq!(add(&mut tracks, &queue), (4, 0));
+        assert_eq!(tracks, [&queue[0], &queue[1], &queue[3], &queue[4]].map(Clone::clone));
     }
 
     #[test]

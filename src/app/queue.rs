@@ -58,7 +58,7 @@ impl Shell {
     }
 
     /// Change the queue, with the places in it kept track of.
-    fn rearrange(&mut self, change: impl FnOnce(&mut Places, &mut Vec<Entry>)) {
+    pub(super) fn rearrange(&mut self, change: impl FnOnce(&mut Places, &mut Vec<Entry>)) {
         let mut places = self.places();
         change(&mut places, &mut self.queue);
         Places { position: self.position, next_up: self.next_up, asked: self.asked } = places;
@@ -139,32 +139,6 @@ impl Shell {
             true => places.play_next(queue, added),
             false => queue.extend(added),
         });
-        self.plan_next(cx);
-        cx.notify();
-    }
-
-    /// Take a track out of the queue. The playing track can't be removed, nor
-    /// can the next one once it is too late for that.
-    pub(super) fn remove_queued(&mut self, n: usize, cx: &mut Context<Self>) {
-        if n >= self.queue.len() || n == self.position {
-            return;
-        }
-        if self.gapless_queued && self.next_up == Some(n) && !self.unline(cx) {
-            return;
-        }
-        self.rearrange(|places, queue| {
-            places.take_out(queue, n);
-        });
-        self.plan_next(cx);
-        cx.notify();
-    }
-
-    /// Move a queued track to right after the playing one.
-    pub(super) fn queue_next(&mut self, n: usize, cx: &mut Context<Self>) {
-        if n >= self.queue.len() || n == self.position {
-            return;
-        }
-        self.rearrange(|places, queue| places.move_up(queue, n));
         self.plan_next(cx);
         cx.notify();
     }

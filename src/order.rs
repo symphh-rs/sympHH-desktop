@@ -281,6 +281,26 @@ impl Places {
         }
     }
 
+    /// Take out all that follows the playing song, but for the one at `stays`.
+    /// Gives them with the places they had.
+    pub fn clear<T>(&mut self, queue: &mut Vec<T>, stays: Option<usize>) -> Vec<(usize, T)> {
+        let mut taken = Vec::new();
+        for n in (self.position + 1..queue.len()).rev().filter(|n| Some(*n) != stays) {
+            taken.push((n, self.take_out(queue, n)));
+        }
+        taken.reverse();
+        taken
+    }
+
+    /// Put songs back that had these places, which go up. `asked`: how many of
+    /// them were asked for, to follow the song that is on.
+    pub fn put_back<T>(&mut self, queue: &mut Vec<T>, songs: Vec<(usize, T)>, asked: usize) {
+        for (at, song) in songs {
+            self.put_in(queue, at.min(queue.len()), song);
+        }
+        self.asked += asked;
+    }
+
     /// Put a song in at this place, in front of the playing one where that is
     /// its own.
     fn put_in<T>(&mut self, queue: &mut Vec<T>, at: usize, song: T) {
@@ -564,6 +584,81 @@ mod tests {
         for next in 0..4 {
             let picked = Places { position: 1, next_up: Some(next), asked: 0 };
             assert_eq!(stays(&picked, 4, true, Repeat::Off), next != 1, "{next}");
+        }
+    }
+
+    #[test]
+    fn a_song_is_moved_across_the_playing_one_and_back() {
+        let moved = |from, to| {
+            let (mut places, mut songs) = queue("abcde", 'c', Some('d'));
+            places.move_to(&mut songs, from, to);
+            told(&places, &songs)
+        };
+        assert_eq!(moved(0, 4), ("bcdea".into(), 'c', Some('d'), 0));
+        assert_eq!(moved(0, 2), ("bcade".into(), 'c', Some('d'), 0), "right behind it");
+        assert_eq!(moved(0, 1), ("bacde".into(), 'c', Some('d'), 0));
+        assert_eq!(moved(4, 0), ("eabcd".into(), 'c', Some('d'), 0));
+        assert_eq!(moved(4, 2), ("abecd".into(), 'c', Some('d'), 0), "right before it");
+        assert_eq!(moved(3, 0), ("dabce".into(), 'c', Some('d'), 0), "the one that is next up");
+        assert_eq!(moved(3, 4), ("abced".into(), 'c', Some('d'), 0));
+        for (from, to) in [(2, 0), (1, 1), (0, 5), (9, 0)] {
+            assert_eq!(moved(from, to), ("abcde".into(), 'c', Some('d'), 0), "the playing one stays, and the rest is nothing");
+        }
+    }
+
+    #[test]
+    fn a_song_moved_among_those_asked_for_is_one_of_them() {
+        let moved = |from, to| {
+            let (mut places, mut songs) = queue("abcde", 'b', None);
+            places.play_next(&mut songs, vec!['x', 'y']);
+            places.move_to(&mut songs, from, to);
+            told(&places, &songs)
+        };
+        assert_eq!(moved(5, 2), ("abdxyce".into(), 'b', None, 3));
+        assert_eq!(moved(5, 3), ("abxdyce".into(), 'b', None, 3));
+        assert_eq!(moved(5, 4), ("abxydce".into(), 'b', None, 2), "behind the last of them");
+        assert_eq!(moved(2, 3), ("abyxcde".into(), 'b', None, 2), "one of them is so still");
+        assert_eq!(moved(2, 4), ("abycxde".into(), 'b', None, 1), "and no longer out there");
+        assert_eq!(moved(0, 3), ("bxyacde".into(), 'b', None, 2));
+        assert_eq!(moved(0, 1), ("baxycde".into(), 'b', None, 3));
+        assert_eq!(moved(3, 0), ("yabxcde".into(), 'b', None, 1));
+    }
+
+    #[test]
+    fn what_follows_is_cleared_and_put_back() {
+        let (mut places, mut songs) = queue("abcde", 'b', Some('c'));
+        places.play_next(&mut songs, vec!['x']);
+        let before = told(&places, &songs);
+        let taken = places.clear(&mut songs, None);
+        assert_eq!(told(&places, &songs), ("ab".into(), 'b', None, 0));
+        assert_eq!(taken, [(2, 'x'), (3, 'c'), (4, 'd'), (5, 'e')]);
+        places.put_back(&mut songs, taken, 1);
+        assert_eq!(told(&places, &songs), (before.0, before.1, None, before.3), "what is next is decided anew");
+        // One that is in the player already stays, also in front of others.
+        let taken = Places { next_up: Some(4), ..places }.clear(&mut songs, Some(4));
+        assert_eq!((songs.iter().collect::<String>().as_str(), taken.len()), ("abd", 3));
+        // With nothing behind it there is nothing to take.
+        let (mut last, mut songs) = queue("ab", 'b', None);
+        assert_eq!(last.clear(&mut songs, None), []);
+    }
+
+    #[test]
+    fn what_was_taken_out_comes_back_after_the_song_has_changed() {
+        // All that followed was cleared, and the first song is on since.
+        let (mut places, mut songs) = queue("abcde", 'c', None);
+        let taken = places.clear(&mut songs, None);
+        places.go_on_to(0);
+        songs.push('z');
+        places.put_back(&mut songs, taken, 0);
+        assert_eq!(told(&places, &songs), ("abcdez".into(), 'a', None, 0));
+        // One in front of the playing song, and one behind it that would have
+        // been next.
+        for (gone, now) in [(0, 'd'), (3, 'e')] {
+            let (mut places, mut songs) = queue("abcde", 'c', None);
+            let taken = vec![(gone, places.take_out(&mut songs, gone))];
+            places.go_on_to(places.position + 1);
+            places.put_back(&mut songs, taken, 0);
+            assert_eq!(told(&places, &songs), ("abcde".into(), now, None, 0));
         }
     }
 
