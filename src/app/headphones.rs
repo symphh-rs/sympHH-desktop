@@ -213,7 +213,10 @@ impl Shell {
         let each = self.equaliser.place.as_ref().map(|place| {
             setting_row(
                 "A curve for each output",
-                format!("Speakers and headphones each keep their own. Now: {}.", place.name),
+                format!(
+                    "Speakers and headphones each keep their own, and their own bass, treble, balance and width. Now: {}.",
+                    place.name
+                ),
                 Switch::new("eq-each-output").checked(self.own.each_output).on_click(cx.listener(
                     |this, on: &bool, _, cx| {
                         this.own.each_output = *on;

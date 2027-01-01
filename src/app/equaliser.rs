@@ -430,8 +430,7 @@ impl Shell {
         let preamp = setting_row(
             "Pre-amp",
             if lacks_room {
-                let what = what_raises(effects);
-                format!("{what} some of the sound by {raises:.1} dB, which can distort. Make room for it here.")
+                format!("{}, which can distort. Make room for it here.", what_raises(effects, raises))
             } else {
                 "The level before the equaliser, also when that is off. Low enough that what is raised cannot distort.".into()
             },
@@ -701,13 +700,16 @@ impl Shell {
     }
 }
 
-/// What makes some of the sound louder, to begin a sentence with.
-fn what_raises(effects: &Effects) -> &'static str {
-    match (effects.eq_on, effects.bass > 0. || effects.treble > 0.) {
+/// What makes the sound louder than it was, and by how much. `raises`: what
+/// the equaliser, bass and treble do before the pre-amp.
+fn what_raises(effects: &Effects, raises: f32) -> String {
+    let what = match (effects.eq_on, effects.bass > 0. || effects.treble > 0.) {
+        _ if raises <= 0. => return format!("This raises all of the sound by {:.1} dB", effects.preamp),
         (true, true) => "This curve with bass and treble raises",
         (false, true) => "Bass and treble raise",
         _ => "This curve raises",
-    }
+    };
+    format!("{what} some of the sound by {raises:.1} dB")
 }
 
 pub(super) fn pill(id: &'static str) -> Button {
@@ -742,14 +744,17 @@ mod tests {
     fn room_is_made_for_bass_and_treble_as_well() {
         let mut effects = Effects { eq: [6.; 10], ..Effects::default() };
         let raises = |effects: &Effects| equal::tenth_up(effects.raises());
+        let said = |effects: &Effects| what_raises(effects, raises(effects));
         assert_eq!(raises(&effects), 0., "the equaliser is off");
+        effects.preamp = 3.;
+        assert_eq!(said(&effects), "This raises all of the sound by 3.0 dB", "the pre-amp alone");
         effects.bass = 4.;
-        assert_eq!((raises(&effects), what_raises(&effects)), (4., "Bass and treble raise"));
+        assert_eq!((raises(&effects), said(&effects).as_str()), (4., "Bass and treble raise some of the sound by 4.0 dB"));
         effects.eq_on = true;
         assert!(raises(&effects) > 9., "both lift the low notes");
-        assert_eq!(what_raises(&effects), "This curve with bass and treble raises");
+        assert!(said(&effects).starts_with("This curve with bass and treble raises some"));
         effects.bass = -4.;
-        assert_eq!(what_raises(&effects), "This curve raises");
+        assert!(said(&effects).starts_with("This curve raises some"));
     }
 
     #[test]
