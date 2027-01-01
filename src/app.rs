@@ -4392,8 +4392,9 @@ impl Shell {
             self.start_by_itself(window, cx);
         }
         self.fade_to_sleep(cx);
-        // The sleep timer runs on with no output too.
-        if self.sleep_at.is_some_and(|at| std::time::Instant::now() >= at) {
+        // The sleep timer runs on with no output too. A song that is on its way
+        // starts first: it could not be paused, and would play on.
+        if !self.loading && self.sleep_at.is_some_and(|at| std::time::Instant::now() >= at) {
             if self.playing && self.own.sleep_finishes {
                 // From here on as if the end of this track had been chosen.
                 self.set_sleep(SLEEP_CHOICES.len() - 1, cx);
