@@ -87,6 +87,12 @@ is untested and there is no macOS build yet.
   pauses and speed are followed. They choose the songs; your own queue comes
   back when you leave. Needs Navidrome 0.62 or later, and for them an app that
   tells the server what it plays, as sympHH does.
+- **Groups on Jellyfin.** Share one queue with others on your Jellyfin server,
+  and hear it at the same moment. The people button in the title bar lists the
+  groups and starts one with your queue. Everyone in a group can play, pause,
+  skip, seek, add, move and remove songs. Your own queue is kept, and comes
+  back when you leave. Jellyfin calls this SyncPlay, so its web player can be
+  in a group too.
 - **Smaller copies from your server.** In Settings, under Library, Streaming
   format has a Navidrome, other Subsonic or Jellyfin server send each song as
   Opus, AAC or MP3 in place of the song's own file, at a bitrate you choose

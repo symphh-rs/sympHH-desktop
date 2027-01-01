@@ -4,6 +4,7 @@
 mod along;
 mod equaliser;
 mod headphones;
+mod together;
 
 use std::collections::{HashMap, HashSet};
 use std::ops::Range;
@@ -1283,6 +1284,8 @@ pub struct Shell {
     reporter: Reporter,
     /// Who else listens, and who is listened along with.
     company: along::Company,
+    /// The groups on one's Jellyfin servers, and the one one is in.
+    circle: together::Circle,
     /// When a server was last told something about the track that sounds.
     told: std::time::Instant,
     /// Stop when the current track ends, once.
@@ -1622,6 +1625,7 @@ impl Shell {
             listening: None,
             reporter: Reporter::start(),
             company: along::Company::default(),
+            circle: Default::default(),
             told: std::time::Instant::now(),
             stop_after: false,
             sleep_at: None,
@@ -1675,6 +1679,7 @@ impl Shell {
         // The window is closing: whoever listens along is not to be left with
         // a song that nobody plays.
         cx.on_release(|this, _| {
+            this.circle.close();
             this.track_over();
             this.reporter.finish(LAST_WORD);
         })
@@ -1808,6 +1813,7 @@ impl Shell {
         let result = crate::update::install_staged().and_then(|exe| match exe {
             Some(exe) => {
                 // This copy ends here, and the song with it.
+                self.circle.close();
                 self.track_over();
                 self.reporter.finish(LAST_WORD);
                 crate::update::relaunch(&exe)
@@ -1872,6 +1878,14 @@ impl Shell {
         // The songs of whoever is listened along with are its songs too.
         if self.company.leads() && self.current().is_some_and(|track| !self.is_enabled(&track.source_id)) {
             self.leave_along(window, cx);
+            return;
+        }
+        // Nor is there a group without its server. One's own queue is seen to
+        // when it is back.
+        if self.shares() {
+            if self.current().is_some_and(|track| !self.is_enabled(&track.source_id)) {
+                self.leave_group(window, cx);
+            }
             return;
         }
         let mut queue = std::mem::take(&mut self.queue);
@@ -3785,6 +3799,10 @@ impl Shell {
 
     /// Replace the queue with these library tracks and play the one at `start`.
     fn play(&mut self, tracks: Vec<usize>, start: usize, window: &mut Window, cx: &mut Context<Self>) {
+        // In a group it is for everybody, and the rest of its queue stays.
+        if self.give_group(tracks.get(start..).unwrap_or_default(), true, true, cx) {
+            return;
+        }
         // Whoever was listened along with no longer is, and this is the queue now.
         self.end_along();
         self.queue = tracks
@@ -3798,6 +3816,15 @@ impl Shell {
         self.position = start.min(self.queue.len().saturating_sub(1));
         self.queue_rev += 1;
         self.start_current(window, cx);
+    }
+
+    /// The track at `at` of a list was clicked. The list goes on behind it, but
+    /// a group is not given all of it for that.
+    fn play_from(&mut self, list: Vec<usize>, at: usize, window: &mut Window, cx: &mut Context<Self>) {
+        match list.get(at).copied().filter(|_| self.shares()) {
+            Some(track) => self.play(vec![track], 0, window, cx),
+            None => self.play(list, at, window, cx),
+        }
     }
 
     /// How long the track that is on has yet to stay on before a server is asked
@@ -4180,6 +4207,10 @@ impl Shell {
 
     /// Hand decoded audio to the player and settle the bookkeeping around it.
     fn launch(&mut self, audio: anyhow::Result<Audio>, blend: f32, cx: &mut Context<Self>) {
+        if self.shares() {
+            self.launch_shared(audio, cx);
+            return;
+        }
         let gain = self.current().map(|t| self.gain_of(t)).unwrap_or(0.);
         match (audio, &self.player) {
             (Ok(audio), Some(player)) => {
@@ -4276,7 +4307,8 @@ impl Shell {
             self.next_up = None;
             return;
         }
-        self.next_up = self.what_follows();
+        // In a group it is fetched ahead, and the server says when it is on.
+        self.next_up = if self.shares() { self.next_shared() } else { self.what_follows() };
         let Some(track) = self.next_up.and_then(|n| self.queue.get(n)).cloned() else { return };
         if matches!(track.locator, Locator::File(_)) {
             return;
@@ -4360,7 +4392,9 @@ impl Shell {
 
     /// Say that a track is waited for, once that has taken a moment.
     fn follow_wait(&mut self, cx: &mut Context<Self>) {
-        let silent = self.loading || (self.playing && self.player.as_ref().is_some_and(Player::waiting));
+        // Somebody in the group may not be there yet.
+        let others = self.shares() && self.is_going() && !self.playing;
+        let silent = self.loading || others || (self.playing && self.player.as_ref().is_some_and(Player::waiting));
         self.silent_since = if silent { self.silent_since.or_else(|| Some(std::time::Instant::now())) } else { None };
         let waits = self.silent_since.is_some_and(|since| since.elapsed() >= SAY_AFTER);
         if waits != self.waits {
@@ -4404,6 +4438,8 @@ impl Shell {
     fn transitions(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.ask_who_listens(window, cx);
         self.keep_along(window, cx);
+        self.ask_for_groups(window, cx);
+        self.keep_together(window, cx);
         self.follow_arrival(cx);
         self.follow_wait(cx);
         let Some(player) = &self.player else { return };
@@ -4417,7 +4453,7 @@ impl Shell {
             self.set_sleep(0, cx);
             if self.company.leads() {
                 self.pause_along(self.settings.playback.fade_on_pause, window, cx);
-            } else if self.playing {
+            } else if !self.rest_together(window, cx) && self.playing {
                 self.toggle_play(window, cx);
             }
             cx.notify();
@@ -4465,6 +4501,10 @@ impl Shell {
             return;
         }
 
+        // The next song of a group begins once everybody has it.
+        if self.shares() {
+            return;
+        }
         let secs = self.current().map(|t| t.secs).unwrap_or(0) as f32;
         let Some(next) = self.next_up.filter(|_| secs > 0.) else { return };
         let playback = &self.settings.playback;
@@ -4524,7 +4564,7 @@ impl Shell {
     /// A cheap fingerprint of everything the session file records.
     fn session_mark(&self, cx: &App) -> (u64, usize, u32, bool, bool, u32) {
         let volume = (single(self.volume.read(cx).value()) * 100.).round() as u32;
-        let (position, elapsed) = self.company.kept().map_or((self.position, self.elapsed), |own| (own.position, own.elapsed));
+        let (position, elapsed) = self.kept().map_or((self.position, self.elapsed), |own| (own.position, own.elapsed));
         // Position within the track is saved every five seconds.
         (self.queue_rev, position, elapsed / 5, self.shuffle, self.settings.playback.repeat != Repeat::Off, volume)
     }
@@ -4537,7 +4577,7 @@ impl Shell {
         }
         self.saved = mark;
         // While somebody else chooses the songs, one's own are what comes back.
-        let (position, elapsed) = self.company.kept().map_or((self.position, self.elapsed), |own| (own.position, own.elapsed));
+        let (position, elapsed) = self.kept().map_or((self.position, self.elapsed), |own| (own.position, own.elapsed));
         let session = config::Session {
             queue: self.own_queue().to_vec(),
             position,
@@ -4557,7 +4597,7 @@ impl Shell {
             (Some(player), true) => player.position(),
             _ => Duration::from_secs(self.elapsed as u64),
         };
-        let state = if self.queue.get(self.position).is_none() { None } else { Some(self.playing) };
+        let state = if self.queue.get(self.position).is_none() { None } else { Some(self.is_going()) };
         let Some(media) = &mut self.media else { return };
         if let Some(t) = self.queue.get(self.position) {
             media.set_track(&t.title, &t.artist, &t.album, t.secs, t.cover.as_deref());
@@ -4572,15 +4612,16 @@ impl Shell {
         for event in media.poll() {
             use media::{Event, SeekDirection};
             match event {
-                Event::Play if !self.playing => self.toggle_play(window, cx),
+                Event::Play if !self.is_going() => self.toggle_play(window, cx),
                 Event::Pause if self.company.leads() => {
                     self.pause_along(self.settings.playback.fade_on_pause, window, cx);
                 }
-                Event::Pause if self.playing => self.toggle_play(window, cx),
+                Event::Pause if self.is_going() => self.toggle_play(window, cx),
                 Event::Toggle => self.toggle_play(window, cx),
                 Event::Next => self.next(false, window, cx),
                 Event::Previous => self.previous(window, cx),
                 Event::Stop if self.company.leads() => self.leave_along(window, cx),
+                Event::Stop if self.shares() => self.leave_group(window, cx),
                 Event::Stop => {
                     self.stop();
                     self.publish_media();
@@ -4612,6 +4653,8 @@ impl Shell {
     fn pause_at_once(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.company.leads() {
             self.pause_along(false, window, cx);
+        } else if self.rest_together(window, cx) {
+            // The others play on.
         } else if self.loading {
             self.stop();
             self.publish_media();
@@ -4622,7 +4665,7 @@ impl Shell {
     }
 
     fn toggle_play_with(&mut self, fade: bool, window: &mut Window, cx: &mut Context<Self>) {
-        if !self.toggle_along(window, cx) {
+        if !self.toggle_along(window, cx) && !self.toggle_group(window, cx) {
             self.switch_sound(fade, window, cx);
         }
     }
@@ -4690,6 +4733,14 @@ impl Shell {
         if self.company.leads() {
             if auto {
                 self.song_over_along(cx);
+            }
+            return;
+        }
+        if self.shares() {
+            if auto {
+                self.song_over_together(cx);
+            } else {
+                self.ask_group(cx, |group, now| group.next(now));
             }
             return;
         }
@@ -5262,7 +5313,7 @@ impl Shell {
 
     /// Off, then all, then one.
     fn cycle_repeat(&mut self, cx: &mut Context<Self>) {
-        if self.company.leads() {
+        if self.company.leads() || self.ask_group(cx, |group, _| group.cycle_repeat()) {
             return;
         }
         self.settings.playback.repeat = match self.settings.playback.repeat {
@@ -5277,7 +5328,7 @@ impl Shell {
     }
 
     fn toggle_shuffle(&mut self, cx: &mut Context<Self>) {
-        if self.company.leads() {
+        if self.company.leads() || self.ask_group(cx, |group, _| group.toggle_shuffle()) {
             return;
         }
         self.shuffle = !self.shuffle;
@@ -5287,6 +5338,10 @@ impl Shell {
 
     fn previous(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.queue.is_empty() || self.company.leads() {
+            return;
+        }
+        let restart = self.elapsed > 3;
+        if self.ask_group(cx, |group, now| group.previous(restart, now)) {
             return;
         }
         // Like most players: restart the track first, go back on a second press.
@@ -5309,7 +5364,7 @@ impl Shell {
 
     /// The same without asking. With nothing queued, they start playing.
     fn add_to_queue(&mut self, tracks: Vec<usize>, next: bool, window: &mut Window, cx: &mut Context<Self>) {
-        if tracks.is_empty() {
+        if tracks.is_empty() || self.give_group(&tracks, self.queue.is_empty(), next, cx) {
             return;
         }
         if self.queue.is_empty() {
@@ -5365,6 +5420,10 @@ impl Shell {
         }
         let target = (player.position().as_secs_f32() + delta).clamp(0., secs as f32 - 1.);
         let target = Duration::from_secs_f32(target.max(0.));
+        if self.shares() {
+            self.ask_group(cx, |group, _| group.seek(target));
+            return;
+        }
         match player.seek(target) {
             Ok(()) => {
                 self.elapsed = target.as_secs() as u32;
@@ -5396,7 +5455,7 @@ impl Shell {
 
     /// Step to the next speed preset, wrapping round to the slowest.
     fn step_speed(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.company.leads() {
+        if self.company.leads() || self.shares() {
             return;
         }
         const PRESETS: [f32; 5] = [0.75, 1., 1.25, 1.5, 2.];
@@ -5730,6 +5789,9 @@ impl Shell {
 
     /// Take a track out of the queue. The playing track can't be removed.
     fn remove_queued(&mut self, n: usize, cx: &mut Context<Self>) {
+        if self.ask_group(cx, |group, _| group.remove(n)) {
+            return;
+        }
         if n >= self.queue.len() || n == self.position {
             return;
         }
@@ -5744,6 +5806,11 @@ impl Shell {
 
     /// Move a queued track to right after the playing one.
     fn queue_next(&mut self, n: usize, cx: &mut Context<Self>) {
+        // Taken out from before it, the playing one moves up by one.
+        let to = if n < self.position { self.position } else { self.position + 1 };
+        if self.ask_group(cx, |group, _| group.move_to(n, to)) {
+            return;
+        }
         if n >= self.queue.len() || n == self.position {
             return;
         }
@@ -5781,6 +5848,13 @@ impl Shell {
         let secs = self.current().map(|t| t.secs).unwrap_or(0);
         if let (Some(player), true) = (&self.player, secs > 0 && !self.loading) {
             let target = Duration::from_secs_f32(fraction * secs as f32);
+            if self.shares() {
+                // Not the very end, from which the group would go on at once.
+                let target = target.min(Duration::from_secs(u64::from(secs).saturating_sub(1)));
+                self.elapsed = target.as_secs() as u32;
+                self.ask_group(cx, |group, _| group.seek(target));
+                return;
+            }
             if player.finished() {
                 // Nothing is loaded to seek in: Play takes the song up from
                 // here. Not a song that has only just run out, which the next
@@ -6248,6 +6322,9 @@ impl Shell {
 
     /// Jump to a track already in the queue.
     fn play_queued(&mut self, position: usize, window: &mut Window, cx: &mut Context<Self>) {
+        if self.ask_group(cx, |group, _| group.go_to(position)) {
+            return;
+        }
         if position < self.queue.len() {
             self.position = position;
             self.start_current(window, cx);
@@ -6442,7 +6519,7 @@ impl Shell {
         // where the header has room for them, else the icon alone.
         let quality = self.player.as_ref().map(|player| {
             let label = audio_info::quality_label(track, player.song_rate(), self.playing_converted().as_ref())
-                .filter(|_| crate::now_playing::quality_fits(self.pane.0 - if self.company.leads() { ALONG_WIDER } else { 0. }, names));
+                .filter(|_| crate::now_playing::quality_fits(self.pane.0 - if along.is_some() { ALONG_WIDER } else { 0. }, names));
             let surface = p.surface_container_high.into();
             let look = ButtonCustomVariant::new(cx)
                 .foreground(p.on_surface_variant.into())
@@ -6544,8 +6621,10 @@ impl Shell {
         // the pointer on its way there.
         let volume = single(self.volume.read(cx).value());
         let speed = self.speed();
-        // Somebody else chooses the songs, and how fast they go.
+        // Somebody else chooses the songs, and how fast they go. In a group
+        // everybody is at the same place, so nobody goes faster.
         let led = self.company.leads();
+        let fixed = led || self.shares();
         let open = self.open_pill;
         let pill = |id: &'static str, to: Side| {
             let out = open == Some(id);
@@ -6625,9 +6704,9 @@ impl Shell {
         let speed_pill = pill("page-speed", Side::Left)
             .children(
                 reveal("page-speed", Side::Left, Slider::new(&self.speed_slider).accessibility_label("Speed"))
-                    .filter(|_| !led),
+                    .filter(|_| !fixed),
             )
-            .children((changed || open == Some("page-speed")).then(|| {
+            .children((changed || (open == Some("page-speed") && !self.shares())).then(|| {
                 Button::new("page-keep-pitch")
                     .ghost()
                     .small()
@@ -6640,11 +6719,11 @@ impl Shell {
                         this.playback_changed(true, cx);
                     }))
             }))
-            .child(value(format!("{speed:.2}×")))
+            .child(value(format!("{speed:.2}×")).when(self.shares(), |value| value.opacity(0.45)))
             .child(
                 icon_button("page-speed-step", Lucide::Gauge, "Next speed preset")
                     .selected(changed)
-                    .disabled(led)
+                    .disabled(fixed)
                     .on_click(cx.listener(|this, _, window, cx| this.step_speed(window, cx))),
             );
 
@@ -6704,6 +6783,7 @@ impl Shell {
         let total = time(if secs == 0 { "–".to_string() } else { format_time(secs) });
         // The play button: a fixed slot, a rounded square when paused, a wide
         // pill while playing. Smaller where the page is compact.
+        let going = self.is_going();
         let (slot, tall, paused) = if compact { (72., 48., 52.) } else { (88., 56., 60.) };
         let transport = h_flex()
             .flex_none()
@@ -6712,7 +6792,7 @@ impl Shell {
             .gap_2()
             .child(
                 icon_button("page-shuffle", Lucide::Shuffle, "Shuffle")
-                    .selected(self.shuffle && !led)
+                    .selected(self.is_shuffled() && !led)
                     .disabled(led)
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.toggle_shuffle(cx);
@@ -6728,12 +6808,12 @@ impl Shell {
                     Button::new("page-play")
                         .primary()
                         .large()
-                        .rounded(ButtonRounded::Size(if self.playing { px(tall / 2.) } else { px(18.) }))
-                        .w(if self.playing { px(slot) } else { px(paused) })
+                        .rounded(ButtonRounded::Size(if going { px(tall / 2.) } else { px(18.) }))
+                        .w(if going { px(slot) } else { px(paused) })
                         .h(px(tall))
-                        .icon(Icon::new(if self.playing { IconName::Pause } else { IconName::Play }))
-                        .tooltip(if self.playing { "Pause" } else { "Play" })
-                        .disabled(self.loading || self.company.has_paused())
+                        .icon(Icon::new(if going { IconName::Pause } else { IconName::Play }))
+                        .tooltip(if going { "Pause" } else { "Play" })
+                        .disabled((self.loading && !self.shares()) || self.company.has_paused())
                         .on_click(cx.listener(|this, _, window, cx| this.toggle_play(window, cx))),
                 ),
             )
@@ -6745,14 +6825,14 @@ impl Shell {
             .child(
                 icon_button(
                     "page-repeat",
-                    if self.settings.playback.repeat == Repeat::One { Lucide::Repeat1 } else { Lucide::Repeat },
-                    match self.settings.playback.repeat {
+                    if self.repeats() == Repeat::One { Lucide::Repeat1 } else { Lucide::Repeat },
+                    match self.repeats() {
                         Repeat::Off => "Repeat is off",
                         Repeat::All => "Repeating the queue",
                         Repeat::One => "Repeating this track",
                     },
                 )
-                .selected(self.settings.playback.repeat != Repeat::Off && !led)
+                .selected(self.repeats() != Repeat::Off && !led)
                 .disabled(led)
                 .on_click(cx.listener(|this, _, _, cx| {
                     this.cycle_repeat(cx);
@@ -6939,13 +7019,14 @@ impl Shell {
                         range.map(|n| this.queue_row(n, p, cx)).collect::<Vec<_>>()
                     }),
                 );
+                let (name, detail, leave) = match self.group_head(cx) {
+                    Some((name, detail, leave)) => (name, detail, Some(leave)),
+                    None => {
+                        ("Queue".into(), format!("{} of {}", self.position + 1, plural(self.queue.len(), "track")), None)
+                    }
+                };
                 Some(
-                    panel_frame(
-                        "Queue",
-                        format!("{} of {}", self.position + 1, plural(self.queue.len(), "track")),
-                        None,
-                        p,
-                    )
+                    panel_frame(name, detail, leave, p)
                     .child(scrolling_list(queue, &self.queue_scroll, p)),
                 )
             }
@@ -9509,7 +9590,7 @@ impl Shell {
                         let queue = queue.clone();
                         let row = self
                             .track_row_saying(("most-played", n), track, None, Some(plural(count as usize, "play")), p)
-                            .on_click(cx.listener(move |this, _, window, cx| this.play(queue.clone(), n, window, cx)));
+                            .on_click(cx.listener(move |this, _, window, cx| this.play_from(queue.clone(), n, window, cx)));
                         h_flex()
                             .items_center()
                             .child(
@@ -9600,7 +9681,7 @@ impl Shell {
                         let row = self.track_row(("liked-lately", n), track, None, p).on_click(cx.listener(
                             move |this, _, window, cx| {
                                 let (queue, at) = home::liked_from(&this.library, &this.collections.liked, track);
-                                this.play(queue, at, window, cx)
+                                this.play_from(queue, at, window, cx)
                             },
                         ));
                         self.track_menu(row, track, cx)
@@ -9617,7 +9698,7 @@ impl Shell {
                         let queue = recent.clone();
                         let row = self
                             .track_row(("new", n), track, None, p)
-                            .on_click(cx.listener(move |this, _, window, cx| this.play(queue.clone(), n, window, cx)));
+                            .on_click(cx.listener(move |this, _, window, cx| this.play_from(queue.clone(), n, window, cx)));
                         self.track_menu(row, track, cx)
                     })
                     .collect();
@@ -10000,7 +10081,7 @@ impl Shell {
                     .map(|n| {
                         let index = this.track_view[n];
                         let row = this.track_row(("all-track", n), index, None, p).on_click(cx.listener(
-                            move |this, _, window, cx| this.play(this.track_view.clone(), n, window, cx),
+                            move |this, _, window, cx| this.play_from(this.track_view.clone(), n, window, cx),
                         ));
                         this.track_menu(row, index, cx)
                     })
@@ -10279,7 +10360,7 @@ impl Shell {
                         let queue = tracks.clone();
                         let row = this
                             .track_row(("playlist-track", n), index, None, p)
-                            .on_click(cx.listener(move |this, _, window, cx| this.play(queue.to_vec(), n, window, cx)));
+                            .on_click(cx.listener(move |this, _, window, cx| this.play_from(queue.to_vec(), n, window, cx)));
                         Some(this.track_menu_in(row, index, inside.clone(), cx))
                     })
                     .collect::<Vec<_>>()
@@ -10486,7 +10567,7 @@ impl Shell {
                         range
                             .map(|n| {
                                 let row = this.track_row(("result", n), this.results[n], None, p).on_click(cx.listener(
-                                    move |this, _, window, cx| this.play(this.results.clone(), n, window, cx),
+                                    move |this, _, window, cx| this.play_from(this.results.clone(), n, window, cx),
                                 ));
                                 this.track_menu(row, this.results[n], cx)
                             })
@@ -10868,7 +10949,7 @@ impl Shell {
                 let queue = songs.clone();
                 let row = self
                     .track_row(("artist-song", n), song, None, p)
-                    .on_click(cx.listener(move |this, _, window, cx| this.play(queue.clone(), n, window, cx)));
+                    .on_click(cx.listener(move |this, _, window, cx| this.play_from(queue.clone(), n, window, cx)));
                 self.track_menu(row, song, cx)
             })
             .collect();
@@ -10923,7 +11004,7 @@ impl Shell {
                 let queue = tracks.clone();
                 let row = self
                     .track_row(("album-track", n), i, Some(self.library.tracks[i].number), p)
-                    .on_click(cx.listener(move |this, _, window, cx| this.play(queue.clone(), n, window, cx)));
+                    .on_click(cx.listener(move |this, _, window, cx| this.play_from(queue.clone(), n, window, cx)));
                 self.track_menu(row, i, cx)
             })
             .collect();
@@ -11234,9 +11315,9 @@ impl Shell {
         let track = self.current();
         let idle = track.is_none();
         let secs = track.map(|t| t.secs).unwrap_or(0);
-        let led = self.company.leads();
+        let (led, going) = (self.company.leads(), self.is_going());
         let along = self.along_pill("bar-leave-along", p, cx);
-        let source = track.and_then(|t| self.source(&t.source_id)).filter(|_| !led).map(|s| s.label());
+        let source = track.and_then(|t| self.source(&t.source_id)).filter(|_| along.is_none()).map(|s| s.label());
         let bar_seek = self.bar_seek.clone();
         let now_playing = match track {
             Some(t) => h_flex()
@@ -11298,7 +11379,7 @@ impl Shell {
                             .items_center()
                             .child(
                                 icon_button("shuffle", Lucide::Shuffle, "Shuffle")
-                                    .selected(self.shuffle && !led)
+                                    .selected(self.is_shuffled() && !led)
                                     .disabled(led)
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         this.toggle_shuffle(cx);
@@ -11316,12 +11397,12 @@ impl Shell {
                                 Button::new("play")
                                     .primary()
                                     .large()
-                                    .rounded(ButtonRounded::Size(if self.playing { px(20.) } else { px(14.) }))
-                                    .w(if self.playing { px(72.) } else { px(48.) })
+                                    .rounded(ButtonRounded::Size(if going { px(20.) } else { px(14.) }))
+                                    .w(if going { px(72.) } else { px(48.) })
                                     .h(px(40.))
-                                    .icon(Icon::new(if self.playing { IconName::Pause } else { IconName::Play }))
-                                    .tooltip(if self.playing { "Pause" } else { "Play" })
-                                    .disabled(idle || self.loading || self.company.has_paused())
+                                    .icon(Icon::new(if going { IconName::Pause } else { IconName::Play }))
+                                    .tooltip(if going { "Pause" } else { "Play" })
+                                    .disabled(idle || (self.loading && !self.shares()) || self.company.has_paused())
                                     .on_click(cx.listener(|this, _, window, cx| this.toggle_play(window, cx))),
                                 ),
                             )
@@ -11333,14 +11414,14 @@ impl Shell {
                             .child(
                                 icon_button(
                             "repeat",
-                            if self.settings.playback.repeat == Repeat::One { Lucide::Repeat1 } else { Lucide::Repeat },
-                            match self.settings.playback.repeat {
+                            if self.repeats() == Repeat::One { Lucide::Repeat1 } else { Lucide::Repeat },
+                            match self.repeats() {
                                 Repeat::Off => "Repeat is off",
                                 Repeat::All => "Repeating the queue",
                                 Repeat::One => "Repeating this track",
                             },
                         )
-                                    .selected(self.settings.playback.repeat != Repeat::Off && !led)
+                                    .selected(self.repeats() != Repeat::Off && !led)
                                     .disabled(led)
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         this.cycle_repeat(cx);

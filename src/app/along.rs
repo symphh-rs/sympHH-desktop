@@ -203,16 +203,26 @@ fn shown(listener: &Listener) -> (&str, TrackKey, bool) {
 impl Shell {
     /// One's own queue, also while somebody else chooses the songs.
     pub(super) fn own_queue(&self) -> &[Track] {
-        self.company.kept().map_or(&self.queue, |kept| &kept.queue)
+        self.kept().map_or(&self.queue, |kept| &kept.queue)
     }
 
-    /// The speed songs play at: theirs, while somebody is listened along with.
+    /// One's own queue while it is put aside, for somebody else's songs or for
+    /// those of a group.
+    pub(super) fn kept(&self) -> Option<&Kept> {
+        self.company.kept().or(self.circle.kept())
+    }
+
+    /// The speed songs play at: theirs, while somebody is listened along with,
+    /// and their own in a group.
     pub(super) fn speed(&self) -> f32 {
+        if self.shares() {
+            return 1.;
+        }
         let theirs = self.company.following.as_ref().map(|f| f.along.theirs().speed);
         theirs.unwrap_or(self.settings.playback.speed)
     }
 
-    fn apply_speed(&self) {
+    pub(super) fn apply_speed(&self) {
         if let Some(player) = &self.player {
             player.set_speed(self.speed(), self.settings.playback.keep_pitch);
         }
@@ -369,6 +379,7 @@ impl Shell {
         if self.is_with_me(&listener) {
             return;
         }
+        self.leave_group(window, cx);
         let kept = match self.company.following.take() {
             // From one person to another: the queue kept is still one's own.
             Some(before) => before.kept,
@@ -401,6 +412,11 @@ impl Shell {
     pub(super) fn leave_along(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.stop();
         let Some(kept) = self.end_along() else { return };
+        self.take_back(kept, window, cx);
+    }
+
+    /// One's own queue is the one that plays again, paused where it was.
+    pub(super) fn take_back(&mut self, kept: Kept, window: &mut Window, cx: &mut Context<Self>) {
         self.queue = kept.queue;
         self.position = kept.position;
         self.queue_rev += 1;
@@ -604,10 +620,13 @@ impl Shell {
         Some(scrim.into_any_element())
     }
 
-    /// The button in the title bar, there while somebody else has a song on.
+    /// The button in the title bar, with how many there are to listen with. It
+    /// is always there where there can be groups, and else while somebody has a
+    /// song on.
     pub(super) fn company_button(&self, p: Palette, cx: &mut Context<Self>) -> Option<AnyElement> {
-        let many = self.people().len();
-        (many > 0).then(|| {
+        let many = self.people().len() + self.in_groups();
+        let tip = if self.has_groups() { "Listen together" } else { "Listening now" };
+        (many > 0 || self.has_groups()).then(|| {
             let count = div()
                 .absolute()
                 .top(px(-3.))
@@ -629,25 +648,30 @@ impl Shell {
                 .flex_none()
                 .occlude()
                 .child(
-                    icon_button("company", Lucide::Users, "Listening now")
-                        .selected(self.company.open || self.company.leads())
+                    icon_button("company", Lucide::Users, tip)
+                        .selected(self.company.open || self.company.leads() || self.shares())
                         .on_click(cx.listener(|this, _, _, cx| {
                             this.company.open = !this.company.open;
+                            // Whoever opens it does not want to wait.
+                            this.circle.ask_at_once();
                             cx.notify();
                         })),
                 )
-                .child(count)
+                .when(many > 0, |button| button.child(count))
                 .into_any_element()
         })
     }
 
-    /// Who listens to what, under the button. A click beside it closes it.
+    /// Who listens to what and the groups, under the button. A click beside it
+    /// closes it.
     pub(super) fn company_panel(&self, p: Palette, cx: &mut Context<Self>) -> Option<AnyElement> {
         if !self.company.open {
             return None;
         }
         let people = self.people();
         let nobody = people.is_empty();
+        // With groups to show, that nobody listens goes without saying.
+        let (groups, listening) = (self.groups_part(p, cx), !nobody || !self.has_groups());
         let rows: Vec<_> = people.into_iter().enumerate().map(|(n, listener)| self.person(n, listener, p, cx)).collect();
         Some(
             div()
@@ -673,13 +697,28 @@ impl Shell {
                         .bg(p.surface_container_high)
                         .shadow_lg()
                         .on_click(|_, _, cx| cx.stop_propagation())
-                        .child(div().flex_none().font_family(DISPLAY_FONT).font_weight(FontWeight::MEDIUM).child("Listening now"))
-                        .when(nobody, |panel| {
-                            panel.child(
-                                div().text_sm().text_color(p.on_surface_variant).child("Nobody else is listening right now."),
-                            )
-                        })
-                        .child(v_flex().id("company-list").flex_1().min_h_0().overflow_y_scrollbar().children(rows)),
+                        .child(
+                            v_flex()
+                                .id("company-list")
+                                .flex_1()
+                                .min_h_0()
+                                .overflow_y_scrollbar()
+                                .when(listening, |list| {
+                                    let name = div().flex_none().font_family(DISPLAY_FONT).font_weight(FontWeight::MEDIUM);
+                                    list.child(name.pb_2().child("Listening now"))
+                                        .when(nobody, |list| {
+                                            list.child(
+                                                div()
+                                                    .text_sm()
+                                                    .text_color(p.on_surface_variant)
+                                                    .child("Nobody else is listening right now."),
+                                            )
+                                        })
+                                        .children(rows)
+                                })
+                                .when(listening && groups.is_some(), |list| list.child(div().flex_none().h_4()))
+                                .children(groups),
+                        ),
                 )
                 .into_any_element(),
         )
@@ -734,13 +773,18 @@ impl Shell {
             .child(end)
     }
 
-    /// Who is listened along with, and a cross to leave. `id` tells the one in
-    /// the player bar from the one on the now-playing page.
+    /// Who is listened along with or the group one is in, and a cross to leave.
+    /// `id` tells the one in the player bar from the one on the now-playing page.
     pub(super) fn along_pill(&self, id: &'static str, p: Palette, cx: &mut Context<Self>) -> Option<Div> {
-        let theirs = self.company.following.as_ref()?.along.theirs();
-        // The place for it is narrow, and the end of the line is what counts.
-        let name = shortened(&theirs.user, 11);
-        let label = if theirs.paused { format!("{name} paused") } else { format!("With {name}") };
+        let (sign, label, tip) = match self.company.following.as_ref().map(|following| following.along.theirs()) {
+            Some(theirs) => {
+                // The place for it is narrow, and the end of the line is what counts.
+                let name = shortened(&theirs.user, 11);
+                let label = if theirs.paused { format!("{name} paused") } else { format!("With {name}") };
+                (Lucide::Headphones, label, "Stop listening along")
+            }
+            None => (Lucide::Users, self.group_label()?, "Leave the group"),
+        };
         Some(
             h_flex()
                 .flex_none()
@@ -754,7 +798,7 @@ impl Shell {
                 .text_color(p.on_secondary_container)
                 .text_xs()
                 .font_weight(FontWeight::MEDIUM)
-                .child(Icon::new(Lucide::Headphones).with_size(px(14.)))
+                .child(Icon::new(sign).with_size(px(14.)))
                 .child(div().flex_none().child(label))
                 .child(
                     Button::new(id)
@@ -762,8 +806,11 @@ impl Shell {
                         .xsmall()
                         .rounded(ButtonRounded::Size(px(12.)))
                         .icon(Icon::new(IconName::Close).text_color(p.on_secondary_container))
-                        .tooltip("Stop listening along")
-                        .on_click(cx.listener(|this, _, window, cx| this.leave_along(window, cx))),
+                        .tooltip(tip)
+                        .on_click(cx.listener(|this, _, window, cx| match this.company.leads() {
+                            true => this.leave_along(window, cx),
+                            false => this.leave_group(window, cx),
+                        })),
                 ),
         )
     }
