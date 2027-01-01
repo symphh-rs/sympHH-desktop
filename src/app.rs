@@ -11,6 +11,7 @@ mod output;
 mod playlists;
 mod queue;
 mod search;
+mod shelves;
 mod sleep;
 mod start;
 mod tone;
@@ -995,8 +996,10 @@ pub struct Shell {
     sources: Vec<SourceConfig>,
     status: HashMap<String, Status>,
     /// Tracks per source id, as last synced, and the songs a server playlist
-    /// has brought in since.
+    /// has brought in since. Until a source was read they are those it had
+    /// before: `shelves` knows which have been.
     synced: HashMap<String, Vec<Track>>,
+    shelves: shelves::Shelves,
     /// Songs per source id that a server playlist has brought in from a
     /// library that is switched off: only playlists show them.
     aside: HashMap<String, Vec<Track>>,
@@ -1515,6 +1518,7 @@ impl Shell {
             sources,
             status: HashMap::new(),
             synced: HashMap::new(),
+            shelves: Default::default(),
             aside: HashMap::new(),
             source_options: None,
             server_libraries: HashMap::new(),
@@ -1742,7 +1746,9 @@ impl Shell {
         }
         this.notice = this.files.said();
         this.plan_start();
-        for source in this.enabled_sources().cloned().collect::<Vec<_>>() {
+        let sources: Vec<SourceConfig> = this.enabled_sources().cloned().collect();
+        this.take_from_shelves(sources.clone(), cx);
+        for source in sources {
             this.sync(source, cx);
         }
         // Read Japanese with the dictionary in use, and fetch what is wanted
@@ -1945,11 +1951,14 @@ impl Shell {
         self.rebuild(cx);
         if on {
             let source = self.sources[index].clone();
-            if self.synced.contains_key(id) {
+            if self.shelves.is_read(id) {
                 self.fetch_playlists(source.clone(), cx);
                 self.fetch_covers(source, cx);
-            } else if !matches!(self.status.get(id), Some(Status::Syncing)) {
-                self.sync(source, cx);
+            } else {
+                self.take_from_shelves(vec![source.clone()], cx);
+                if !self.is_syncing(id) {
+                    self.sync(source, cx);
+                }
             }
         }
     }
@@ -2017,28 +2026,26 @@ impl Shell {
                 if this.source(&source.id).is_none_or(|now| now.hidden_libraries != source.hidden_libraries) {
                     return;
                 }
-                match result {
-                    Ok(tracks) => {
-                        this.status.insert(source.id.clone(), Status::Ready);
-                        this.synced.insert(source.id.clone(), tracks);
-                        if source.hidden_libraries.is_empty() {
-                            this.aside.remove(&source.id);
-                        }
-                        this.rebuild(cx);
-                        this.fetch_playlists(source.clone(), cx);
-                        // Songs only the open playlist had brought in went with
-                        // the old tracks: fetch it again to get them back.
-                        if let View::ServerPlaylist { source: from, id } = this.view.clone()
-                            && from == source.id
-                        {
-                            this.fetch_playlist(&from, &id, cx);
-                        }
-                        this.fetch_covers(source.clone(), cx);
-                        this.fetch_artists(source, cx);
+                let now = (shelves::now(), std::time::Instant::now());
+                let status = this.shelves.answered(&source.id, result, &mut this.synced, now);
+                let read = matches!(status, Status::Ready);
+                this.status.insert(source.id.clone(), status);
+                if read {
+                    if source.hidden_libraries.is_empty() {
+                        this.aside.remove(&source.id);
                     }
-                    Err(err) => {
-                        this.status.insert(source.id.clone(), Status::Failed(format!("{err:#}")));
+                    this.keep_shelf(&source.id, cx);
+                    this.rebuild(cx);
+                    this.fetch_playlists(source.clone(), cx);
+                    // Songs only the open playlist had brought in went with
+                    // the old tracks: fetch it again to get them back.
+                    if let View::ServerPlaylist { source: from, id } = this.view.clone()
+                        && from == source.id
+                    {
+                        this.fetch_playlist(&from, &id, cx);
                     }
+                    this.fetch_covers(source.clone(), cx);
+                    this.fetch_artists(source, cx);
                 }
                 cx.notify();
             })
@@ -2072,7 +2079,7 @@ impl Shell {
                 if !this.is_enabled(&source.id) {
                     return;
                 }
-                this.server_playlists.entry(source.id).or_default().list_answered(result);
+                this.playlists_told(&source.id, |playlists| playlists.list_answered(result), cx);
             })
             .ok();
         })
@@ -2106,10 +2113,19 @@ impl Shell {
                 }
                 match result {
                     Ok(Some((info, tracks))) => {
-                        this.server_playlists.entry(source.id.clone()).or_default().store(info, id, &tracks);
+                        this.playlists_told(&source.id, |playlists| playlists.store(info, id, &tracks), cx);
+                        if !this.shelves.is_read(&source.id) {
+                            // The first sync failed, but the server answers now.
+                            // Only then: a sync asks for the open playlist again,
+                            // so one after every answer would never end.
+                            if !this.is_syncing(&source.id) {
+                                this.sync(source, cx);
+                            }
+                            return;
+                        }
                         // Rows work by library position, so songs the library
                         // has not seen join it. Before the first sync they
-                        // wait: an entry in `synced` means it is done.
+                        // waited.
                         let new = unknown_tracks(&this.library.by_key, &tracks);
                         if new.is_empty() {
                             return;
@@ -2126,11 +2142,6 @@ impl Shell {
                             }
                             this.rebuild(cx);
                             this.fetch_covers(source, cx);
-                        } else if !this.is_syncing(&source.id) {
-                            // The first sync failed, but the server answers now.
-                            // Only then: a sync asks for the open playlist again,
-                            // so one after every answer would never end.
-                            this.sync(source, cx);
                         }
                     }
                     Ok(None) => {
@@ -2170,7 +2181,11 @@ impl Shell {
                 }
                 match result {
                     Ok(artists) => {
-                        this.artist_pictures.insert(source.id.clone(), artists);
+                        this.shelves.artists.insert(source.id.clone());
+                        if this.artist_pictures.get(&source.id) != Some(&artists) {
+                            this.artist_pictures.insert(source.id.clone(), artists);
+                            this.keep_shelf(&source.id, cx);
+                        }
                         this.show_artist_pictures(cx);
                         // Their page may be open already, still without its biography.
                         if let View::Artist(name) = this.view.clone() {
@@ -2297,7 +2312,7 @@ impl Shell {
     /// gives a cover a new id when it reads its files again leaves the old
     /// file behind each time.
     fn tidy_covers(&self, cx: &mut Context<Self>) {
-        if !all_read(&self.sources, &self.status, &self.artist_pictures) {
+        if !all_read(&self.sources, &self.status, &self.shelves.artists) {
             return;
         }
         let mut keep = covers_in_use(&self.synced, &self.library, self.own_queue().iter().map(|entry| &entry.track));
@@ -3741,6 +3756,9 @@ impl Shell {
             self.notice = Some(format!("Could not save the source: {err:#}"));
             return;
         }
+        // What is kept is of the libraries chosen before.
+        self.shelves.outdated(id);
+        shelves::forget(id);
         let source = self.sources[index].clone();
         self.sync(source, cx);
     }
@@ -3759,6 +3777,8 @@ impl Shell {
         }
         self.status.remove(id);
         self.synced.remove(id);
+        self.shelves.forget(id);
+        shelves::forget(id);
         self.aside.remove(id);
         self.server_libraries.remove(id);
         self.artist_pictures.remove(id);
@@ -5972,6 +5992,7 @@ impl Shell {
     fn tick(&mut self, _: &mut Window, cx: &mut Context<Self>) {
         self.save_session_if_changed(cx);
         self.forget_taken(cx);
+        self.try_sources_again(cx);
         if self.told.elapsed() >= STILL_PLAYING_EVERY {
             let jellyfin = self.listening.as_ref().filter(|l| matches!(l.track.locator, Locator::Jellyfin(_)));
             if let Some(what) = jellyfin.map(|listening| listening.still(!self.playing)) {
@@ -10593,7 +10614,7 @@ impl Shell {
                     fetched,
                     loading,
                     self.is_syncing(source),
-                    self.synced.contains_key(source),
+                    self.shelves.is_read(source),
                 ))
             } else {
                 scrolling_list(list, &self.playlist_scroll, p)
@@ -11201,6 +11222,7 @@ impl Shell {
         let count = self.synced.get(&id).map(|t| t.len());
         let (state, failed) = match self.status.get(&id) {
             _ if !source.enabled => (count.map_or("Off".into(), |n| format!("{} hidden", plural(n, "track"))), false),
+            Some(Status::Syncing) if count.is_some() => ("Updating…".to_string(), false),
             Some(Status::Syncing) => ("Syncing…".to_string(), false),
             Some(Status::Failed(err)) => (err.clone(), true),
             Some(Status::Ready) | None => (count.map(|n| plural(n, "track")).unwrap_or_default(), false),
@@ -11234,7 +11256,11 @@ impl Shell {
                     .when(!source.enabled, |d| d.opacity(0.6))
                     .child(div().text_sm().font_weight(FontWeight::MEDIUM).child(source.label()))
                     .child(div().text_xs().text_color(p.on_surface_variant).truncate().child(source.location()))
-                    .when(failed, |d| d.child(div().text_xs().text_color(p.error).child(state.clone()))),
+                    .when(failed, |d| d.child(div().text_xs().text_color(p.error).child(state.clone())))
+                    .when(failed && count.is_some(), |d| {
+                        let said = self.shelves.said(&source.id, shelves::now());
+                        d.child(div().text_xs().text_color(p.on_surface_variant).child(said))
+                    }),
             )
             .when(!failed, |d| d.child(div().flex_none().text_sm().text_color(p.on_surface_variant).child(state)))
             .child(
@@ -13049,16 +13075,16 @@ fn covers_in_use<'a>(
 }
 
 /// Whether every source is switched on and has been read, its artists
-/// included. Only then is it known what the cover cache is still needed for:
+/// included, in this run and not in an earlier one. Only then is it known what the cover cache is still needed for:
 /// what a source that is off or out of reach holds can't be told from
 /// leftovers.
 fn all_read(
     sources: &[SourceConfig],
     status: &HashMap<String, Status>,
-    artists: &HashMap<String, Vec<SourceArtist>>,
+    artists: &HashSet<String>,
 ) -> bool {
     sources.iter().all(|source| {
-        source.enabled && matches!(status.get(&source.id), Some(Status::Ready)) && artists.contains_key(&source.id)
+        source.enabled && matches!(status.get(&source.id), Some(Status::Ready)) && artists.contains(&source.id)
     })
 }
 
@@ -13839,9 +13865,7 @@ mod tests {
         let status = |pairs: Vec<(&str, Status)>| -> HashMap<String, Status> {
             pairs.into_iter().map(|(id, status)| (id.to_string(), status)).collect()
         };
-        let artists = |ids: &[&str]| -> HashMap<String, Vec<SourceArtist>> {
-            ids.iter().map(|id| (id.to_string(), Vec::new())).collect()
-        };
+        let artists = |ids: &[&str]| -> HashSet<String> { ids.iter().map(|id| id.to_string()).collect() };
         let both = [source("a", true), source("b", true)];
         let ready = || status(vec![("a", Status::Ready), ("b", Status::Ready)]);
         assert!(all_read(&both, &ready(), &artists(&["a", "b"])));
