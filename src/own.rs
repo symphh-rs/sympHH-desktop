@@ -2,13 +2,16 @@
 //! engine's `settings.json`, as the phone app keeps its own. An older version
 //! of sympHH does not know the file and leaves it as it is.
 
+use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 
-use anyhow::{Context as _, Result};
+use anyhow::Result;
 use serde::{Deserialize, Serialize};
+use serde_json::{Map, Value};
 
 use crate::config;
 use crate::equal::{Curve, Tuned};
+use crate::kept::{self, Files};
 
 /// What is missing in the file, or not there at all, is as here.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -51,38 +54,43 @@ impl Default for Own {
 pub const DELAY_MOST: f32 = 2.;
 
 impl Own {
-    pub fn load() -> Self {
-        file().map(|file| Self::load_from(&file)).unwrap_or_default()
+    pub fn load(files: &mut Files) -> Self {
+        file().map(|file| Self::load_from(&file, files)).unwrap_or_default()
     }
 
     pub fn save(&self) -> Result<()> {
         self.save_to(&file()?)
     }
 
-    fn load_from(file: &Path) -> Self {
-        let Ok(text) = std::fs::read_to_string(file) else { return Self::default() };
-        match serde_json::from_str::<Self>(&text) {
-            Ok(own) => own.tidied(),
+    fn load_from(file: &Path, files: &mut Files) -> Self {
+        let bytes = match std::fs::read(file) {
+            Ok(bytes) => bytes,
             Err(err) => {
-                // It may hold curves that took an evening to make.
-                let aside = file.with_extension("json.broken");
-                log::warn!("{} could not be read ({err}) and is kept as {}", file.display(), aside.display());
-                let _ = std::fs::rename(file, aside);
-                Self::default()
+                if err.kind() != ErrorKind::NotFound {
+                    files.leave_alone(kept::MORE_SETTINGS, format!("reading {}: {err}", file.display()));
+                }
+                return Self::default();
+            }
+        };
+        let (own, left_out) = read(&bytes);
+        if left_out {
+            // It may hold curves that took an evening to make.
+            match config::set_aside(file) {
+                Ok(kept) => {
+                    files.set_aside(kept::MORE_SETTINGS, &kept);
+                    // What could be read of them is in no file now.
+                    if let Err(err) = own.save_to(file) {
+                        log::warn!("{err:#}");
+                    }
+                }
+                Err(err) => files.leave_alone(kept::MORE_SETTINGS, format!("{}: {err}", file.display())),
             }
         }
+        own
     }
 
     fn save_to(&self, file: &Path) -> Result<()> {
-        use std::io::Write as _;
-        let tmp = file.with_extension("json.tmp");
-        let write = || -> Result<()> {
-            let mut to = std::fs::File::create(&tmp)?;
-            to.write_all(serde_json::to_string_pretty(self)?.as_bytes())?;
-            to.sync_all()?;
-            Ok(std::fs::rename(&tmp, file)?)
-        };
-        write().with_context(|| format!("writing {}", file.display()))
+        kept::write(file, &serde_json::to_string_pretty(self)?)
     }
 
     /// These with what the Playback tab sets as `of` has it.
@@ -105,33 +113,40 @@ fn file() -> Result<PathBuf> {
     Ok(config::config_dir()?.join("desktop.json"))
 }
 
+/// The settings in their file, and whether something there made no sense. That
+/// costs itself alone: the others are as they were set.
+fn read(bytes: &[u8]) -> (Own, bool) {
+    if let Ok(own) = serde_json::from_slice::<Own>(bytes) {
+        return (own.tidied(), false);
+    }
+    let mut fields: Map<String, Value> = serde_json::from_slice(bytes).unwrap_or_default();
+    fields.retain(|name, value| {
+        let alone = Map::from_iter([(name.clone(), value.clone())]);
+        serde_json::from_value::<Own>(alone.into()).is_ok()
+    });
+    (serde_json::from_value::<Own>(fields.into()).unwrap_or_default().tidied(), true)
+}
+
 #[cfg(test)]
 mod tests {
+    use std::path::Path;
+
     use super::Own;
+    use crate::equal::Curve;
+    use crate::kept::{Files, Folder, MORE_SETTINGS};
 
-    struct Folder(std::path::PathBuf);
-
-    impl Folder {
-        fn new(name: &str) -> Self {
-            let folder = std::env::temp_dir().join(format!("symphh-own-{name}-{}", std::process::id()));
-            std::fs::create_dir_all(&folder).unwrap();
-            Self(folder)
-        }
-    }
-
-    impl Drop for Folder {
-        fn drop(&mut self) {
-            let _ = std::fs::remove_dir_all(&self.0);
-        }
+    fn load(file: &Path) -> (Own, Files) {
+        let mut files = Files::default();
+        (Own::load_from(file, &mut files), files)
     }
 
     #[test]
     fn a_file_with_less_in_it_keeps_what_it_says() {
         let folder = Folder::new("less");
         let file = folder.0.join("desktop.json");
-        assert_eq!(Own::load_from(&file), Own::default());
+        assert_eq!(load(&file).0, Own::default());
         std::fs::write(&file, r#"{"goes_on": true, "lyrics_delay": 90, "of_a_later_version": 1}"#).unwrap();
-        assert_eq!(Own::load_from(&file), Own { goes_on: true, lyrics_delay: 2., ..Own::default() });
+        assert_eq!(load(&file).0, Own { goes_on: true, lyrics_delay: 2., ..Own::default() });
     }
 
     #[test]
@@ -140,17 +155,51 @@ mod tests {
         let file = folder.0.join("desktop.json");
         let own = Own { each_output: true, albums_whole: false, sleep_finishes: false, lyrics_delay: -0.3, ..Own::default() };
         own.save_to(&file).unwrap();
-        assert_eq!(Own::load_from(&file), own);
-        assert_eq!(std::fs::read_dir(&folder.0).unwrap().count(), 1, "nothing is left beside it");
+        assert_eq!(load(&file).0, own);
+        assert_eq!(folder.holds(), ["desktop.json"], "nothing is left beside it");
     }
 
     #[test]
     fn a_broken_file_is_set_aside_and_not_written_over() {
         let folder = Folder::new("broken");
         let file = folder.0.join("desktop.json");
-        std::fs::write(&file, "{\"curves\": [").unwrap();
-        assert_eq!(Own::load_from(&file), Own::default());
-        Own::default().save_to(&file).unwrap();
-        assert_eq!(std::fs::read_to_string(folder.0.join("desktop.json.broken")).unwrap(), "{\"curves\": [");
+        for (torn, kept) in [("{\"curves\": [", "desktop.json.broken"), ("[1]", "desktop.json.broken-2"), ("", "desktop.json.broken-3")] {
+            std::fs::write(&file, torn).unwrap();
+            let (own, mut files) = load(&file);
+            assert_eq!(own, Own::default());
+            assert!(files.said().is_some_and(|said| said.contains(kept)), "{kept}");
+            Own::default().save_to(&file).unwrap();
+            assert_eq!(std::fs::read_to_string(folder.0.join(kept)).unwrap(), torn, "{kept}");
+        }
+        assert_eq!(folder.holds().len(), 4, "the older ones are still there");
+    }
+
+    #[test]
+    fn what_makes_no_sense_costs_itself_alone() {
+        let folder = Folder::new("alone");
+        let file = folder.0.join("desktop.json");
+        let curve = Curve { name: "Evenings".into(), gains: [1.; 10], bands: Vec::new(), preamp: None };
+        let own = Own { curves: vec![curve], goes_on: true, ..Own::default() };
+        let text = serde_json::to_string(&own).unwrap().replace(r#""sleep_finishes":true"#, r#""sleep_finishes":"sometimes""#);
+        std::fs::write(&file, &text).unwrap();
+        let (read, mut files) = load(&file);
+        assert_eq!(read, own);
+        assert!(files.said().is_some() && !files.leaves(MORE_SETTINGS));
+        assert_eq!(std::fs::read_to_string(folder.0.join("desktop.json.broken")).unwrap(), text);
+        // At the next start it is all there, and nothing more to say.
+        let (again, mut files) = load(&file);
+        assert_eq!((again, files.said()), (own, None));
+    }
+
+    #[test]
+    fn a_file_that_cannot_be_read_is_left_alone() {
+        let folder = Folder::new("unread");
+        // A folder is there and no file, as good as one without permission.
+        let file = folder.0.join("desktop.json");
+        std::fs::create_dir(&file).unwrap();
+        let (own, files) = load(&file);
+        assert_eq!(own, Own::default());
+        assert!(files.leaves(MORE_SETTINGS));
+        assert_eq!(folder.holds(), ["desktop.json"]);
     }
 }

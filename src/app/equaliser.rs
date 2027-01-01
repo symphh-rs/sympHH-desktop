@@ -349,6 +349,9 @@ impl Shell {
     }
 
     pub(super) fn save_own(&mut self) {
+        if self.files.leaves(kept::MORE_SETTINGS) {
+            return;
+        }
         if let Err(err) = self.own.save() {
             self.notice = Some(format!("Could not save settings: {err:#}"));
         }

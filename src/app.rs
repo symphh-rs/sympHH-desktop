@@ -43,6 +43,7 @@ use crate::library::{
     parse_lyrics, until_next_lyric,
 };
 use crate::equal;
+use crate::kept::{self, Files};
 use crate::media::{self, Media};
 use crate::outputs::{self, Heard};
 use crate::own::{self, Own};
@@ -1300,6 +1301,8 @@ pub struct Shell {
     equaliser: equaliser::Equaliser,
     /// Settings that only the desktop app has.
     own: Own,
+    /// Which of our files could not be read, and are left alone.
+    files: Files,
     /// Tells when the sound goes to another output.
     outputs: std::sync::mpsc::Receiver<Heard>,
     /// How much later the lyrics of every song come.
@@ -1342,7 +1345,11 @@ impl Shell {
             })
             .collect();
         let preamp_slider = equaliser::Equaliser::preamp_slider(playback.effects.preamp, cx);
-        let own = Own::load();
+        let mut files = Files::default();
+        if let Ok(config) = config::config_dir() {
+            files.look_at(kept::SETTINGS, &config.join("settings.json"));
+        }
+        let own = Own::load(&mut files);
         let every_lyric_slider = cx.new(|_| {
             SliderState::new().min(-own::DELAY_MOST).max(own::DELAY_MOST).step(0.1).default_value(own.lyrics_delay)
         });
@@ -1427,24 +1434,14 @@ impl Shell {
             }),
         ];
 
-        let mut notice = None;
         let new_playlist = cx.new(|cx| InputState::new(window, cx).placeholder("Late night drive"));
-        let collections = config::load_collections().unwrap_or_else(|err| {
-            notice = Some(format!("Could not load your playlists: {err:#}"));
-            Collections::default()
-        });
+        let collections = files.take(kept::PLAYLISTS, config::load_collections());
+        let sources = files.take(kept::SOURCES, config::load_sources());
         let player = match Player::open() {
             Ok(player) => Some(player),
             Err(err) => {
-                notice = Some(err.to_string());
+                files.note(err.to_string());
                 None
-            }
-        };
-        let sources = match config::load_sources() {
-            Ok(sources) => sources,
-            Err(err) => {
-                notice = Some(format!("Could not load your sources: {err:#}"));
-                Vec::new()
             }
         };
 
@@ -1472,7 +1469,7 @@ impl Shell {
             results: Vec::new(),
             form,
             confirm_remove: None,
-            notice,
+            notice: files.said(),
             settings,
             collections,
             history: config::load_history(),
@@ -1633,6 +1630,7 @@ impl Shell {
             preamp_slider,
             equaliser: equaliser::Equaliser::new(window, cx),
             own,
+            files,
             outputs,
             every_lyric_slider,
             levelling_preamp_slider,
@@ -2301,6 +2299,9 @@ impl Shell {
     }
 
     fn save_collections(&mut self) {
+        if self.files.leaves(kept::PLAYLISTS) {
+            return;
+        }
         if let Err(err) = config::save_collections(&self.collections) {
             self.notice = Some(format!("Could not save your playlists: {err:#}"));
         }
@@ -2425,6 +2426,9 @@ impl Shell {
     }
 
     fn save_settings(&mut self) {
+        if self.files.leaves(kept::SETTINGS) {
+            return;
+        }
         if let Err(err) = config::save_settings(&self.settings) {
             self.notice = Some(format!("Could not save settings: {err:#}"));
         }
@@ -4461,7 +4465,8 @@ impl Shell {
     /// Write the session file if anything in it changed.
     fn save_session_if_changed(&mut self, cx: &App) {
         let mark = self.session_mark(cx);
-        if mark == self.saved {
+        // With the sources unread the queue has lost its songs, for this time.
+        if mark == self.saved || self.files.leaves(kept::SOURCES) {
             return;
         }
         self.saved = mark;
