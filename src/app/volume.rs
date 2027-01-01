@@ -2,13 +2,15 @@
 
 use super::*;
 
-/// Below this the button shows a speaker with one wave in place of two.
-const LOW: f32 = 0.5;
+/// Below this many per cent the button shows a speaker with one wave in place of two.
+const LOW: u32 = 50;
 
+/// It goes by the number that is shown: steps of the volume miss a round one
+/// by next to nothing.
 fn icon(volume: f32) -> Lucide {
-    match volume {
-        v if v <= 0. => Lucide::VolumeX,
-        v if v < LOW => Lucide::Volume1,
+    match (volume * 100.).round() as u32 {
+        0 => Lucide::VolumeX,
+        1..LOW => Lucide::Volume1,
         _ => Lucide::Volume2,
     }
 }
@@ -47,5 +49,9 @@ mod tests {
     fn the_button_shows_how_loud_it_is() {
         let shown = [0., 0.01, 0.49, 0.5, 1.].map(|volume| format!("{:?}", icon(volume)));
         assert_eq!(shown, ["VolumeX", "Volume1", "Volume1", "Volume2", "Volume2"]);
+        // Turned down from 30 per cent in six steps, and from 80 in as many.
+        let stepped = |from: f32| (0..6).fold(from, |volume, _| volume - 0.05);
+        assert!(stepped(0.3) > 0. && stepped(0.8) < 0.5);
+        assert_eq!([0.3, 0.8].map(|from| format!("{:?}", icon(stepped(from)))), ["VolumeX", "Volume2"]);
     }
 }
