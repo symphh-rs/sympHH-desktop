@@ -10,11 +10,13 @@ use anyhow::Result;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
+use crate::app::View;
 use crate::config::{self, Playback};
 use crate::equal::{Curve, Tuned};
 use crate::kept::{self, Files};
 use crate::player::LONGEST_CUT;
 use crate::sorting::{AlbumSort, ArtistSort, TrackSort};
+use crate::window_place::WindowPlace;
 
 /// What a click on a song in a list does. Spelled as in the phone app.
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
@@ -26,6 +28,21 @@ pub enum TapPlays {
     One,
     /// The song goes in the queue, after the one that is on.
     Next,
+}
+
+/// The page that shows when the app opens.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OpensOn {
+    #[default]
+    Home,
+    Tracks,
+    Albums,
+    Artists,
+    Playlists,
+    Liked,
+    /// The one that was open last.
+    Last,
 }
 
 /// What is missing in the file, or not there at all, is as here.
@@ -82,6 +99,12 @@ pub struct Own {
     pub album_sort_back: bool,
     pub artist_sort: ArtistSort,
     pub artist_sort_back: bool,
+    /// The window opens as large and where it was, which is kept beside it.
+    pub keeps_window: bool,
+    pub window: Option<WindowPlace>,
+    pub opens_on: OpensOn,
+    /// The page that was open last, while that is the one to open on.
+    pub last_page: Option<View>,
 }
 
 impl Default for Own {
@@ -114,6 +137,10 @@ impl Default for Own {
             album_sort_back: false,
             artist_sort: ArtistSort::default(),
             artist_sort_back: false,
+            keeps_window: false,
+            window: None,
+            opens_on: OpensOn::Home,
+            last_page: None,
         }
     }
 }
@@ -134,6 +161,12 @@ pub const VISUAL_SIZE: RangeInclusive<u32> = 50..=100;
 impl Own {
     pub fn load(files: &mut Files) -> Self {
         file().map(|file| Self::load_from(&file, files)).unwrap_or_default()
+    }
+
+    /// Only to look, before the window is there. What is wrong with the file is
+    /// said and mended by `load`.
+    pub fn at_start() -> Self {
+        file().and_then(|file| Ok(std::fs::read(file)?)).map(|bytes| read(&bytes).0).unwrap_or_default()
     }
 
     pub fn save(&self) -> Result<()> {
@@ -263,7 +296,7 @@ fn read(bytes: &[u8]) -> (Own, bool) {
 mod tests {
     use std::path::Path;
 
-    use super::{Own, Playback, TapPlays, read};
+    use super::{OpensOn, Own, Playback, TapPlays, View, WindowPlace, read};
     use crate::equal::Curve;
     use crate::kept::{Files, Folder, MORE_SETTINGS};
     use crate::sorting::{AlbumSort, ArtistSort, TrackSort};
@@ -378,6 +411,27 @@ mod tests {
         let (own, left_out) = read(br#"{"track_sort": "mood", "album_sort": "title", "track_sort_back": true}"#);
         assert!(left_out && own.track_sort_back);
         assert_eq!(sorts(&own), (TrackSort::Title, AlbumSort::Title, ArtistSort::Name));
+    }
+
+    #[test]
+    fn the_window_opens_as_before_until_something_is_chosen() {
+        let (own, left_out) = read(br#"{"goes_on": true}"#);
+        assert!(!left_out && !own.keeps_window);
+        assert_eq!((own.window, own.opens_on, own.last_page.clone()), (None, OpensOn::Home, None));
+        let chosen = Own {
+            keeps_window: true,
+            window: Some(WindowPlace { x: -1900., y: 30.5, width: 1300., height: 900., maximised: true }),
+            opens_on: OpensOn::Last,
+            last_page: Some(View::Album { artist: "Mira".into(), title: "Tide".into() }),
+            ..own
+        };
+        let text = serde_json::to_string(&chosen).unwrap();
+        assert!(text.contains(r#""opens_on":"last""#), "{text}");
+        assert_eq!(read(text.as_bytes()), (chosen, false));
+        // What nobody knows costs itself alone.
+        let (own, left_out) = read(br#"{"opens_on": "radio", "window": {"x": null}, "last_page": "Radio", "keeps_window": true}"#);
+        assert!(left_out);
+        assert_eq!(own, Own { keeps_window: true, ..Own::default() });
     }
 
     #[test]

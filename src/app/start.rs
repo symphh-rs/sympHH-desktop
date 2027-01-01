@@ -1,5 +1,6 @@
 //! How the app begins where it was left: songs asked for with Play next are
-//! next again, and the music goes on by itself if that is wanted.
+//! next again, the music goes on by itself if that is wanted, and the window
+//! is where it was, on the page one wants.
 
 use std::borrow::Borrow;
 use std::fs::File;
@@ -8,6 +9,8 @@ use std::path::Path;
 use serde::{Deserialize, Serialize};
 
 use super::*;
+use crate::own::OpensOn;
+use crate::window_place::{Stands, WindowPlace};
 
 /// How many songs behind the playing one were asked for with Play next. The
 /// engine's session has no place for it, so it has a file of its own.
@@ -90,7 +93,135 @@ fn starts(untouched: bool, status: Option<&Status>, is_there: bool) -> Starts {
     }
 }
 
+/// The page to open with. None is Home, and a page opened last that is not known.
+fn first_page(own: &Own) -> Option<View> {
+    match own.opens_on {
+        OpensOn::Home => None,
+        OpensOn::Tracks => Some(View::Tracks),
+        OpensOn::Albums => Some(View::Albums),
+        OpensOn::Artists => Some(View::Artists),
+        OpensOn::Playlists => Some(View::Playlists),
+        OpensOn::Liked => Some(View::Liked),
+        OpensOn::Last => own.last_page.clone(),
+    }
+}
+
+/// Whether the page is one of something that comes with the library.
+fn needs_library(page: &View) -> bool {
+    matches!(page, View::Album { .. } | View::Artist(_) | View::ServerPlaylist { .. })
+}
+
+/// Whether what the page shows is still there.
+fn is_there(page: &View, playlists: &[Playlist], servers: &HashMap<String, ServerPlaylists>, library: &Library) -> bool {
+    match page {
+        View::Playlist(id) => playlists.iter().any(|list| list.id == *id),
+        View::ServerPlaylist { source, id } => servers.get(source).is_some_and(|kept| kept.lists.iter().any(|list| list.id == *id)),
+        View::Album { artist, title } => library.albums.iter().any(|album| album.artist == *artist && album.title == *title),
+        View::Artist(name) => library.artists.iter().any(|artist| artist.name == *name),
+        _ => true,
+    }
+}
+
+/// The page to come back to, if this one is. The player and the settings are
+/// opened over the others.
+fn to_come_back_to(page: &View) -> Option<&View> {
+    (!matches!(page, View::Player | View::Settings)).then_some(page)
+}
+
 impl Shell {
+    fn has_page(&self, page: &View) -> bool {
+        is_there(page, &self.collections.playlists, &self.server_playlists, &self.library)
+    }
+
+    /// Open the page that is wanted first. One that is gone leaves Home.
+    pub(super) fn open_first_page(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(page) = first_page(&self.own) else { return };
+        if needs_library(&page) {
+            self.to_open = Some(page);
+        } else if self.has_page(&page) {
+            self.show(Place::top_of(page), window, cx);
+        }
+    }
+
+    /// The same for one that had to wait for the library from before, unless
+    /// the user has gone somewhere meanwhile.
+    pub(super) fn open_page_waiting(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(page) = self.to_open.take() else { return };
+        if self.view == View::Home && !self.place(cx).searching() && self.has_page(&page) {
+            self.show(Place::top_of(page), window, cx);
+        }
+    }
+
+    /// Look how the window stands and which page is open, and remember what
+    /// of it is wanted.
+    pub(super) fn remember_window(&mut self, window: &Window) {
+        let stands = Stands::now(window.window_bounds(), window.is_fullscreen());
+        let moved = self.follower.look(stands, self.own.window);
+        self.remember(moved);
+    }
+
+    /// The window is closing.
+    pub(super) fn remember_at_end(&mut self) {
+        let moved = self.follower.found(self.own.window);
+        self.remember(moved);
+    }
+
+    fn remember(&mut self, moved: Option<WindowPlace>) {
+        let moved = moved.filter(|_| self.own.keeps_window);
+        // A page that is still to be opened is the last one until then.
+        let wanted = self.own.opens_on == OpensOn::Last && self.to_open.is_none();
+        let page = to_come_back_to(&self.view).filter(|page| wanted && self.own.last_page.as_ref() != Some(page)).cloned();
+        if moved.is_none() && page.is_none() {
+            return;
+        }
+        self.own.window = moved.or(self.own.window);
+        self.own.last_page = page.or(self.own.last_page.take());
+        self.save_own();
+    }
+
+    pub(super) fn window_settings(&self, p: Palette, cx: &mut Context<Self>) -> SettingsCard {
+        const PAGES: [(OpensOn, &str); 7] = [
+            (OpensOn::Home, "Home"),
+            (OpensOn::Tracks, "Tracks"),
+            (OpensOn::Albums, "Albums"),
+            (OpensOn::Artists, "Artists"),
+            (OpensOn::Playlists, "Playlists"),
+            (OpensOn::Liked, "Liked"),
+            (OpensOn::Last, "Last open"),
+        ];
+        SettingsCard::new("Appearance", "Window")
+            .child(
+                setting_row(
+                    "Open where it was",
+                    "The window has its last size and place again. Under Wayland only the size, as the desktop chooses the place there.",
+                    Switch::new("keeps-window").checked(self.own.keeps_window).on_click(cx.listener(|this, on: &bool, _, cx| {
+                        this.own.keeps_window = *on;
+                        // Where it is now counts, and no place from some time ago.
+                        this.own.window = None;
+                        this.follower.begin();
+                        this.save_own();
+                        cx.notify();
+                    })),
+                    p,
+                )
+                .also("remember position maximised restore"),
+            )
+            .child(
+                setting_row(
+                    "Open on",
+                    "The page shown first.",
+                    choices("opens-on", &PAGES, self.own.opens_on, true, cx.listener(|this, page: &OpensOn, _, cx| {
+                        this.own.opens_on = *page;
+                        this.own.last_page = None;
+                        this.save_own();
+                        cx.notify();
+                    })),
+                    p,
+                )
+                .also("start page liked songs remember"),
+            )
+    }
+
     /// The songs asked for, from a queue as it was saved.
     pub(super) fn restore_asked(&mut self, queue: &[Track], position: usize) {
         let Ok(folder) = config::config_dir() else { return };
@@ -141,7 +272,10 @@ impl Shell {
 
 #[cfg(test)]
 mod tests {
-    use super::{Asked, Locator, Starts, Status, Track, only_copy, place_left, starts};
+    use super::{
+        Asked, HashMap, Library, Locator, OpensOn, Own, Playlist, PlaylistInfo, ServerPlaylists, Starts, Status, Track, View, first_page,
+        is_there, needs_library, only_copy, place_left, starts, to_come_back_to,
+    };
     use crate::kept::Folder;
 
     fn songs(names: &str) -> Vec<Track> {
@@ -214,5 +348,38 @@ mod tests {
         assert_eq!(starts(true, None, true), Starts::No, "its source is switched off");
         assert_eq!(starts(false, Some(&Status::Syncing), false), Starts::No, "something else was played");
         assert_eq!(starts(false, Some(&Status::Ready), true), Starts::No);
+    }
+
+    #[test]
+    fn the_app_opens_on_the_page_that_was_chosen() {
+        let page = |opens_on, last_page| first_page(&Own { opens_on, last_page, ..Own::default() });
+        let last = Some(View::Playlist("mine".into()));
+        assert_eq!(first_page(&Own::default()), None, "Home");
+        assert_eq!(page(OpensOn::Albums, last.clone()), Some(View::Albums));
+        assert_eq!(page(OpensOn::Liked, None), Some(View::Liked));
+        assert_eq!(page(OpensOn::Last, last.clone()), last);
+        assert_eq!(page(OpensOn::Last, None), None);
+        assert_eq!(to_come_back_to(&View::Sources), Some(&View::Sources));
+        assert_eq!([View::Player, View::Settings].iter().find_map(to_come_back_to), None);
+    }
+
+    #[test]
+    fn a_page_of_something_that_is_gone_is_not_opened() {
+        let mine = [Playlist { id: "mine".into(), name: "Mine".into(), tracks: Vec::new() }];
+        let info = PlaylistInfo { id: "p1".into(), name: "Mix".into(), songs: 1, smart: false };
+        let servers = HashMap::from([("home".to_string(), ServerPlaylists { lists: vec![info], ..ServerPlaylists::default() })]);
+        let mut song = songs("a").remove(0);
+        (song.album, song.album_artist) = ("Tide".into(), "Mira".into());
+        let library = Library::build(vec![song]);
+        let there = |page: View| is_there(&page, &mine, &servers, &library);
+        assert!(there(View::Playlist("mine".into())) && !there(View::Playlist("gone".into())));
+        let server = |source: &str, id: &str| View::ServerPlaylist { source: source.into(), id: id.into() };
+        assert!(there(server("home", "p1")) && !there(server("home", "p2")) && !there(server("gone", "p1")));
+        let album = |title: &str| View::Album { artist: "Mira".into(), title: title.into() };
+        assert!(there(album("Tide")) && !there(album("Ebb")));
+        assert!(there(View::Artist("Mira".into())) && !there(View::Artist("Oak".into())));
+        assert!(there(View::Tracks) && there(View::Liked));
+        // One's own playlists are known at once, and the rest is waited for.
+        assert!(!needs_library(&View::Playlist("mine".into())) && needs_library(&album("Tide")) && needs_library(&server("home", "p1")));
     }
 }

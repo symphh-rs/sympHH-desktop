@@ -155,12 +155,12 @@ impl ServerPlaylists {
 impl Shell {
     /// Show what these sources had when they were last read, until they have
     /// been read again.
-    pub(super) fn take_from_shelves(&mut self, sources: Vec<SourceConfig>, cx: &mut Context<Self>) {
+    pub(super) fn take_from_shelves(&mut self, sources: Vec<SourceConfig>, window: &mut Window, cx: &mut Context<Self>) {
         let Some(folder) = folder() else { return };
         let loading = cx.background_executor().spawn(async move { load(&folder, sources) });
-        cx.spawn(async move |this, cx| {
+        cx.spawn_in(window, async move |this, cx| {
             let loaded = loading.await;
-            this.update(cx, |this, cx| {
+            this.update_in(cx, |this, window, cx| {
                 let mut new = false;
                 for (source, shelf) in loaded {
                     // It may have been changed meanwhile.
@@ -178,6 +178,7 @@ impl Shell {
                     // Covers are looked for online once the servers were asked.
                     this.cover_epoch += 1;
                 }
+                this.open_page_waiting(window, cx);
             })
             .ok();
         })

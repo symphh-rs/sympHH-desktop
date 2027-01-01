@@ -20,6 +20,7 @@ mod scroll;
 mod settings_search;
 mod sorting;
 mod update;
+mod window_place;
 
 // The engine is a crate of its own. Brought in here, its modules keep the
 // `crate::` paths the rest of the program names them by.
@@ -108,9 +109,11 @@ fn main() {
             let settings = config::load_settings();
             material::set_source(settings.palette, settings.color_style, settings.theme, None, cx);
 
+            let (bounds, display) = window_bounds(cx);
             let options = WindowOptions {
-                window_bounds: Some(WindowBounds::centered(None, window_size(), cx)),
-                window_min_size: Some(size(px(960.), px(600.))),
+                window_bounds: Some(bounds),
+                display_id: display,
+                window_min_size: Some(window_place::LEAST),
                 app_id: Some("symphh".into()),
                 titlebar: Some(TitlebarOptions {
                     title: Some("sympHH".into()),
@@ -144,16 +147,34 @@ fn say_interface_scale(scale: Option<f32>) {
     }
 }
 
-/// The size the window opens at. Development builds can set another with
-/// `SYMPHH_WINDOW=1920x1080`, for taking screenshots.
-fn window_size() -> Size<Pixels> {
-    #[cfg(debug_assertions)]
-    if let Some((w, h)) = std::env::var("SYMPHH_WINDOW").ok().as_deref().and_then(|v| v.split_once('x')) {
-        if let (Ok(w), Ok(h)) = (w.parse::<f32>(), h.parse::<f32>()) {
-            return size(px(w), px(h));
-        }
-    }
-    size(px(1200.), px(800.))
+/// A size for development builds, for taking screenshots:
+/// `SYMPHH_WINDOW=1920x1080`.
+fn size_asked() -> Option<Size<Pixels>> {
+    let asked = std::env::var("SYMPHH_WINDOW").ok().filter(|_| cfg!(debug_assertions))?;
+    let (width, height) = asked.split_once('x')?;
+    Some(size(px(width.parse().ok()?), px(height.parse().ok()?)))
+}
+
+/// Where the window opens, and on which screen: where it was, if that is
+/// remembered, and else in the middle.
+fn window_bounds(cx: &App) -> (WindowBounds, Option<DisplayId>) {
+    let asked = size_asked();
+    let own = own::Own::at_start();
+    let Some(place) = own.window.filter(|_| own.keeps_window && asked.is_none()) else {
+        return (WindowBounds::centered(None, asked.unwrap_or(window_place::USUAL), cx), None);
+    };
+    let displays = cx.displays();
+    let screens: Vec<_> = displays.iter().map(|display| display.visible_bounds()).collect();
+    // Wayland does not say which one is the main one. The place does not count
+    // there, and the largest lets the window be as large as it was.
+    let main = cx.primary_display().map(|main| main.id());
+    let main = displays.iter().position(|display| Some(display.id()) == main).unwrap_or_else(|| {
+        let area = |n: &usize| f32::from(screens[*n].size.width) * f32::from(screens[*n].size.height);
+        (0..screens.len()).max_by(|a, b| area(a).total_cmp(&area(b))).unwrap_or(0)
+    });
+    let (bounds, screen) = place.opens_at(&screens, main);
+    let bounds = if place.maximised { WindowBounds::Maximized(bounds) } else { WindowBounds::Windowed(bounds) };
+    (bounds, screen.map(|n| displays[n].id()))
 }
 
 #[cfg(test)]

@@ -44,6 +44,7 @@ use gpui_kit::component::{
 };
 use gpui_kit::prelude::*;
 use gpui_kit::*;
+use serde::{Deserialize, Serialize};
 
 use crate::audio_info;
 use crate::backdrop::{self, Mood};
@@ -70,6 +71,7 @@ use crate::settings_search::Words;
 use crate::sorting::{self, ALBUM_SORTS, ARTIST_SORTS, ArtistSort, TRACK_SORTS, TrackSort};
 use crate::sources::subsonic::{PlaylistInfo, ServerLibrary};
 use crate::sources::{self, Conversion, Fetched, ServerKind, Song, Waiting};
+use crate::window_place::Follower;
 use crate::words::plural;
 
 use self::playlists::{Asking, Deleted};
@@ -361,8 +363,8 @@ fn menu_item(shell: &WeakEntity<Shell>, label: impl Into<SharedString>, action: 
     })
 }
 
-#[derive(Clone, Debug, PartialEq)]
-enum View {
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub enum View {
     Home,
     Albums,
     Artists,
@@ -1368,6 +1370,9 @@ pub struct Shell {
     saved_asked: Option<start::Asked>,
     /// The music is to start by itself, once the library is read.
     starts_itself: bool,
+    /// The page to open with, while the library it is a part of is not there yet.
+    to_open: Option<View>,
+    follower: Follower,
     /// Tells another copy of the app that this one is running.
     running: Option<std::fs::File>,
     /// Tells when the sound goes to another output.
@@ -1653,6 +1658,8 @@ impl Shell {
             queue_scroll: UniformListScrollHandle::new(),
             saved_asked: None,
             starts_itself: false,
+            to_open: None,
+            follower: Follower::default(),
             running: None,
             gone: player.is_none().then(output::Gone::at_start),
             steps: Default::default(),
@@ -1748,7 +1755,8 @@ impl Shell {
         this.notice = this.files.said();
         this.plan_start();
         let sources: Vec<SourceConfig> = this.enabled_sources().cloned().collect();
-        this.take_from_shelves(sources.clone(), cx);
+        this.open_first_page(window, cx);
+        this.take_from_shelves(sources.clone(), window, cx);
         for source in sources {
             this.sync(source, cx);
         }
@@ -1768,6 +1776,7 @@ impl Shell {
         // a song that nobody plays.
         cx.on_release(|this, _| {
             this.track_over();
+            this.remember_at_end();
             this.reporter.finish(LAST_WORD);
         })
         .detach();
@@ -1956,7 +1965,7 @@ impl Shell {
                 self.fetch_playlists(source.clone(), cx);
                 self.fetch_covers(source, cx);
             } else {
-                self.take_from_shelves(vec![source.clone()], cx);
+                self.take_from_shelves(vec![source.clone()], window, cx);
                 if !self.is_syncing(id) {
                     self.sync(source, cx);
                 }
@@ -5997,7 +6006,8 @@ impl Shell {
         cx.notify();
     }
 
-    fn tick(&mut self, _: &mut Window, cx: &mut Context<Self>) {
+    fn tick(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.remember_window(window);
         self.save_session_if_changed(cx);
         self.forget_taken(cx);
         self.try_sources_again(cx);
@@ -8989,7 +8999,7 @@ impl Shell {
     /// The settings of one of `SETTINGS_TABS`. About has none.
     fn settings_cards(&self, tab: &'static str, p: Palette, cx: &mut Context<Self>) -> Vec<SettingsCard> {
         match tab {
-            "Appearance" => vec![self.appearance_settings(p, cx)],
+            "Appearance" => vec![self.appearance_settings(p, cx), self.window_settings(p, cx)],
             "Home" => vec![self.home_settings(p, cx)],
             "Playback" => self.playback_settings(p, cx),
             "Equaliser" => self.equaliser_settings(p, cx),

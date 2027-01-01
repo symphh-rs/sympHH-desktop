@@ -126,6 +126,8 @@ is untested and there is no macOS build yet.
   light, dark and true-black themes.
 - **Desktop integration** on Linux through MPRIS: media keys, shell widgets
   and `playerctl`.
+- **Opens as you left it,** if you like: the window at its last size and place,
+  and on the page you choose or the one that was open last.
 - **Keyboard shortcuts** for everything common. Press Ctrl+/ in the app to
   list them.
 - **Search in Settings.** Type part of a setting's name, its description or one
