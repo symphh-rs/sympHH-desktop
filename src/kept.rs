@@ -2,18 +2,19 @@
 //! and that nothing is saved over it.
 
 use std::fmt::Display;
-use std::io::ErrorKind;
 use std::path::Path;
 
 use anyhow::{Context as _, Result};
 
-use crate::config::{self, Broken};
+use crate::config::{self, Broken, Unread};
 
 /// What is in each of them, as a notice says it.
 pub const SETTINGS: &str = "Your settings";
 pub const MORE_SETTINGS: &str = "Some of your settings";
 pub const PLAYLISTS: &str = "Your playlists";
 pub const SOURCES: &str = "Your sources";
+pub const QUEUE: &str = "Your queue";
+pub const PLAYS: &str = "Your play history";
 
 /// How reading them went.
 #[derive(Default)]
@@ -37,12 +38,20 @@ impl Files {
         })
     }
 
-    /// The engine reads its settings by itself, and tells nobody when it could not.
-    pub fn look_at(&mut self, what: &'static str, file: &Path) {
-        if let Err(err) = std::fs::read(file)
-            && err.kind() != ErrorKind::NotFound
-        {
-            self.leave_alone(what, format!("reading {}: {err}", file.display()));
+    /// The settings, the queue and the play history, where the engine could
+    /// not read them. It sets damaged ones aside by itself.
+    pub fn unread(&mut self, files: Vec<Unread>) {
+        for Unread { path, partly, kept } in files {
+            let what = match path.file_name().and_then(|name| name.to_str()) {
+                Some("session.json") => QUEUE,
+                Some("history.json") => PLAYS,
+                _ => SETTINGS,
+            };
+            match kept {
+                Ok(kept) => self.set_aside(if partly { MORE_SETTINGS } else { what }, &kept),
+                // Then none of it is saved, whatever could be read.
+                Err(why) => self.leave_alone(what, why),
+            }
         }
     }
 
@@ -52,7 +61,8 @@ impl Files {
 
     pub fn leave_alone(&mut self, what: &'static str, why: impl Display) {
         self.left_alone.push(what);
-        self.note(format!("{what} could not be read, so changes to them are not saved this time: {why}"));
+        let them = if matches!(what, QUEUE | PLAYS) { "it" } else { "them" };
+        self.note(format!("{what} could not be read, so changes to {them} are not saved this time: {why}"));
     }
 
     pub fn note(&mut self, text: String) {
@@ -152,17 +162,40 @@ mod tests {
     }
 
     #[test]
-    fn files_that_are_well_or_not_there_are_not_spoken_of() {
-        let folder = Folder::new("well");
-        let file = folder.0.join("settings.json");
+    fn files_that_are_well_are_not_spoken_of() {
         let mut files = Files::default();
-        files.look_at(SETTINGS, &file);
-        std::fs::write(&file, "{}").unwrap();
-        files.look_at(SETTINGS, &file);
+        files.unread(Vec::new());
         assert_eq!(files.take(SOURCES, Ok(vec![1, 2])), [1, 2]);
-        assert_eq!((files.said(), files.leaves(SETTINGS)), (None, false));
-        // A folder in its place is there and cannot be read.
-        files.look_at(SETTINGS, &folder.0);
-        assert!(files.leaves(SETTINGS));
+        assert_eq!((files.said(), files.leaves(SOURCES), files.leaves(SETTINGS)), (None, false, false));
+    }
+
+    #[test]
+    fn what_the_engine_could_not_read_is_told_by_what_is_in_it() {
+        let unread = |name: &str, partly, kept: std::result::Result<&str, &str>| Unread {
+            path: Path::new("/cfg").join(name),
+            partly,
+            kept: kept.map(|name| Path::new("/cfg").join(name)).map_err(String::from),
+        };
+        let mut files = Files::default();
+        files.unread(vec![
+            unread("settings.json", true, Ok("settings.json.broken")),
+            unread("session.json", false, Ok("session.json.broken-2")),
+            unread("history.json", false, Err("reading /cfg/history.json: Permission denied")),
+        ]);
+        let said = files.said().unwrap();
+        let wanted = [
+            "Some of your settings could not be read. The file is kept as /cfg/settings.json.broken.",
+            "Your queue could not be read. The file is kept as /cfg/session.json.broken-2.",
+            "Your play history could not be read, so changes to it are not saved this time: \
+             reading /cfg/history.json: Permission denied",
+        ];
+        assert_eq!(said.lines().collect::<Vec<_>>(), wanted);
+        let left = [SETTINGS, MORE_SETTINGS, QUEUE, PLAYS].map(|what| files.leaves(what));
+        assert_eq!(left, [false, false, false, true], "what was set aside is saved anew");
+
+        // No copy of it could be made, so the file stays as it is.
+        files.unread(vec![unread("settings.json", true, Err("Permission denied"))]);
+        assert!(files.leaves(SETTINGS) && !files.leaves(MORE_SETTINGS));
+        assert!(files.said().unwrap().starts_with("Your settings could not be read, so changes to them are not saved"));
     }
 }

@@ -1367,9 +1367,6 @@ impl Shell {
             .collect();
         let preamp_slider = equaliser::Equaliser::preamp_slider(playback.effects.preamp, cx);
         let mut files = Files::default();
-        if let Ok(config) = config::config_dir() {
-            files.look_at(kept::SETTINGS, &config.join("settings.json"));
-        }
         let own = Own::load(&mut files);
         let every_lyric_slider = cx.new(|_| {
             SliderState::new().min(-own::DELAY_MOST).max(own::DELAY_MOST).step(0.1).default_value(own.lyrics_delay)
@@ -1492,7 +1489,7 @@ impl Shell {
             results: Vec::new(),
             form,
             confirm_remove: None,
-            notice: files.said(),
+            notice: None,
             settings,
             collections,
             history: config::load_history(),
@@ -1686,6 +1683,9 @@ impl Shell {
         this.watch_visual(cx);
         this.watch_equaliser(window, cx);
         this.restore_session(window, cx);
+        // By now all of them have been asked for.
+        this.files.unread(config::unread_files());
+        this.notice = this.files.said();
         this.plan_start();
         for source in this.enabled_sources().cloned().collect::<Vec<_>>() {
             this.sync(source, cx);
@@ -3897,6 +3897,9 @@ impl Shell {
         let Some(listening) = &self.listening else { return };
         let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default();
         self.history.record(&listening.track, now.as_secs() as i64);
+        if self.files.leaves(kept::PLAYS) {
+            return;
+        }
         if let Err(err) = config::save_history(&self.history) {
             log::warn!("the record of what was played was not saved: {err:#}");
         }
@@ -4523,7 +4526,8 @@ impl Shell {
     fn save_session_if_changed(&mut self, cx: &App) {
         let mark = self.session_mark(cx);
         // With the sources unread the queue has lost its songs, for this time.
-        if mark == self.saved || self.files.leaves(kept::SOURCES) {
+        let unread = self.files.leaves(kept::SOURCES) || self.files.leaves(kept::QUEUE);
+        if mark == self.saved || unread {
             return;
         }
         self.saved = mark;
