@@ -4495,13 +4495,11 @@ impl Shell {
         let session = config::load_session();
         // Tracks from sources that were removed or switched off since can't be played.
         self.restore_asked(&session.queue, session.position);
-        let current = session.queue.get(session.position).map(|t| (t.source_id.clone(), t.locator.clone()));
+        let found = start::place_left(&session.queue, session.position, |track| self.is_enabled(&track.source_id));
         self.queue = session.queue.into_iter().filter(|t| self.is_enabled(&t.source_id)).collect();
         for track in &mut self.queue {
             track.cover = track.cover.take().filter(|path| path.exists());
         }
-        let found = current
-            .and_then(|(source, locator)| self.queue.iter().position(|t| t.source_id == source && t.locator == locator));
         self.position = found.unwrap_or(0);
         if found.is_none() {
             self.asked = 0;

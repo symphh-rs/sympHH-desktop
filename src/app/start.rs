@@ -48,6 +48,12 @@ impl Asked {
     }
 }
 
+/// Where the song at `position` is once only those that `stays` leaves are in
+/// the queue. None if it went itself.
+pub(super) fn place_left(queue: &[Track], position: usize, stays: impl Fn(&Track) -> bool) -> Option<usize> {
+    stays(queue.get(position)?).then(|| queue[..position].iter().filter(|track| stays(track)).count())
+}
+
 /// Mark this copy of the app as running, for as long as the file is held open.
 /// `None` when another one is. Where that cannot be told, this is the only one.
 fn only_copy(folder: &Path) -> Option<Option<File>> {
@@ -129,7 +135,7 @@ impl Shell {
 
 #[cfg(test)]
 mod tests {
-    use super::{Asked, Locator, Starts, Status, Track, only_copy, starts};
+    use super::{Asked, Locator, Starts, Status, Track, only_copy, place_left, starts};
     use crate::kept::Folder;
 
     fn songs(names: &str) -> Vec<Track> {
@@ -163,6 +169,20 @@ mod tests {
         Asked::save(None, &folder.0).unwrap();
         Asked::save(None, &folder.0).unwrap();
         assert_eq!(Asked::load(&folder.0), None);
+    }
+
+    #[test]
+    fn a_song_that_is_in_the_queue_twice_is_found_where_it_was() {
+        let queue = songs("abacd");
+        assert_eq!(place_left(&queue, 2, |_| true), Some(2), "what was asked for follows that one");
+        let without = |gone: usize| {
+            let gone = queue[gone].key();
+            move |track: &Track| track.key() != gone
+        };
+        assert_eq!(place_left(&queue, 3, without(0)), Some(1));
+        assert_eq!(place_left(&queue, 2, without(0)), None, "its source was switched off");
+        assert_eq!(place_left(&queue, 5, |_| true), None);
+        assert_eq!(place_left(&[], 0, |_| true), None);
     }
 
     #[test]
