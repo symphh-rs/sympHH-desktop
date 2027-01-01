@@ -46,6 +46,12 @@ pub enum News {
 }
 
 impl Kind {
+    /// Whether the music is to pause when it goes, for it not to come out of
+    /// the speakers.
+    pub fn may_be_headphones(self) -> bool {
+        self != Self::Speakers
+    }
+
     fn of_name(name: &str) -> Self {
         let name = name.to_lowercase();
         let has = |words: &[&str]| words.iter().any(|word| name.contains(word));
@@ -81,7 +87,7 @@ impl Watch {
     pub fn look(&mut self, place: Place, is_there: impl Fn(&str) -> bool) -> Option<Heard> {
         let was = self.now.replace(place.clone());
         let gone = was.as_ref().is_some_and(|was| !is_there(&was.key));
-        let unplugged = gone && !self.gone && was.as_ref().is_some_and(|was| was.kind != Kind::Speakers);
+        let unplugged = gone && !self.gone && was.as_ref().is_some_and(|was| was.kind.may_be_headphones());
         let moved = was.as_ref() != Some(&place);
         self.gone = gone && !moved;
         (moved || unplugged).then_some(Heard { now: place, unplugged })

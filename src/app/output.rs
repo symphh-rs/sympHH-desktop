@@ -9,7 +9,7 @@
 use std::time::Instant;
 
 use super::*;
-use crate::outputs::Kind;
+use crate::outputs::Place;
 
 const NO_OUTPUT: &str = "No sound output. Waiting for one.";
 
@@ -79,20 +79,36 @@ pub(super) struct Steps {
     at: Duration,
     /// How many looks in a row found it where it was.
     still: u32,
+    /// How many more have to find it getting on before the output is trusted
+    /// again: the sound system hung up.
+    doubts: u32,
 }
 
 impl Steps {
     /// Two seconds. A disk that has to wake up takes about as long.
     const STUCK: u32 = 20;
+    /// Too long for an output that still reads, if not for a slow disk.
+    const LATE: u32 = 3;
+    /// A second. The output may go a moment later than the sound system.
+    const DOUBTS: u32 = 10;
 
     /// `at` is where the song is, if it has to get on.
     fn look(&mut self, at: Option<Duration>) {
         self.still = if at == Some(self.at) { self.still + 1 } else { 0 };
+        self.doubts = self.doubts.saturating_sub(u32::from(at.is_some() && self.still == 0));
         self.at = at.unwrap_or_default();
     }
 
     fn are_stuck(&self) -> bool {
         self.still >= Self::STUCK
+    }
+
+    fn are_doubtful(&self) -> bool {
+        self.still >= Self::LATE || self.doubts > 0
+    }
+
+    fn doubt(&mut self) {
+        self.doubts = Self::DOUBTS;
     }
 
     /// It is known from elsewhere that nothing gets on.
@@ -128,6 +144,18 @@ impl Scene {
     }
 }
 
+/// Whether the music stops with the output at this `place`, as when headphones
+/// come out: the speakers are not to take over from what may be some.
+fn stops_with(place: Option<&Place>, unplug_pauses: bool) -> bool {
+    unplug_pauses && place.is_some_and(|place| place.kind.may_be_headphones())
+}
+
+/// Whether the song is over that was on, with so many `loaded` in the player.
+/// One that was `lined_up` behind it has then joined on.
+fn is_over(loaded: usize, lined_up: bool) -> bool {
+    loaded <= usize::from(lined_up)
+}
+
 /// Open an output, for the player that lost its own or for a first one. It can
 /// take its time, so this is not for where the window is drawn. `by_system`:
 /// there was a sound system before. It is waited for, as the cards themselves
@@ -138,7 +166,8 @@ fn open(player: Option<Player>, by_system: bool) -> (Option<Player>, anyhow::Res
     }
     match player {
         Some(player) => {
-            let opened = player.reopen_output().and_then(|()| match is_read(&player, Duration::from_secs(1)) {
+            // Headphones without a wire take a second or two to begin.
+            let opened = player.reopen_output().and_then(|()| match is_read(&player, Duration::from_secs(4)) {
                 true => Ok(()),
                 false => Err(anyhow::anyhow!("the output was opened and does not play")),
             });
@@ -182,9 +211,7 @@ impl Shell {
     /// the sound system itself tells of those, see `output_heard`: there an
     /// output only goes when that is started again, with the headphones in.
     fn stops_with_output(&self) -> bool {
-        let place = self.equaliser.place.as_ref().filter(|_| !cfg!(target_os = "linux"));
-        let ears = place.is_some_and(|place| place.kind == Kind::Headphones);
-        ears && self.own.unplug_pauses
+        !cfg!(target_os = "linux") && stops_with(self.equaliser.place.as_ref(), self.own.unplug_pauses)
     }
 
     /// Whether the output that is open has stopped for good.
@@ -192,21 +219,32 @@ impl Shell {
         self.steps.are_stuck() || self.player.as_ref().is_some_and(Player::output_lost)
     }
 
-    /// Before a song is put on in place of one that was stopped: the player
-    /// waits for the output to let go of that one. An output that has stopped
-    /// unnoticed, in a pause, never does.
+    /// Whether the output has stopped, or nobody knows yet that it has not.
+    /// Nothing that waits for it is to be done then.
+    pub(super) fn may_have_stopped(&self) -> bool {
+        self.steps.are_doubtful() || self.has_stopped()
+    }
+
+    /// Before a song is put on in place of another: the player waits for the
+    /// output to let go of that one. An output that has stopped unnoticed, in a
+    /// pause, never does.
     pub(super) fn look_if_read(&mut self) {
-        if let Some(player) = self.player.as_ref().filter(|_| !self.has_stopped())
-            && !is_read(player, Duration::from_millis(500))
-        {
-            self.steps.stop();
+        if let Some(player) = self.player.as_ref().filter(|_| !self.has_stopped()) {
+            // It may still play: it was to fade into one that had to be
+            // fetched after all.
+            player.stop();
+            if !is_read(player, Duration::from_millis(500)) {
+                self.steps.stop();
+            }
         }
     }
 
     /// The sound system hung up. While the music plays it shows whether that
     /// was the one it plays through.
     pub(super) fn sound_system_went(&mut self, cx: &mut Context<Self>) {
-        if !self.playing && self.gone.is_none() {
+        if self.playing {
+            self.steps.doubt();
+        } else if self.gone.is_none() {
             self.steps.stop();
             self.is_silenced(cx);
         }
@@ -230,14 +268,23 @@ impl Shell {
         self.gone.is_some()
     }
 
+    /// The same before a seek, or a pause that one may follow. Somebody who
+    /// hears nothing does just that, and not two seconds later.
+    pub(super) fn is_cut_off(&mut self, cx: &mut Context<Self>) -> bool {
+        if self.may_have_stopped() {
+            self.steps.stop();
+        }
+        self.is_silenced(cx)
+    }
+
     /// Look after the output with every look at the music. False while there is none.
     pub(super) fn tend_output(&mut self, cx: &mut Context<Self>) -> bool {
         let moves = |player: &&Player| !player.waiting() && !player.finished() && !player.broken_off();
         let playing = self.player.as_ref().filter(|_| self.playing && !self.loading && self.gone.is_none());
         self.steps.look(playing.filter(moves).map(Player::position));
-        // A song that has just joined on comes first: the place is its own.
-        let joined = self.playing && self.gapless_queued && self.player.as_ref().is_some_and(|player| player.loaded() <= 1);
-        if (joined && self.gone.is_none()) || !self.is_silenced(cx) {
+        // What follows a song that is over comes first: the place is its own.
+        let over = playing.is_some_and(|player| is_over(player.loaded(), self.gapless_queued));
+        if over || !self.is_silenced(cx) {
             return true;
         }
         if let Some(gone) = self.gone.as_mut().filter(|gone| gone.is_due(Instant::now())) {
@@ -339,7 +386,8 @@ impl Shell {
 
 #[cfg(test)]
 mod tests {
-    use super::{Duration, Gone, Instant, Scene, Steps};
+    use super::{Duration, Gone, Instant, Scene, Steps, is_over, stops_with};
+    use crate::outputs::{Kind, Place};
 
     #[test]
     fn an_output_is_looked_for_less_and_less_often() {
@@ -400,6 +448,47 @@ mod tests {
         assert!(steps.are_stuck());
         steps.look(Some(secs(10.3)));
         assert!(!steps.are_stuck(), "it was only late");
+    }
+
+    #[test]
+    fn a_seek_does_not_wait_for_an_output_that_has_just_stopped() {
+        let at = Some(Duration::from_secs(10));
+        let mut steps = Steps::default();
+        steps.look(at);
+        // An output reads far more often than it is looked at.
+        steps.look(at);
+        assert!(!steps.are_doubtful());
+        steps.look(at);
+        steps.look(at);
+        assert!(steps.are_doubtful() && !steps.are_stuck());
+        steps.look(None);
+        assert!(!steps.are_doubtful(), "paused");
+    }
+
+    #[test]
+    fn an_output_is_doubted_until_it_got_on_without_the_sound_system() {
+        let mut steps = Steps::default();
+        steps.doubt();
+        (1..=9).for_each(|n| steps.look(Some(Duration::from_millis(n * 100))));
+        // A pause shows nothing, however long it is.
+        (0..100).for_each(|_| steps.look(None));
+        assert!(steps.are_doubtful() && !steps.are_stuck());
+        steps.look(Some(Duration::from_secs(1)));
+        assert!(!steps.are_doubtful());
+    }
+
+    #[test]
+    fn the_speakers_do_not_take_over_from_headphones() {
+        let place = |kind| Place { key: "out".into(), name: "out".into(), kind };
+        let stops = [Kind::Headphones, Kind::Speakers, Kind::Other].map(|kind| stops_with(Some(&place(kind)), true));
+        assert_eq!(stops, [true, false, true], "a converter may have headphones on it");
+        assert!(!stops_with(Some(&place(Kind::Headphones)), false) && !stops_with(None, true));
+    }
+
+    #[test]
+    fn a_song_that_ends_as_the_output_goes_is_not_played_again() {
+        assert!(is_over(0, false) && !is_over(1, false));
+        assert!(is_over(1, true) && !is_over(2, true), "the next one has joined on");
     }
 
     #[test]

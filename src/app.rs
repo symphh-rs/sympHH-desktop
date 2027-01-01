@@ -4614,7 +4614,11 @@ impl Shell {
         if self.loading || self.current().is_none() {
             return;
         }
-        if self.set_going(!self.is_going()) {
+        let goes_on = !self.is_going();
+        if self.playing {
+            self.is_cut_off(cx);
+        }
+        if self.set_going(goes_on) {
             cx.notify();
             return;
         }
@@ -5350,14 +5354,17 @@ impl Shell {
     /// Jump forwards or backwards in the playing track.
     fn seek_by(&mut self, delta: f32, cx: &mut Context<Self>) {
         let secs = self.current().map(|t| t.secs).unwrap_or(0);
-        if self.is_silenced(cx) {
-            self.put_at((self.elapsed as f32 + delta).clamp(0., (secs as f32 - 1.).max(0.)) as u32);
+        if secs == 0 {
+            return;
+        }
+        if self.is_cut_off(cx) {
+            self.put_at((self.elapsed as f32 + delta).clamp(0., secs as f32 - 1.) as u32);
             self.publish_media();
             cx.notify();
             return;
         }
         let Some(player) = &self.player else { return };
-        if secs == 0 || self.loading || player.finished() {
+        if self.loading || player.finished() {
             return;
         }
         let target = (player.position().as_secs_f32() + delta).clamp(0., secs as f32 - 1.);
@@ -5741,7 +5748,7 @@ impl Shell {
         let Some(fraction) = self.scrub.take() else { return };
         let secs = self.current().map(|t| t.secs).unwrap_or(0);
         let target = Duration::from_secs_f32(fraction * secs as f32);
-        if self.is_silenced(cx) {
+        if self.is_cut_off(cx) {
             self.put_at(target.as_secs() as u32);
         } else if let (Some(player), true) = (&self.player, secs > 0 && !self.loading) {
             if player.finished() {
