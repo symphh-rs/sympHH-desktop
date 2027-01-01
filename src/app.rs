@@ -1806,7 +1806,12 @@ impl Shell {
         self.queue_rev += 1;
         self.save_session_if_changed(cx);
         let result = crate::update::install_staged().and_then(|exe| match exe {
-            Some(exe) => crate::update::relaunch(&exe),
+            Some(exe) => {
+                // This copy ends here, and the song with it.
+                self.track_over();
+                self.reporter.finish(LAST_WORD);
+                crate::update::relaunch(&exe)
+            }
             None => anyhow::bail!("the downloaded update is no longer there"),
         });
         if let Err(err) = result {
@@ -3864,13 +3869,16 @@ impl Shell {
     /// Tell a Navidrome or Subsonic server where the track stands, once that
     /// is not where it takes it to be: whoever listens along goes by it.
     fn put_right(&mut self) {
-        let (Some(player), Some(listening)) = (&self.player, &self.listening) else { return };
+        let speed = self.speed();
+        let (Some(player), Some(listening)) = (&self.player, &mut self.listening) else { return };
         if self.loading || player.finished() || !matches!(listening.track.locator, Locator::Subsonic(_)) {
             return;
         }
-        let sounding = self.playing && !player.waiting();
-        if listening.astray(player.position(), sounding, self.speed(), std::time::Instant::now()) {
-            self.tell(listening.still(!sounding));
+        let (sounding, place) = (self.playing && !player.waiting(), player.position());
+        if listening.astray(place, sounding, speed, std::time::Instant::now()) {
+            listening.moved_to(place);
+            let still = listening.still(!sounding);
+            self.tell(still);
         }
     }
 
@@ -4407,7 +4415,9 @@ impl Shell {
                 return;
             }
             self.set_sleep(0, cx);
-            if self.playing {
+            if self.company.leads() {
+                self.pause_along(self.settings.playback.fade_on_pause, window, cx);
+            } else if self.playing {
                 self.toggle_play(window, cx);
             }
             cx.notify();
@@ -4563,6 +4573,9 @@ impl Shell {
             use media::{Event, SeekDirection};
             match event {
                 Event::Play if !self.playing => self.toggle_play(window, cx),
+                Event::Pause if self.company.leads() => {
+                    self.pause_along(self.settings.playback.fade_on_pause, window, cx);
+                }
                 Event::Pause if self.playing => self.toggle_play(window, cx),
                 Event::Toggle => self.toggle_play(window, cx),
                 Event::Next => self.next(false, window, cx),
@@ -4598,9 +4611,7 @@ impl Shell {
     /// headphones come out. A song that is about to start does not.
     fn pause_at_once(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.company.leads() {
-            if self.playing || self.loading {
-                self.toggle_along(window, cx);
-            }
+            self.pause_along(false, window, cx);
         } else if self.loading {
             self.stop();
             self.publish_media();

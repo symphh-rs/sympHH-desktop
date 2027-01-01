@@ -20,6 +20,9 @@ const WHILE_PAUSED: Duration = Duration::from_secs(5);
 /// A server that cannot say, or that did not answer twice in a row.
 const CANNOT_SAY: Duration = Duration::from_secs(5 * 60);
 const OUT_OF_REACH: Duration = Duration::from_secs(60);
+/// Somebody this few seconds from one's own place in the same song listens
+/// along: a pause or a skip of one's own takes them a moment.
+const WITH_ME: f32 = 2.5;
 
 #[derive(Default)]
 pub(super) struct Company {
@@ -42,6 +45,8 @@ struct Asking {
     cannot_say: bool,
     /// How many times in a row there was no answer.
     failed: u32,
+    /// Somebody on it has just been joined: ask again as soon as may be.
+    at_once: bool,
 }
 
 /// Somebody who is listened along with, and what was on here before.
@@ -90,6 +95,7 @@ impl Company {
         let Some(asked) = self.asked.get(&source.id).filter(|asked| asked.kind == source.kind) else { return true };
         let along = self.following.as_ref().filter(|f| f.along.theirs().source_id == source.id);
         let every = match along {
+            _ if asked.at_once => Duration::ZERO,
             _ if asked.cannot_say => CANNOT_SAY,
             Some(following) if following.along.paused_here() => WHILE_PAUSED,
             Some(_) => WHILE_ALONG,
@@ -163,7 +169,7 @@ impl Shell {
         for source in due {
             let before = self.company.asked.remove(&source.id).filter(|asked| asked.kind == source.kind);
             let (watch, failed) = before.map_or((None, 0), |before| (before.watch, before.failed));
-            let asked = Asking { kind: source.kind.clone(), when: now, busy: true, watch: None, cannot_say: false, failed };
+            let asked = Asking { kind: source.kind.clone(), when: now, busy: true, watch: None, cannot_say: false, failed, at_once: false };
             self.company.asked.insert(source.id.clone(), asked);
             let id = source.id.clone();
             let asking = cx.background_executor().spawn(async move {
@@ -218,7 +224,7 @@ impl Shell {
         let before = self.company.people.remove(source).unwrap_or_default();
         let listeners: Vec<Listener> =
             listeners.into_iter().map(|listener| self.with_known_song(listener, &before)).collect();
-        if !before.iter().map(shown).eq(listeners.iter().map(shown)) {
+        if self.company.open || !before.iter().map(shown).eq(listeners.iter().map(shown)) {
             cx.notify();
         }
         let speed = self.speed();
@@ -257,25 +263,39 @@ impl Shell {
         listener
     }
 
+    /// Whether somebody hears what is heard here, at the same place: they
+    /// listen along, with the user or with the same person. To follow them in
+    /// turn would leave nobody to choose the songs.
+    fn is_with_me(&self, listener: &Listener) -> bool {
+        let same_song = self.current().is_some_and(|track| track.key() == listener.track.key());
+        let place = listener.place(Instant::now()).as_secs_f32();
+        self.listening.is_some() && same_song && (place - self.exact_position()).abs() < WITH_ME
+    }
+
     // ---- Playing along -------------------------------------------------
 
     /// Play what they play from now on, from the place they have reached.
     fn listen_along(&mut self, listener: Listener, window: &mut Window, cx: &mut Context<Self>) {
         self.company.open = false;
+        cx.notify();
+        if self.is_with_me(&listener) {
+            return;
+        }
         let kept = match self.company.following.take() {
             // From one person to another: the queue kept is still one's own.
             Some(before) => before.kept,
             None => Kept {
-                elapsed: self.exact_position() as u32,
+                // While a song is on its way, its place is where it is to start.
+                elapsed: if self.loading { self.pending_seek.unwrap_or(0) } else { self.exact_position() as u32 },
                 position: self.position,
                 queue: std::mem::take(&mut self.queue),
             },
         };
         // What was heard of them may be some seconds old. Ask at once.
         if let Some(asked) = self.company.asked.get_mut(&listener.source_id) {
-            asked.when = asked.when.checked_sub(WHILE_ALONG).unwrap_or(asked.when);
+            asked.at_once = true;
         }
-        self.company.following = Some(Following { along: Along::with(listener), kept });
+        self.company.following = Some(Following { along: Along::with(listener, Instant::now()), kept });
         self.apply_speed();
         self.queue_scroll.scroll_to_item(0, ScrollStrategy::Top);
         self.show_theirs(cx);
@@ -329,6 +349,10 @@ impl Shell {
     /// Do here what they have done. Called ten times a second, and whenever
     /// something was heard of them.
     pub(super) fn keep_along(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        // Putting on or moving a song may wait for ever on an output that is gone.
+        if self.player.as_ref().is_some_and(Player::output_lost) {
+            return;
+        }
         let player = self.player.as_ref().filter(|player| !player.finished());
         let sound = match player {
             _ if self.loading => Sound::Coming,
@@ -390,14 +414,31 @@ impl Shell {
     /// lands where they are by then. False when nobody is listened along with.
     pub(super) fn toggle_along(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
         let sounds = self.playing || self.loading;
+        let fade = self.settings.playback.fade_on_pause;
         let Some(following) = &mut self.company.following else { return false };
-        // Silent for another reason, they have paused it or are between two songs.
-        if sounds || following.along.paused_here() {
-            following.along.pause_here(sounds);
+        if sounds {
+            self.pause_along(fade, window, cx);
+        } else if following.along.paused_here() {
+            following.along.pause_here(false);
             self.keep_along(window, cx);
             cx.notify();
         }
+        // Otherwise they have paused it, or are between two songs.
         true
+    }
+
+    /// Stay silent until Play is pressed, whatever they do. Also where nothing
+    /// sounds just now because they have paused: when they go on, it does not
+    /// here, as after headphones were pulled out.
+    pub(super) fn pause_along(&mut self, fade: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(following) = &mut self.company.following else { return };
+        following.along.pause_here(true);
+        if self.playing && !self.loading {
+            self.switch_sound(fade, window, cx);
+        }
+        // One that is on its way is called off.
+        self.keep_along(window, cx);
+        cx.notify();
     }
 
     /// Their song ran out. What comes next is theirs to say, unless this was
@@ -518,6 +559,11 @@ impl Shell {
                 .label("Listen along")
                 .on_click(cx.listener(move |this, _, window, cx| this.listen_along(listener.clone(), window, cx)))
         };
+        let end = if !self.company.is_with(listener) && self.is_with_me(listener) {
+            div().flex_none().px_3().text_sm().text_color(p.on_surface_variant).child("With you").into_any_element()
+        } else {
+            button.into_any_element()
+        };
         h_flex()
             .h(ROW)
             .flex_none()
@@ -542,7 +588,7 @@ impl Shell {
                             .child(format!("{} · {what}", track.title)),
                     ),
             )
-            .child(button)
+            .child(end)
     }
 
     /// Who is listened along with, and a cross to leave. `id` tells the one in
@@ -720,6 +766,7 @@ mod tests {
             watch: None,
             cannot_say: false,
             failed: 0,
+            at_once: false,
         };
         company.asked.insert("home".into(), asked(&home.kind));
         let every = |company: &Company| (1..1000).find(|secs| company.is_due(&home, now + Duration::from_secs(*secs)));
@@ -727,12 +774,12 @@ mod tests {
         company.open = true;
         assert_eq!(every(&company), Some(3));
         let kept = || Kept { queue: Vec::new(), position: 0, elapsed: 0 };
-        company.following = Some(Following { along: Along::with(on("home", "sam", "web", false)), kept: kept() });
+        company.following = Some(Following { along: Along::with(on("home", "sam", "web", false), now), kept: kept() });
         assert_eq!(every(&company), Some(1));
         company.following.as_mut().unwrap().along.pause_here(true);
         assert_eq!(every(&company), Some(5));
         // Somebody on another server says nothing about this one.
-        company.following = Some(Following { along: Along::with(on("work", "sam", "web", false)), kept: kept() });
+        company.following = Some(Following { along: Along::with(on("work", "sam", "web", false), now), kept: kept() });
         company.open = false;
         assert_eq!(every(&company), Some(20));
         company.asked.get_mut("home").unwrap().failed = 2;
@@ -741,6 +788,13 @@ mod tests {
         assert_eq!(every(&company), Some(300));
         company.asked.get_mut("home").unwrap().busy = true;
         assert_eq!(every(&company), None, "the answer is yet to come");
+        // Somebody on it was joined while it was being asked: it is asked
+        // again, but not before that answer is here.
+        company.asked.get_mut("home").unwrap().at_once = true;
+        assert!(!company.is_due(&home, now));
+        company.asked.get_mut("home").unwrap().busy = false;
+        assert!(company.is_due(&home, now));
+        company.asked.insert("home".into(), asked(&home.kind));
         // At another address it is another server.
         let moved = SourceConfig {
             kind: SourceKind::Subsonic { url: "http://other.test".into(), username: "me".into() },
