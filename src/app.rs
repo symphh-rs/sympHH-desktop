@@ -3,6 +3,7 @@
 
 mod equaliser;
 mod headphones;
+mod queue;
 
 use std::collections::{HashMap, HashSet};
 use std::ops::Range;
@@ -1232,6 +1233,8 @@ pub struct Shell {
     /// The queue position that follows the current track on its own, if any.
     /// Chosen when a track starts, so preloading and shuffle agree.
     next_up: Option<usize>,
+    /// How many tracks right behind the current one were asked for with Play next.
+    asked: usize,
     /// The next track's audio, downloaded ahead of time (remote tracks only),
     /// with the copy it was asked for as.
     preloaded: Option<(TrackKey, Option<Conversion>, Fetched)>,
@@ -1593,6 +1596,7 @@ impl Shell {
             elapsed: 0,
             shuffle: false,
             next_up: None,
+            asked: 0,
             preloaded: None,
             arrived: HashMap::new(),
             unconvertible: HashSet::new(),
@@ -1849,12 +1853,13 @@ impl Shell {
     fn drop_hidden_songs(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let mut queue = std::mem::take(&mut self.queue);
         let lined_up = self.next_up.filter(|_| self.gapless_queued);
-        let thinned = thin_out(&mut queue, self.position, lined_up, |t| !self.is_enabled(&t.source_id));
+        let thinned = thin_out(&mut queue, self.position, self.asked, lined_up, |t| !self.is_enabled(&t.source_id));
         self.queue = queue;
         let Some(thinned) = thinned else { return };
         self.queue_rev += 1;
         self.position = thinned.position;
         self.next_up = thinned.lined_up;
+        self.asked = thinned.asked;
         if !thinned.playing_went {
             self.plan_next(cx);
             cx.notify();
@@ -3766,6 +3771,7 @@ impl Shell {
             })
             .collect();
         self.position = start.min(self.queue.len().saturating_sub(1));
+        self.asked = 0;
         self.queue_rev += 1;
         self.start_current(window, cx);
     }
@@ -4150,36 +4156,11 @@ impl Shell {
         self.publish_media();
     }
 
-    /// Which queue position follows the current one. `auto` is for a track
-    /// ending on its own; a skip by hand ignores repeat-one and the stop options.
-    fn pick_next(&mut self, auto: bool) -> Option<usize> {
-        let len = self.queue.len();
-        if len == 0 {
-            return None;
-        }
-        if auto {
-            if self.stop_after || self.sleep_after_track {
-                return None;
-            }
-            if self.settings.playback.repeat == Repeat::One {
-                return Some(self.position);
-            }
-        }
-        if self.shuffle && len > 1 {
-            let pick = self.random(len - 1);
-            return Some(if pick >= self.position { pick + 1 } else { pick });
-        }
-        if self.position + 1 < len {
-            return Some(self.position + 1);
-        }
-        (self.settings.playback.repeat == Repeat::All || !auto).then_some(0)
-    }
-
     /// Which queue position follows once this track ends on its own. Where
     /// that is none, and it is to go on, the library's other songs do.
     fn what_follows(&mut self) -> Option<usize> {
         let next = self.pick_next(true);
-        let stops = self.stop_after || self.sleep_after_track || self.queue.is_empty();
+        let stops = self.stops_here() || self.queue.is_empty();
         if next.is_some() || stops || !self.own.goes_on || !self.add_others() {
             return next;
         }
@@ -4209,8 +4190,7 @@ impl Shell {
     /// Decide what plays after the current track and get it ready. Called
     /// when a track starts and whenever something that affects the answer changes.
     fn plan_next(&mut self, cx: &mut Context<Self>) {
-        // Once the next track is lined up in the player, the plan is fixed.
-        if self.gapless_queued {
+        if !self.plan_is_open(cx) {
             return;
         }
         self.next_up = self.what_follows();
@@ -4365,9 +4345,16 @@ impl Shell {
         if self.gapless_queued && player.loaded() <= 1 {
             self.gapless_queued = false;
             let song = self.lined_up.take();
+            if self.stops_here() {
+                // Asked for when it was too late to take that one out again.
+                self.next_up = None;
+                self.track_ended();
+                self.next(true, window, cx);
+                return;
+            }
             if let Some(next) = self.next_up.take() {
                 self.track_ended();
-                self.position = next;
+                self.go_on_to(next);
                 self.begin_track(cx);
                 self.keep_hold(song);
                 self.playing = true;
@@ -4408,7 +4395,7 @@ impl Shell {
             // Not on tracks too short to carry two fades.
             if left <= crossfade && secs > crossfade * 2.5 && self.is_ready(next) {
                 self.track_ended();
-                self.position = next;
+                self.go_on_to(next);
                 self.blend_next = Some(crossfade);
                 self.start_current(window, cx);
             }
@@ -4617,7 +4604,7 @@ impl Shell {
             }
             return;
         };
-        self.position = target;
+        self.go_on_to(target);
         self.start_current(window, cx);
     }
 
@@ -5194,34 +5181,9 @@ impl Shell {
         }
         // Like most players: restart the track first, go back on a second press.
         if self.elapsed <= 3 {
-            self.position = if self.position == 0 { self.queue.len() - 1 } else { self.position - 1 };
+            self.jump_to(if self.position == 0 { self.queue.len() - 1 } else { self.position - 1 });
         }
         self.start_current(window, cx);
-    }
-
-    /// Add library tracks to the queue: right after the playing track, or at
-    /// the end. With nothing queued, they start playing.
-    fn enqueue(&mut self, tracks: Vec<usize>, next: bool, window: &mut Window, cx: &mut Context<Self>) {
-        if tracks.is_empty() {
-            return;
-        }
-        if self.queue.is_empty() {
-            self.play(tracks, 0, window, cx);
-            return;
-        }
-        let added: Vec<Track> = tracks
-            .into_iter()
-            .map(|i| {
-                let mut track = self.library.tracks[i].clone();
-                track.cover = self.library.cover_of(i).cloned();
-                track
-            })
-            .collect();
-        let at = if next { self.position + 1 } else { self.queue.len() };
-        self.queue.splice(at..at, added);
-        self.queue_rev += 1;
-        self.plan_next(cx);
-        cx.notify();
     }
 
     /// Mix a set of tracks once and play them in that order. The shuffle mode
@@ -5607,35 +5569,6 @@ impl Shell {
                 .item(menu_item(&shell, "Go to artist", Rc::new(move |this, w, cx| this.go(artist.clone(), w, cx))))
         })
         .into_any_element()
-    }
-
-    /// Take a track out of the queue. The playing track can't be removed.
-    fn remove_queued(&mut self, n: usize, cx: &mut Context<Self>) {
-        if n >= self.queue.len() || n == self.position {
-            return;
-        }
-        self.queue.remove(n);
-        self.queue_rev += 1;
-        if n < self.position {
-            self.position -= 1;
-        }
-        self.plan_next(cx);
-        cx.notify();
-    }
-
-    /// Move a queued track to right after the playing one.
-    fn queue_next(&mut self, n: usize, cx: &mut Context<Self>) {
-        if n >= self.queue.len() || n == self.position {
-            return;
-        }
-        let track = self.queue.remove(n);
-        if n < self.position {
-            self.position -= 1;
-        }
-        self.queue.insert(self.position + 1, track);
-        self.queue_rev += 1;
-        self.plan_next(cx);
-        cx.notify();
     }
 
     /// Where on a seek bar (0..1) the pointer is.
@@ -6130,7 +6063,7 @@ impl Shell {
     /// Jump to a track already in the queue.
     fn play_queued(&mut self, position: usize, window: &mut Window, cx: &mut Context<Self>) {
         if position < self.queue.len() {
-            self.position = position;
+            self.jump_to(position);
             self.start_current(window, cx);
         }
     }
@@ -12811,6 +12744,8 @@ struct Thinned {
     position: usize,
     /// Whether the playing track was taken out.
     playing_went: bool,
+    /// How many of those asked for to follow the playing track are left behind it.
+    asked: usize,
     lined_up: Option<usize>,
 }
 
@@ -12820,6 +12755,7 @@ struct Thinned {
 fn thin_out<T>(
     queue: &mut Vec<T>,
     position: usize,
+    asked: usize,
     lined_up: Option<usize>,
     gone: impl Fn(&T) -> bool,
 ) -> Option<Thinned> {
@@ -12831,7 +12767,9 @@ fn thin_out<T>(
     }
     // A place moves up by as many as went before it.
     let moved = |place: usize| stays.iter().take(place).filter(|stays| **stays).count();
-    let thinned = Thinned { position: moved(position), playing_went, lined_up: lined_up.map(moved) };
+    // Where the playing track went, the first of those asked for takes over.
+    let asked = (moved(position + 1 + asked) - moved(position + 1)).saturating_sub(usize::from(playing_went));
+    let thinned = Thinned { position: moved(position), playing_went, asked, lined_up: lined_up.map(moved) };
     let mut each = stays.iter();
     queue.retain(|_| each.next().is_some_and(|stays| *stays));
     Some(thinned)
@@ -13147,10 +13085,10 @@ mod tests {
         // Capitals are from the source that gets switched off.
         let thinned = |queue: &str, position, lined_up| {
             let mut queue: Vec<char> = queue.chars().collect();
-            let result = thin_out(&mut queue, position, lined_up, |c| c.is_uppercase());
+            let result = thin_out(&mut queue, position, 0, lined_up, |c| c.is_uppercase());
             (queue.into_iter().collect::<String>(), result)
         };
-        let at = |position, playing_went, lined_up| Some(Thinned { position, playing_went, lined_up });
+        let at = |position, playing_went, lined_up| Some(Thinned { position, playing_went, asked: 0, lined_up });
         assert_eq!(thinned("abc", 1, Some(2)), ("abc".into(), None), "nothing to do");
         assert_eq!(thinned("", 0, None), ("".into(), None));
         // The playing song goes on, wherever it ends up.
@@ -13162,6 +13100,20 @@ mod tests {
         // The player already holds the lined-up song.
         assert_eq!(thinned("AbCD", 1, Some(3)), ("bD".into(), at(0, false, Some(1))));
         assert_eq!(thinned("Abc", 1, Some(2)), ("bc".into(), at(0, false, Some(1))));
+    }
+
+    #[test]
+    fn songs_asked_for_are_counted_again_when_some_are_hidden() {
+        let left = |queue: &str, position, asked, lined_up| {
+            let mut queue = queue.chars().collect();
+            thin_out(&mut queue, position, asked, lined_up, |c: &char| c.is_uppercase()).map(|thinned| thinned.asked)
+        };
+        assert_eq!(left("abCdEf", 1, 3, None), Some(1));
+        assert_eq!(left("Abcdef", 1, 3, None), Some(3), "none of them went");
+        assert_eq!(left("abCD", 1, 2, None), Some(0));
+        assert_eq!(left("abCD", 1, 2, Some(2)), Some(1), "one is in the player already");
+        assert_eq!(left("aBcde", 1, 2, None), Some(1), "the first of them plays now");
+        assert_eq!(left("aBCDe", 1, 2, None), Some(0));
     }
 
     #[test]

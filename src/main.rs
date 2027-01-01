@@ -12,6 +12,7 @@ mod graph;
 mod material;
 mod media;
 mod now_playing;
+mod order;
 mod outputs;
 mod own;
 mod scroll;
