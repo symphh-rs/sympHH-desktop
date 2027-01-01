@@ -11,7 +11,47 @@ const SEAM: f32 = 0.03;
 /// it stays in the player.
 const TOO_LATE: f32 = 0.5;
 
+/// What a click on the song at `n` of a list comes to.
+#[derive(Debug, PartialEq)]
+enum Click {
+    /// Play these, from the one at this place.
+    Play(Vec<usize>, usize),
+    Next(usize),
+}
+
+impl Click {
+    fn on(list: Vec<usize>, n: usize, plays: TapPlays, nothing_queued: bool) -> Option<Self> {
+        let song = *list.get(n)?;
+        Some(match plays {
+            TapPlays::List => Self::Play(list, n),
+            TapPlays::Next if !nothing_queued => Self::Next(song),
+            TapPlays::One | TapPlays::Next => Self::Play(vec![song], 0),
+        })
+    }
+}
+
 impl Shell {
+    /// The song at `n` of a list was clicked.
+    pub(super) fn clicked(
+        &mut self,
+        list: Vec<usize>,
+        n: usize,
+        event: &ClickEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match Click::on(list, n, self.own.tap_plays, self.queue.is_empty()) {
+            Some(Click::Play(songs, at)) => self.play(songs, at, window, cx),
+            // The second click of a double click: once is enough.
+            Some(Click::Next(_)) if event.click_count() > 1 => {}
+            Some(Click::Next(song)) => {
+                self.notice = Some(format!("Next: {}", self.library.tracks[song].title));
+                self.enqueue(vec![song], true, window, cx);
+            }
+            None => {}
+        }
+    }
+
     fn places(&self) -> Places {
         Places { position: self.position, next_up: self.next_up, asked: self.asked }
     }
@@ -177,5 +217,23 @@ impl Shell {
         self.lined_up = None;
         self.next_up = None;
         true
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Click, TapPlays};
+
+    #[test]
+    fn a_click_does_what_was_chosen() {
+        let list = vec![7, 3, 9, 3];
+        let on = |n, plays, nothing_queued| Click::on(list.clone(), n, plays, nothing_queued);
+        for nothing_queued in [true, false] {
+            assert_eq!(on(3, TapPlays::List, nothing_queued), Some(Click::Play(list.clone(), 3)));
+            assert_eq!(on(2, TapPlays::One, nothing_queued), Some(Click::Play(vec![9], 0)));
+            assert_eq!(on(4, TapPlays::One, nothing_queued), None, "the list got shorter meanwhile");
+        }
+        assert_eq!(on(1, TapPlays::Next, false), Some(Click::Next(3)));
+        assert_eq!(on(1, TapPlays::Next, true), Some(Click::Play(vec![3], 0)), "there is none it could follow");
     }
 }

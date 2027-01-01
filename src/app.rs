@@ -5,6 +5,7 @@ mod equaliser;
 mod headphones;
 mod output;
 mod queue;
+mod start;
 mod volume;
 
 use std::collections::{HashMap, HashSet};
@@ -47,7 +48,7 @@ use crate::equal;
 use crate::kept::{self, Files};
 use crate::media::{self, Media};
 use crate::outputs::{self, News};
-use crate::own::{self, Own};
+use crate::own::{self, Own, TapPlays};
 use crate::material::{self, DISPLAY_FONT, Material as _, Palette, art};
 use crate::player::{Audio, EQ_BANDS, EQ_PRESETS, EQ_RANGE, Player};
 use crate::channels::MixLevel;
@@ -123,6 +124,10 @@ macro_rules! sec {
 /// The tabs of the Settings page, in their order.
 const SETTINGS_TABS: [&str; 8] =
     ["Appearance", "Home", "Playback", "Equaliser", "Lyrics", "Library", "Shortcuts", "About"];
+
+/// What a click on a song in a list can do.
+const CLICK_PLAYS: [(TapPlays, &str); 3] =
+    [(TapPlays::List, "Plays the list from it"), (TapPlays::One, "Plays only it"), (TapPlays::Next, "Plays it next")];
 
 /// The choices of the sleep timer. `Shell::set_sleep` knows them by their place.
 const SLEEP_CHOICES: [&str; 5] = ["Off", "15 min", "30 min", "60 min", "End of track"];
@@ -1309,6 +1314,12 @@ pub struct Shell {
     own: Own,
     /// Which of our files could not be read, and are left alone.
     files: Files,
+    /// The songs asked for with Play next, as they were last saved.
+    saved_asked: Option<start::Asked>,
+    /// The music is to start by itself, once the library is read.
+    starts_itself: bool,
+    /// Tells another copy of the app that this one is running.
+    running: Option<std::fs::File>,
     /// Tells when the sound goes to another output.
     outputs: std::sync::mpsc::Receiver<News>,
     /// How much later the lyrics of every song come.
@@ -1590,6 +1601,9 @@ impl Shell {
             artists_scroll: UniformListScrollHandle::new(),
             results_scroll: UniformListScrollHandle::new(),
             queue_scroll: UniformListScrollHandle::new(),
+            saved_asked: None,
+            starts_itself: false,
+            running: None,
             gone: player.is_none().then(output::Gone::at_start),
             steps: Default::default(),
             player,
@@ -1661,6 +1675,7 @@ impl Shell {
         this.watch_playback_sliders(cx);
         this.watch_equaliser(window, cx);
         this.restore_session(window, cx);
+        this.plan_start();
         for source in this.enabled_sources().cloned().collect::<Vec<_>>() {
             this.sync(source, cx);
         }
@@ -4364,6 +4379,9 @@ impl Shell {
     fn transitions(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.follow_arrival(cx);
         self.follow_wait(cx);
+        if self.starts_itself {
+            self.start_by_itself(window, cx);
+        }
         // The sleep timer runs on with no output too.
         if self.sleep_at.is_some_and(|at| std::time::Instant::now() >= at) {
             if self.playing && self.own.sleep_finishes {
@@ -4466,6 +4484,7 @@ impl Shell {
     fn restore_session(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let session = config::load_session();
         // Tracks from sources that were removed or switched off since can't be played.
+        self.restore_asked(&session.queue, session.position);
         let current = session.queue.get(session.position).map(|t| (t.source_id.clone(), t.locator.clone()));
         self.queue = session.queue.into_iter().filter(|t| self.is_enabled(&t.source_id)).collect();
         for track in &mut self.queue {
@@ -4474,6 +4493,9 @@ impl Shell {
         let found = current
             .and_then(|(source, locator)| self.queue.iter().position(|t| t.source_id == source && t.locator == locator));
         self.position = found.unwrap_or(0);
+        if found.is_none() {
+            self.asked = 0;
+        }
         let same_track = found.is_some() && session.elapsed > 0;
         self.elapsed = if same_track { session.elapsed } else { 0 };
         self.resume_at = same_track.then_some(session.elapsed);
@@ -4512,6 +4534,7 @@ impl Shell {
         if let Err(err) = config::save_session(&session) {
             log::warn!("saving the session: {err:#}");
         }
+        self.save_asked();
     }
 
     /// Tell the system which track is current and whether it is playing.
@@ -5125,6 +5148,38 @@ impl Shell {
             )
             .also("autoplay endless radio"))
             .child(setting_row(
+                "Previous starts the song again",
+                "Once it has played for a few seconds. A second press goes back.",
+                own_toggle("previous-restarts", self.own.previous_restarts, |own, on| own.previous_restarts = on, cx),
+                p,
+            )
+            .also("back restart"))
+            .child(setting_row(
+                "Clicking a song",
+                "What becomes of the song, and of the list it is in.",
+                choices(
+                    "tap-plays",
+                    &CLICK_PLAYS,
+                    self.own.tap_plays,
+                    true,
+                    cx.listener(|this, plays: &TapPlays, _, cx| {
+                        this.own.tap_plays = *plays;
+                        this.playback_undo = None;
+                        this.save_own();
+                        cx.notify();
+                    }),
+                ),
+                p,
+            )
+            .also(&format!("tapping {}", CLICK_PLAYS.map(|(_, name)| name).join(" "))))
+            .child(setting_row(
+                "Play when sympHH starts",
+                "Go on with the song from last time.",
+                own_toggle("plays-on-start", self.own.plays_on_start, |own, on| own.plays_on_start = on, cx),
+                p,
+            )
+            .also("opens autoplay resume"))
+            .child(setting_row(
                 "Stop after this track",
                 "Finish the current track, then stop. Switches itself off afterwards.",
                 Switch::new("stop-after").checked(self.stop_after).on_click(cx.listener(|this, on: &bool, _, cx| {
@@ -5232,10 +5287,7 @@ impl Shell {
         if self.queue.is_empty() {
             return;
         }
-        // Like most players: restart the track first, go back on a second press.
-        if self.elapsed <= 3 {
-            self.jump_to(if self.position == 0 { self.queue.len() - 1 } else { self.position - 1 });
-        }
+        self.jump_to(crate::order::before(self.queue.len(), self.position, self.elapsed, self.own.previous_restarts));
         self.start_current(window, cx);
     }
 
@@ -9369,7 +9421,7 @@ impl Shell {
                         let queue = queue.clone();
                         let row = self
                             .track_row_saying(("most-played", n), track, None, Some(plural(count as usize, "play")), p)
-                            .on_click(cx.listener(move |this, _, window, cx| this.play(queue.clone(), n, window, cx)));
+                            .on_click(cx.listener(move |this, event, window, cx| this.clicked(queue.clone(), n, event, window, cx)));
                         h_flex()
                             .items_center()
                             .child(
@@ -9458,9 +9510,9 @@ impl Shell {
                         // Played from here, it goes on through the liked songs,
                         // which may hold more than this row shows.
                         let row = self.track_row(("liked-lately", n), track, None, p).on_click(cx.listener(
-                            move |this, _, window, cx| {
+                            move |this, event, window, cx| {
                                 let (queue, at) = home::liked_from(&this.library, &this.collections.liked, track);
-                                this.play(queue, at, window, cx)
+                                this.clicked(queue, at, event, window, cx)
                             },
                         ));
                         self.track_menu(row, track, cx)
@@ -9477,7 +9529,7 @@ impl Shell {
                         let queue = recent.clone();
                         let row = self
                             .track_row(("new", n), track, None, p)
-                            .on_click(cx.listener(move |this, _, window, cx| this.play(queue.clone(), n, window, cx)));
+                            .on_click(cx.listener(move |this, event, window, cx| this.clicked(queue.clone(), n, event, window, cx)));
                         self.track_menu(row, track, cx)
                     })
                     .collect();
@@ -9860,7 +9912,7 @@ impl Shell {
                     .map(|n| {
                         let index = this.track_view[n];
                         let row = this.track_row(("all-track", n), index, None, p).on_click(cx.listener(
-                            move |this, _, window, cx| this.play(this.track_view.clone(), n, window, cx),
+                            move |this, event, window, cx| this.clicked(this.track_view.clone(), n, event, window, cx),
                         ));
                         this.track_menu(row, index, cx)
                     })
@@ -10139,7 +10191,7 @@ impl Shell {
                         let queue = tracks.clone();
                         let row = this
                             .track_row(("playlist-track", n), index, None, p)
-                            .on_click(cx.listener(move |this, _, window, cx| this.play(queue.to_vec(), n, window, cx)));
+                            .on_click(cx.listener(move |this, event, window, cx| this.clicked(queue.to_vec(), n, event, window, cx)));
                         Some(this.track_menu_in(row, index, inside.clone(), cx))
                     })
                     .collect::<Vec<_>>()
@@ -10346,7 +10398,7 @@ impl Shell {
                         range
                             .map(|n| {
                                 let row = this.track_row(("result", n), this.results[n], None, p).on_click(cx.listener(
-                                    move |this, _, window, cx| this.play(this.results.clone(), n, window, cx),
+                                    move |this, event, window, cx| this.clicked(this.results.clone(), n, event, window, cx),
                                 ));
                                 this.track_menu(row, this.results[n], cx)
                             })
@@ -10728,7 +10780,7 @@ impl Shell {
                 let queue = songs.clone();
                 let row = self
                     .track_row(("artist-song", n), song, None, p)
-                    .on_click(cx.listener(move |this, _, window, cx| this.play(queue.clone(), n, window, cx)));
+                    .on_click(cx.listener(move |this, event, window, cx| this.clicked(queue.clone(), n, event, window, cx)));
                 self.track_menu(row, song, cx)
             })
             .collect();
@@ -10783,7 +10835,7 @@ impl Shell {
                 let queue = tracks.clone();
                 let row = self
                     .track_row(("album-track", n), i, Some(self.library.tracks[i].number), p)
-                    .on_click(cx.listener(move |this, _, window, cx| this.play(queue.clone(), n, window, cx)));
+                    .on_click(cx.listener(move |this, event, window, cx| this.clicked(queue.clone(), n, event, window, cx)));
                 self.track_menu(row, i, cx)
             })
             .collect();

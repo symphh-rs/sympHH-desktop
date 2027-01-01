@@ -13,6 +13,18 @@ use crate::config;
 use crate::equal::{Curve, Tuned};
 use crate::kept::{self, Files};
 
+/// What a click on a song in a list does. Spelled as in the phone app.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TapPlays {
+    /// The list plays from there.
+    List,
+    /// Only the song does.
+    One,
+    /// The song goes in the queue, after the one that is on.
+    Next,
+}
+
 /// What is missing in the file, or not there at all, is as here.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -30,6 +42,11 @@ pub struct Own {
     pub sleep_finishes: bool,
     /// Pause when headphones come out.
     pub unplug_pauses: bool,
+    /// Previous starts a song over that has played for a few seconds.
+    pub previous_restarts: bool,
+    pub tap_plays: TapPlays,
+    /// The music goes on when the app starts.
+    pub plays_on_start: bool,
     /// How many seconds later all lyrics come, besides each song's own timing.
     pub lyrics_delay: f32,
 }
@@ -44,6 +61,9 @@ impl Default for Own {
             goes_on: false,
             sleep_finishes: true,
             unplug_pauses: true,
+            previous_restarts: true,
+            tap_plays: TapPlays::List,
+            plays_on_start: false,
             lyrics_delay: 0.,
         }
     }
@@ -95,8 +115,16 @@ impl Own {
 
     /// These with what the Playback tab sets as `of` has it.
     pub fn with_playback_of(&self, of: &Self) -> Self {
-        let Self { albums_whole, goes_on, sleep_finishes, unplug_pauses, .. } = *of;
-        Self { albums_whole, goes_on, sleep_finishes, unplug_pauses, ..self.clone() }
+        Self {
+            albums_whole: of.albums_whole,
+            goes_on: of.goes_on,
+            sleep_finishes: of.sleep_finishes,
+            unplug_pauses: of.unplug_pauses,
+            previous_restarts: of.previous_restarts,
+            tap_plays: of.tap_plays,
+            plays_on_start: of.plays_on_start,
+            ..self.clone()
+        }
     }
 
     /// With what is out of range brought into it.
@@ -131,7 +159,7 @@ fn read(bytes: &[u8]) -> (Own, bool) {
 mod tests {
     use std::path::Path;
 
-    use super::Own;
+    use super::{Own, TapPlays, read};
     use crate::equal::Curve;
     use crate::kept::{Files, Folder, MORE_SETTINGS};
 
@@ -157,6 +185,19 @@ mod tests {
         own.save_to(&file).unwrap();
         assert_eq!(load(&file).0, own);
         assert_eq!(folder.holds(), ["desktop.json"], "nothing is left beside it");
+    }
+
+    #[test]
+    fn playing_is_as_before_until_something_is_chosen() {
+        let (own, left_out) = read(b"{}");
+        assert!(!left_out && own.previous_restarts && own.tap_plays == TapPlays::List && !own.plays_on_start);
+        let chosen = Own { previous_restarts: false, tap_plays: TapPlays::Next, plays_on_start: true, ..Own::default() };
+        let text = serde_json::to_string(&chosen).unwrap();
+        assert!(text.contains(r#""tap_plays":"next""#), "as the phone spells it: {text}");
+        assert_eq!(read(text.as_bytes()), (chosen.clone(), false));
+        // The Playback tab's Reset takes them back, and leaves the rest.
+        let mine = Own { lyrics_delay: 1., ..chosen };
+        assert_eq!(mine.with_playback_of(&Own::default()), Own { lyrics_delay: 1., ..Own::default() });
     }
 
     #[test]

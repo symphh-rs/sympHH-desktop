@@ -16,6 +16,17 @@ pub struct Places {
     pub asked: usize,
 }
 
+/// Where Previous goes, `elapsed` seconds into the song at `position`. As in
+/// most players the song starts over first, if it `restarts`, and a second
+/// press goes back.
+pub fn before(len: usize, position: usize, elapsed: u32, restarts: bool) -> usize {
+    match position {
+        _ if restarts && elapsed > 3 => position,
+        0 => len.saturating_sub(1),
+        _ => position - 1,
+    }
+}
+
 /// The song to play next because it was asked for, if there is one.
 fn asked_first(position: usize, asked: usize, len: usize) -> Option<usize> {
     (asked > 0 && position + 1 < len).then_some(position + 1)
@@ -131,6 +142,16 @@ mod tests {
     /// The queue again, the playing song, the next one, and how many were asked for.
     fn told(places: &Places, queue: &[char]) -> (String, char, Option<char>, usize) {
         (queue.iter().collect(), queue[places.position], places.next_up.map(|next| queue[next]), places.asked)
+    }
+
+    #[test]
+    fn previous_starts_the_song_again_or_goes_back() {
+        assert_eq!(before(3, 2, 10, true), 2);
+        assert_eq!(before(3, 2, 3, true), 1);
+        assert_eq!(before(3, 0, 2, true), 2, "from the first song to the last");
+        assert_eq!(before(3, 2, 10, false), 1);
+        assert_eq!(before(3, 0, 10, false), 2);
+        assert_eq!(before(1, 0, 10, false), 0);
     }
 
     #[test]
