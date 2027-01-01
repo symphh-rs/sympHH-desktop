@@ -72,6 +72,12 @@ impl Amount {
         }
     }
 
+    /// Whether `style` has any use for it. The Wave follows the sound at a
+    /// pace of its own.
+    fn counts(self, style: Visualizer) -> bool {
+        self != Self::Smoothness || style != Visualizer::Wave
+    }
+
     fn of(self, own: &Own) -> u32 {
         match self {
             Self::Strength => own.visual_strength,
@@ -146,15 +152,22 @@ impl Shell {
         }
         self.save_settings();
         self.save_own();
+        // They no longer stay for good if they did, and the way back is among them.
+        self.show_visual_controls(cx);
         cx.notify();
     }
 
     /// The sliders of the Drawing group, each under its name and number.
     pub(super) fn visual_amounts(&self, p: Palette) -> [Div; 3] {
         Amount::ALL.map(|amount| {
-            let slider = Slider::new(&self.visual_sliders[amount as usize]).accessibility_label(amount.name());
+            let counts = amount.counts(self.settings.visualizer);
+            let slider = Slider::new(&self.visual_sliders[amount as usize])
+                .accessibility_label(amount.name())
+                .disabled(!counts);
             v_flex()
                 .gap_1p5()
+                // A disabled slider keeps its look.
+                .when(!counts, |row| row.opacity(0.5))
                 .child(
                     h_flex()
                         .justify_between()
@@ -186,7 +199,7 @@ impl Shell {
 #[cfg(test)]
 mod tests {
     // Not `super::*`: GPUI has a `test` attribute of its own.
-    use super::{Amount, Duration, Feel, Own, WAVE_LAYERS, controls_stay};
+    use super::{Amount, Duration, Feel, Own, STYLES, Visualizer, WAVE_LAYERS, controls_stay};
 
     /// Levels as the sound might give them, some of them at the very top.
     fn levels() -> Vec<f32> {
@@ -251,6 +264,14 @@ mod tests {
         let secs = |secs| Some(Duration::from_secs(secs));
         assert_eq!([3, 10, 0].map(|after| controls_stay(after, false)), [secs(3), secs(10), None]);
         assert_eq!([3, 10, 0].map(|after| controls_stay(after, true)), [secs(3); 3], "locked they always go");
+    }
+
+    #[test]
+    fn a_slider_that_does_nothing_to_a_style_cannot_be_moved() {
+        for (style, name) in STYLES {
+            let counts = Amount::ALL.map(|amount| amount.counts(style));
+            assert_eq!(counts, [true, style != Visualizer::Wave, true], "{name}");
+        }
     }
 
     #[test]
