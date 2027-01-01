@@ -8610,7 +8610,7 @@ impl Shell {
         if searching {
             tabs.chosen = None;
         }
-        let page = scroll_page("settings", &self.page_scroll).child(
+        let column = settings_column().child(
             v_flex()
                 .gap_4()
                 .child(
@@ -8622,6 +8622,8 @@ impl Shell {
                 )
                 .child(h_flex().child(tabs)),
         );
+        // The page is as wide as the window, so its scroll bar stays at the edge.
+        let page = |column: Div| scroll_page("settings", &self.page_scroll).child(column).into_any_element();
         if searching {
             let mut found = Vec::new();
             for tab in SETTINGS_TABS {
@@ -8630,20 +8632,22 @@ impl Shell {
             }
             if found.is_empty() {
                 let hint = format!("No setting matches “{query}”. To find music, use the box at the top of the window.");
-                return page.child(empty_state(Lucide::SlidersHorizontal, "Nothing found", &hint, p)).into_any_element();
+                return page(column.child(empty_state(Lucide::SlidersHorizontal, "Nothing found", &hint, p)));
             }
-            return page.children(found).into_any_element();
+            return page(column.children(found));
         }
         let tab = SETTINGS_TABS[self.settings_tab];
-        page.children(self.settings_cards(tab, p, cx).into_iter().map(|card| card.draw(false, p)))
-            .children((tab == "About").then(|| self.about_tab(p, cx)))
-            .children((tab == "Shortcuts").then(|| {
-                div()
-                    .text_sm()
-                    .text_color(p.on_surface_variant)
-                    .child("Right-click a track, album, artist or queued track for more actions.")
-            }))
-            .into_any_element()
+        page(
+            column
+                .children(self.settings_cards(tab, p, cx).into_iter().map(|card| card.draw(false, p)))
+                .children((tab == "About").then(|| self.about_tab(p, cx)))
+                .children((tab == "Shortcuts").then(|| {
+                    div()
+                        .text_sm()
+                        .text_color(p.on_surface_variant)
+                        .child("Right-click a track, album, artist or queued track for more actions.")
+                })),
+        )
     }
 
     /// The settings of one of `SETTINGS_TABS`. About has none.
@@ -12491,6 +12495,12 @@ impl Setting {
     }
 }
 
+/// What is on the Settings page, one below the other: in the middle of a page
+/// wider than this, or a switch would be a long way from what it is for.
+fn settings_column() -> Div {
+    v_flex().w_full().max_w(px(960.)).mx_auto().flex_grow_1().gap_8()
+}
+
 /// One row on the Settings page: label and detail on the left, control on the right.
 fn setting_row(
     label: impl Into<SharedString>,
@@ -12884,7 +12894,8 @@ mod tests {
         ring_turn, ruby_spread, should_fetch,
         artist_tracks, colour_pieces, drifted, follows_on, held_tracks, mixed, no_rows_text, seek_redraw, server_playlist_detail, thin_out,
         unknown_tracks, wanted_pictures, gains_to_set, copy_to_ask, still_wanted,
-        SHORTCUTS, Setting, SettingControl as _, SettingsCard, div, segmented, shortcut_settings,
+        Length, SHORTCUTS, Setting, SettingControl as _, SettingsCard, Styled as _, div, relative, segmented,
+        settings_column, shortcut_settings,
     };
     use crate::sources::{Codec, Conversion};
 
@@ -13662,6 +13673,16 @@ mod tests {
 
     fn rows_found(query: &str) -> usize {
         between_tracks().found(query).map_or(0, |card| card.settings.len())
+    }
+
+    #[test]
+    fn settings_are_no_wider_than_can_be_read_across() {
+        let mut column = settings_column();
+        let style = column.style();
+        assert_eq!(style.max_size.width, Some(px(960.).into()));
+        assert_eq!(style.size.width, Some(relative(1.).into()), "in a narrower window it fills the page");
+        let beside = (style.margin.left, style.margin.right);
+        assert_eq!(beside, (Some(Length::Auto), Some(Length::Auto)), "and is in the middle of a wider one");
     }
 
     #[test]
