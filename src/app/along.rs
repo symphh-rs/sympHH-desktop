@@ -410,10 +410,9 @@ impl Shell {
         if asleep {
             self.sleep_choice = 0;
         }
-        if std::mem::take(&mut self.stop_after) || asleep {
-            if let Some(following) = &mut self.company.following {
-                following.along.pause_here(true);
-            }
+        let last = std::mem::take(&mut self.stop_after) || asleep;
+        if let Some(following) = self.company.following.as_mut().filter(|_| last) {
+            following.along.pause_here(true);
         }
         self.publish_media();
         cx.notify();
