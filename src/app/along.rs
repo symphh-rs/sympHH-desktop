@@ -176,12 +176,6 @@ impl Shell {
         theirs.unwrap_or(self.settings.playback.speed)
     }
 
-    fn apply_speed(&self) {
-        if let Some(player) = &self.player {
-            player.set_speed(self.speed(), self.settings.playback.keep_pitch);
-        }
-    }
-
     // ---- Who listens ---------------------------------------------------
 
     /// Everybody else with a song on, and whoever is listened along with.

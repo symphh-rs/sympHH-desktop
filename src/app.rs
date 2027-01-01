@@ -5,6 +5,7 @@ mod along;
 mod equaliser;
 mod fades;
 mod headphones;
+mod key;
 mod output;
 mod playlists;
 mod queue;
@@ -1369,6 +1370,7 @@ pub struct Shell {
     crossfade_slider: Entity<SliderState>,
     fade_slider: Entity<SliderState>,
     speed_slider: Entity<SliderState>,
+    key_slider: Entity<SliderState>,
     rng: u64,
 
     search: Entity<InputState>,
@@ -1438,6 +1440,7 @@ impl Shell {
         let crossfade_slider = cx.new(|_| SliderState::new().min(0.).max(12.).step(0.5).default_value(playback.crossfade));
         let fade_slider = fades::slider(&own, cx);
         let speed_slider = cx.new(|_| SliderState::new().min(0.5).max(2.).step(0.05).default_value(playback.speed));
+        let key_slider = key::slider(&playback, cx);
         let most = LyricsTiming::DELAY_MOST;
         let lyric_delay_slider = cx.new(|_| SliderState::new().min(-most).max(most).step(0.1).default_value(0.));
         let lyric_speed_slider = cx.new(|_| {
@@ -1699,6 +1702,7 @@ impl Shell {
             crossfade_slider,
             fade_slider,
             speed_slider,
+            key_slider,
             rng: std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
                 .map(|d| d.as_nanos() as u64)
@@ -1712,6 +1716,7 @@ impl Shell {
         this.watch_playback_sliders(cx);
         this.watch_tone(cx);
         this.watch_fades(cx);
+        this.watch_key(cx);
         this.watch_search(window, cx);
         this.watch_playlist_name(window, cx);
         this.watch_visual(cx);
@@ -4912,8 +4917,8 @@ impl Shell {
         self.playback_undo = None;
         if let Some(player) = &self.player {
             player.set_effects(&self.settings.playback.effects);
-            player.set_speed(self.speed(), self.settings.playback.keep_pitch);
         }
+        self.apply_speed();
         self.set_gains();
         self.set_cuts();
         if save {
@@ -4945,6 +4950,7 @@ impl Shell {
             (&self.crossfade_slider, playback.crossfade),
             (&self.fade_slider, self.own.fade_secs),
             (&self.speed_slider, playback.speed),
+            (&self.key_slider, playback.semitones),
         ];
         for (slider, value) in singles {
             slider.update(cx, |slider, cx| slider.set_value(value, window, cx));
@@ -5177,6 +5183,7 @@ impl Shell {
                 )
                 .also("speed tempo key nightcore slowed"),
             )
+            .child(self.key_row(p, cx))
             .child(self.tone_row(Tone::Bass, p))
             .child(self.tone_row(Tone::Treble, p))
             .child(setting_row(

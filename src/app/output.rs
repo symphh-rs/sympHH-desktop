@@ -462,8 +462,8 @@ impl Shell {
         self.apply_volume(single(self.volume.read(cx).value()));
         if let Some(player) = &self.player {
             player.set_effects(&self.settings.playback.effects);
-            player.set_speed(self.speed(), self.settings.playback.keep_pitch);
         }
+        self.apply_speed();
         self.set_cuts();
     }
 
