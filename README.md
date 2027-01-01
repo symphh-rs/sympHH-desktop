@@ -50,7 +50,8 @@ is untested and there is no macOS build yet.
 ## What it does
 
 - **One library from many sources.** Albums, artists and search span every
-  source you add. Covers are cached locally.
+  source you add. Covers are cached locally. Tracks, albums and artists can
+  each be sorted in several ways, either way round, and stay as you sorted them.
 - **Playback** with a queue, shuffle, repeat, seeking and volume. The queue and
   your place in it come back after a restart. It plays MP3, AAC, FLAC, Vorbis,
   Opus and WAV.

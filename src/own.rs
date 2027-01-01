@@ -13,6 +13,7 @@ use serde_json::{Map, Value};
 use crate::config;
 use crate::equal::{Curve, Tuned};
 use crate::kept::{self, Files};
+use crate::sorting::{AlbumSort, ArtistSort, TrackSort};
 
 /// What a click on a song in a list does. Spelled as in the phone app.
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
@@ -63,6 +64,14 @@ pub struct Own {
     pub visual_hides_after: u32,
     /// It opens in full screen, and not in the window as it is.
     pub visual_fullscreen: bool,
+    /// What the Tracks, Albums and Artists pages are sorted by, and whether
+    /// that is turned round.
+    pub track_sort: TrackSort,
+    pub track_sort_back: bool,
+    pub album_sort: AlbumSort,
+    pub album_sort_back: bool,
+    pub artist_sort: ArtistSort,
+    pub artist_sort_back: bool,
 }
 
 impl Default for Own {
@@ -85,6 +94,12 @@ impl Default for Own {
             visual_size: 100,
             visual_hides_after: 3,
             visual_fullscreen: true,
+            track_sort: TrackSort::default(),
+            track_sort_back: false,
+            album_sort: AlbumSort::default(),
+            album_sort_back: false,
+            artist_sort: ArtistSort::default(),
+            artist_sort_back: false,
         }
     }
 }
@@ -217,6 +232,7 @@ mod tests {
     use super::{Own, TapPlays, read};
     use crate::equal::Curve;
     use crate::kept::{Files, Folder, MORE_SETTINGS};
+    use crate::sorting::{AlbumSort, ArtistSort, TrackSort};
 
     fn load(file: &Path) -> (Own, Files) {
         let mut files = Files::default();
@@ -282,6 +298,31 @@ mod tests {
         let over = read(br#"{"visual_strength": 900, "visual_smoothness": 101, "visual_size": 150, "visual_hides_after": 999}"#).0;
         assert_eq!(numbers(&over), [200, 100, 100, 60]);
         assert_eq!(numbers(&read(br#"{"visual_strength": 1, "visual_size": 0}"#).0), [50, 0, 50, 3]);
+    }
+
+    #[test]
+    fn the_lists_are_sorted_as_before_until_something_is_chosen() {
+        let (own, left_out) = read(br#"{"goes_on": true}"#);
+        assert!(!left_out);
+        let sorts = |own: &Own| (own.track_sort, own.album_sort, own.artist_sort);
+        assert_eq!(sorts(&own), (TrackSort::Title, AlbumSort::Added, ArtistSort::Name));
+        assert!(!own.track_sort_back && !own.album_sort_back && !own.artist_sort_back);
+        let chosen = Own {
+            track_sort: TrackSort::Plays,
+            track_sort_back: true,
+            album_sort: AlbumSort::Year,
+            album_sort_back: true,
+            artist_sort: ArtistSort::Songs,
+            artist_sort_back: true,
+            ..own
+        };
+        let text = serde_json::to_string(&chosen).unwrap();
+        assert!(text.contains(r#""track_sort":"plays""#), "{text}");
+        assert_eq!(read(text.as_bytes()), (chosen, false));
+        // A word nobody knows costs itself alone.
+        let (own, left_out) = read(br#"{"track_sort": "mood", "album_sort": "title", "track_sort_back": true}"#);
+        assert!(left_out && own.track_sort_back);
+        assert_eq!(sorts(&own), (TrackSort::Title, AlbumSort::Title, ArtistSort::Name));
     }
 
     #[test]

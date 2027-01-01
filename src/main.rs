@@ -18,6 +18,7 @@ mod outputs;
 mod own;
 mod scroll;
 mod settings_search;
+mod sorting;
 mod update;
 
 // The engine is a crate of its own. Brought in here, its modules keep the

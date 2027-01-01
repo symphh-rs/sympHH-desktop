@@ -58,6 +58,7 @@ use crate::channels::MixLevel;
 use crate::resample::{Quality, Resampling};
 use crate::scrobble::{Listening, Reporter};
 use crate::settings_search::Words;
+use crate::sorting::{self, ALBUM_SORTS, ARTIST_SORTS, ArtistSort, TRACK_SORTS, TrackSort};
 use crate::sources::subsonic::{PlaylistInfo, ServerLibrary};
 use crate::sources::{self, Conversion, Fetched, ServerKind, Song, Waiting};
 use crate::words::plural;
@@ -357,20 +358,6 @@ enum View {
     Playlist(String),
     /// A playlist its server keeps, by the source's id and the server's own.
     ServerPlaylist { source: String, id: String },
-}
-
-#[derive(Clone, Copy, PartialEq)]
-enum TrackSort {
-    Title,
-    Artist,
-    Added,
-}
-
-#[derive(Clone, Copy, PartialEq)]
-enum AlbumSort {
-    Added,
-    Title,
-    Artist,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -1018,9 +1005,10 @@ pub struct Shell {
     collections: Collections,
     /// What was played on this computer, for Home.
     history: crate::history::History,
-    track_sort: TrackSort,
     /// Track indices in the order the Tracks page shows them.
     track_view: Vec<usize>,
+    /// How often each was played, while that page is sorted by it.
+    track_plays: HashMap<usize, u32>,
     tracks_scroll: UniformListScrollHandle,
     playlist_scroll: UniformListScrollHandle,
     /// Name field for a new playlist, and whether it is showing.
@@ -1031,11 +1019,12 @@ pub struct Shell {
     adding: Option<Vec<TrackKey>>,
     /// Playlist id waiting for a second click on Delete.
     confirm_delete: Option<String>,
-    album_sort: AlbumSort,
     /// Show only albums with tracks from this source id.
     source_filter: Option<String>,
     /// Album indices after the filter and sort, as the Albums page shows them.
     album_view: Vec<usize>,
+    /// Artist indices in the order the Artists page shows them.
+    artist_view: Vec<usize>,
     /// Album cards per row in the grid, from the window width.
     columns: usize,
     /// Width and height of the content pane, from the window size.
@@ -1507,17 +1496,17 @@ impl Shell {
             settings,
             collections,
             history: config::load_history(),
-            track_sort: TrackSort::Title,
             track_view: Vec::new(),
+            track_plays: HashMap::new(),
             tracks_scroll: UniformListScrollHandle::new(),
             playlist_scroll: UniformListScrollHandle::new(),
             new_playlist,
             naming_playlist: false,
             adding: None,
             confirm_delete: None,
-            album_sort: AlbumSort::Added,
             source_filter: None,
             album_view: Vec::new(),
+            artist_view: Vec::new(),
             columns: 4,
             pane: (1100., 650.),
             scheme_cover: None,
@@ -2301,6 +2290,7 @@ impl Shell {
         }
         self.refresh_album_view();
         self.refresh_track_view();
+        self.refresh_artist_view();
         self.fetch_online_covers(cx);
         self.refresh_results(cx);
         cx.notify();
@@ -2309,16 +2299,7 @@ impl Shell {
     /// Apply the source filter and sort to the album list.
     fn refresh_album_view(&mut self) {
         let lib = &self.library;
-        let mut view: Vec<usize> = match self.album_sort {
-            AlbumSort::Added => lib.recent_albums.clone(),
-            // The library is already ordered by artist, then album.
-            AlbumSort::Artist => (0..lib.shown_albums).collect(),
-            AlbumSort::Title => {
-                let mut all: Vec<usize> = (0..lib.shown_albums).collect();
-                all.sort_by_cached_key(|&i| lib.albums[i].title.to_lowercase());
-                all
-            }
-        };
+        let mut view = self.own.album_sort.places(self.own.album_sort_back, lib);
         if let Some(source) = &self.source_filter {
             view.retain(|&i| lib.albums[i].tracks.iter().any(|&t| &lib.tracks[t].source_id == source));
         }
@@ -2327,17 +2308,16 @@ impl Shell {
 
     /// Order the Tracks page by the chosen sort.
     fn refresh_track_view(&mut self) {
-        let lib = &self.library;
-        self.track_view = match self.track_sort {
-            TrackSort::Added => lib.recent_tracks.clone(),
-            // The library is already ordered by artist, album, then track number.
-            TrackSort::Artist => (0..lib.shown_tracks).collect(),
-            TrackSort::Title => {
-                let mut all: Vec<usize> = (0..lib.shown_tracks).collect();
-                all.sort_by_cached_key(|&i| lib.tracks[i].title.to_lowercase());
-                all
-            }
+        self.track_plays = match self.own.track_sort {
+            TrackSort::Plays => sorting::plays(&self.library, &self.history),
+            _ => HashMap::new(),
         };
+        self.track_view = self.own.track_sort.places(self.own.track_sort_back, &self.library, &self.track_plays);
+    }
+
+    /// Order the Artists page by the chosen sort.
+    fn refresh_artist_view(&mut self) {
+        self.artist_view = self.own.artist_sort.places(self.own.artist_sort_back, &self.library);
     }
 
     fn save_collections(&mut self) {
@@ -6005,6 +5985,9 @@ impl Shell {
                 }
             }
             View::ServerPlaylist { source, id } => self.fetch_playlist(&source, &id, cx),
+            // What was played since counts now, and not while looking, where
+            // the tracks would move under the pointer.
+            View::Tracks if self.own.track_sort == TrackSort::Plays => self.refresh_track_view(),
             _ => {}
         }
         cx.notify();
@@ -9973,7 +9956,16 @@ impl Shell {
                 range
                     .map(|n| {
                         let index = this.track_view[n];
-                        let row = this.track_row(("all-track", n), index, None, p).on_click(cx.listener(
+                        // What the order goes by is there to be seen.
+                        let track = &this.library.tracks[index];
+                        let saying = match this.own.track_sort {
+                            TrackSort::Year => Some(track.year.map_or("–".to_string(), |year| year.to_string())),
+                            TrackSort::Plays => {
+                                Some(plural(this.track_plays.get(&index).map_or(0, |plays| *plays as usize), "play"))
+                            }
+                            _ => None,
+                        };
+                        let row = this.track_row_saying(("all-track", n), index, None, saying, p).on_click(cx.listener(
                             move |this, event, window, cx| this.clicked(this.track_view.clone(), n, event, window, cx),
                         ));
                         this.track_menu(row, index, cx)
@@ -10015,37 +10007,17 @@ impl Shell {
             ));
         list_page()
             .child(
-                h_flex()
-                    .flex_none()
-                    .px_8()
-                    .pt_8()
-                    .pb_3()
-                    .gap_4()
-                    .items_end()
-                    .justify_between()
-                    .child(
-                        v_flex().gap_1().child(headline("Tracks")).child(
-                            div().text_sm().text_color(p.on_surface_variant).child(plural(count, "track")),
-                        ),
-                    )
-                    .child(segmented(
-                        "track-sort",
-                        &["Title", "Artist", "Recently added"],
-                        match self.track_sort {
-                            TrackSort::Title => 0,
-                            TrackSort::Artist => 1,
-                            TrackSort::Added => 2,
-                        },
-                        cx.listener(|this, picked: &Vec<usize>, _, cx| {
-                            this.track_sort = match picked.first() {
-                                Some(1) => TrackSort::Artist,
-                                Some(2) => TrackSort::Added,
-                                _ => TrackSort::Title,
-                            };
-                            this.refresh_track_view();
-                            cx.notify();
-                        }),
-                    )),
+                sorted_header("Tracks", plural(count, "track"), p).child(sort_control(
+                    ("track-sort", "track-sort-back"),
+                    &TRACK_SORTS,
+                    (self.own.track_sort, self.own.track_sort_back),
+                    self.own.track_sort.said(self.own.track_sort_back),
+                    |this, sort, back| {
+                        (this.own.track_sort, this.own.track_sort_back) = (sort, back);
+                        this.refresh_track_view();
+                    },
+                    cx,
+                )),
             )
             .child(actions)
             .child(scrolling_list(list, &self.tracks_scroll, p))
@@ -10476,11 +10448,6 @@ impl Shell {
 
     fn albums_page(&self, p: Palette, cx: &mut Context<Self>) -> AnyElement {
         let grid = self.settings.albums_grid;
-        let sort = match self.album_sort {
-            AlbumSort::Added => 0,
-            AlbumSort::Title => 1,
-            AlbumSort::Artist => 2,
-        };
         let chips: Vec<_> = std::iter::once((None, "All sources".to_string()))
             .chain(self.enabled_sources().map(|s| (Some(s.id.clone()), s.label().to_string())))
             .enumerate()
@@ -10531,50 +10498,32 @@ impl Shell {
 
         list_page()
             .child(
-                h_flex()
-                    .flex_none()
-                    .px_8()
-                    .pt_8()
-                    .pb_3()
-                    .gap_4()
-                    .items_end()
-                    .justify_between()
-                    .child(
-                        v_flex().gap_1().child(headline("Albums")).child(
-                            div().text_sm().text_color(p.on_surface_variant).child(plural(count, "album")),
-                        ),
-                    )
-                    .child(
-                        h_flex()
-                            .gap_3()
-                            .items_center()
-                            .child(segmented(
-                                "album-sort",
-                                &["Recently added", "Title", "Artist"],
-                                sort,
-                                cx.listener(|this, picked: &Vec<usize>, _, cx| {
-                                    this.album_sort = match picked.first() {
-                                        Some(1) => AlbumSort::Title,
-                                        Some(2) => AlbumSort::Artist,
-                                        _ => AlbumSort::Added,
-                                    };
-                                    this.refresh_album_view();
-                                    cx.notify();
-                                }),
-                            ))
-                            .child(
-                                icon_choice(
-                                    "album-layout",
-                                    &[(Lucide::LayoutGrid, "Grid"), (Lucide::List, "List")],
-                                    if grid { 0 } else { 1 },
-                                    cx.listener(|this, picked: &Vec<usize>, _, cx| {
-                                        this.settings.albums_grid = picked.first() != Some(&1);
-                                        this.save_settings();
-                                        cx.notify();
-                                    }),
-                                ),
-                            ),
-                    ),
+                sorted_header("Albums", plural(count, "album"), p).child(
+                    h_flex()
+                        .gap_3()
+                        .items_center()
+                        .child(sort_control(
+                            ("album-sort", "album-sort-back"),
+                            &ALBUM_SORTS,
+                            (self.own.album_sort, self.own.album_sort_back),
+                            self.own.album_sort.said(self.own.album_sort_back),
+                            |this, sort, back| {
+                                (this.own.album_sort, this.own.album_sort_back) = (sort, back);
+                                this.refresh_album_view();
+                            },
+                            cx,
+                        ))
+                        .child(icon_choice(
+                            "album-layout",
+                            &[(Lucide::LayoutGrid, "Grid"), (Lucide::List, "List")],
+                            if grid { 0 } else { 1 },
+                            cx.listener(|this, picked: &Vec<usize>, _, cx| {
+                                this.settings.albums_grid = picked.first() != Some(&1);
+                                this.save_settings();
+                                cx.notify();
+                            }),
+                        )),
+                ),
             )
             .child(h_flex().flex_none().px_8().pb_4().gap_2().flex_wrap().children(chips))
             .child(if count == 0 {
@@ -10629,15 +10578,27 @@ impl Shell {
 
     fn artists_page(&self, p: Palette, cx: &mut Context<Self>) -> AnyElement {
         list_page()
-            .child(page_header(headline("Artists"), plural(self.library.artists.len(), "artist"), p))
+            .child(
+                sorted_header("Artists", plural(self.artist_view.len(), "artist"), p).pb_4().child(sort_control(
+                    ("artist-sort", "artist-sort-back"),
+                    &ARTIST_SORTS,
+                    (self.own.artist_sort, self.own.artist_sort_back),
+                    self.own.artist_sort.said(self.own.artist_sort_back),
+                    |this, sort, back| {
+                        (this.own.artist_sort, this.own.artist_sort_back) = (sort, back);
+                        this.refresh_artist_view();
+                    },
+                    cx,
+                )),
+            )
             .child(
                 scrolling_list(
                 uniform_list(
                     "artists",
-                    self.library.artists.len(),
+                    self.artist_view.len(),
                     cx.processor(move |this, range: Range<usize>, _, cx| {
                         let p = cx.m3();
-                        range.map(|i| this.artist_row(i, p, cx)).collect::<Vec<_>>()
+                        range.map(|n| this.artist_row(this.artist_view[n], p, cx)).collect::<Vec<_>>()
                     }),
                 ),
                 &self.artists_scroll,
@@ -10655,6 +10616,8 @@ impl Shell {
     fn artist_row_plain(&self, index: usize, p: Palette, cx: &mut Context<Self>) -> Stateful<Div> {
         let artist = &self.library.artists[index];
         let view = View::Artist(artist.name.clone());
+        // What the page is sorted by is there to be seen.
+        let by_tracks = self.own.artist_sort == ArtistSort::Songs;
         h_flex()
             .id(("artist-row", index))
             .h(ROW)
@@ -10682,7 +10645,11 @@ impl Shell {
                     .flex_none()
                     .text_sm()
                     .text_color(p.on_surface_variant)
-                    .child(plural(artist.albums.len(), "album")),
+                    .child(if by_tracks {
+                        plural(artist.albums.iter().map(|&album| self.library.albums[album].tracks.len()).sum(), "track")
+                    } else {
+                        plural(artist.albums.len(), "album")
+                    }),
             )
     }
 
@@ -11998,6 +11965,44 @@ fn page_header(title: impl IntoElement, detail: String, p: Palette) -> Div {
         .gap_1()
         .child(title)
         .child(div().text_sm().text_color(p.on_surface_variant).child(detail))
+}
+
+/// The title of a page that can be sorted, and how much is on it. The control
+/// that sorts it goes beside them, or under them where that is too narrow.
+fn sorted_header(title: &'static str, detail: String, p: Palette) -> Div {
+    h_flex().flex_none().flex_wrap().px_8().pt_8().pb_3().gap_x_4().gap_y_3().items_end().justify_between().child(
+        v_flex().gap_1().child(headline(title)).child(div().text_sm().text_color(p.on_surface_variant).child(detail)),
+    )
+}
+
+/// The orders of a page, and an arrow that turns the chosen one round. Another
+/// order starts out the way it is named. `said`: which way round it is now.
+fn sort_control<T: Copy + PartialEq + 'static>(
+    (id, arrow): (&'static str, &'static str),
+    sorts: &[(T, &'static str)],
+    (sort, back): (T, bool),
+    said: &'static str,
+    on_pick: impl Fn(&mut Shell, T, bool) + Copy + 'static,
+    cx: &mut Context<Shell>,
+) -> Div {
+    let pick = move |this: &mut Shell, sort: T, back: bool, cx: &mut Context<Shell>| {
+        on_pick(this, sort, back);
+        this.save_own();
+        cx.notify();
+    };
+    let picked = cx.listener(move |this, picked: &T, _, cx| {
+        if *picked != sort {
+            pick(this, *picked, false, cx);
+        }
+    });
+    h_flex()
+        .gap_1()
+        .items_center()
+        .child(
+            icon_button(arrow, Icon::new(if back { IconName::ArrowUp } else { IconName::ArrowDown }), said)
+                .on_click(cx.listener(move |this, _, _, cx| pick(this, sort, !back, cx))),
+        )
+        .child(choices(id, sorts, sort, true, picked))
 }
 
 fn headline(text: &'static str) -> Div {
