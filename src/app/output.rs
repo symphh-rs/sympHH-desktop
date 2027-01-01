@@ -140,9 +140,16 @@ impl Steps {
     /// Whether the last song may fade out under the next one. Nobody looks then
     /// whether the output still reads, so that has to be known, or not to
     /// matter: with a free place in the player nothing waits for it. `at_once`:
-    /// the next one is here, and does not find out later.
-    fn let_fade(&self, at_once: bool) -> bool {
-        self.unheard < Self::UNHEARD || at_once && self.since < Self::LATE
+    /// the next one is here, and does not find out later. `within`: it goes on
+    /// from a place within the song, which `launch` does with a cut, and a cut
+    /// waits for the output.
+    fn let_fade(&self, at_once: bool, within: bool) -> bool {
+        !within && (self.unheard < Self::UNHEARD || at_once && self.since < Self::LATE)
+    }
+
+    /// Whether the output read a moment ago, so that a seek will not wait for it.
+    fn reads(&self) -> bool {
+        self.since < Self::LATE || !self.still_fades().is_zero()
     }
 
     /// A song is put on that begins once the last one is down, in so many seconds.
@@ -294,7 +301,11 @@ impl Shell {
     /// stopped.
     pub(super) fn make_way(&mut self, at_once: bool) -> Option<f32> {
         let (skip, _) = self.own.cuts();
-        let fades = skip > 0. && self.steps.let_fade(at_once) && !self.may_have_stopped();
+        let within = self.pending_seek.is_some();
+        // A song of somebody who is listened along with begins within as well,
+        // but behind the one that fades out.
+        let known = !self.company.leads() || self.steps.reads();
+        let fades = skip > 0. && known && self.steps.let_fade(at_once, within) && !self.may_have_stopped();
         let player = self.player.as_ref()?;
         if fades {
             self.steps.go_down(self.playing && !player.finished(), skip);
@@ -631,17 +642,33 @@ mod tests {
         steps.look(start);
         steps.begin_softly(0.5);
         steps.look(start);
-        assert!(steps.let_fade(true), "it read a moment ago");
-        assert!(!steps.let_fade(false), "but who knows, once the song has come");
+        assert!(steps.let_fade(true, false), "it read a moment ago");
+        assert!(!steps.let_fade(false, false), "but who knows, once the song has come");
         steps.begin_softly(0.5);
         steps.look(start);
-        assert!(!steps.let_fade(true));
+        assert!(!steps.let_fade(true, false));
         steps.look(Some(Duration::from_millis(50)));
-        assert!(steps.let_fade(false), "one of them sounds");
+        assert!(steps.let_fade(false, false), "one of them sounds");
         // A single song may come as late as it likes.
         steps.begin_softly(0.5);
         (0..100).for_each(|_| steps.look(None));
-        assert!(steps.let_fade(false));
+        assert!(steps.let_fade(false, false));
+        assert!(!steps.let_fade(false, true) && !steps.let_fade(true, true), "taken up within, it is waited for");
+    }
+
+    #[test]
+    fn a_song_waits_for_a_fade_to_begin_further_on_only_if_the_output_reads() {
+        let mut steps = Steps::default();
+        steps.look(Some(Duration::from_secs(10)));
+        assert!(steps.reads());
+        // It is told to fade out, and the next one takes longer than that.
+        steps.go_down(true, 0.5);
+        (0..4).for_each(|_| steps.look(None));
+        assert!(steps.reads(), "it still fades");
+        steps.down = Some(Instant::now());
+        assert!(!steps.reads(), "nobody has looked for a while");
+        steps.look(Some(Duration::from_secs(1)));
+        assert!(steps.reads());
     }
 
     #[test]

@@ -50,13 +50,10 @@ impl Shell {
     /// Enter in the name field does what the button beside it does.
     pub(super) fn watch_playlist_name(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let field = self.new_playlist.clone();
-        self._subscriptions.push(cx.subscribe_in(&field, window, |this, _, event: &InputEvent, window, cx| match event {
-            InputEvent::PressEnter { .. } => this.take_name(window, cx),
-            // So that typing takes the place of the old name.
-            InputEvent::Focus if matches!(this.asking, Some(Asking::Rename(_))) => {
-                window.dispatch_action(Box::new(input::SelectAll), cx)
+        self._subscriptions.push(cx.subscribe_in(&field, window, |this, _, event: &InputEvent, window, cx| {
+            if matches!(event, InputEvent::PressEnter { .. }) {
+                this.take_name(window, cx);
             }
-            _ => {}
         }));
     }
 
@@ -64,7 +61,11 @@ impl Shell {
         self.stop_asking(window, cx);
         if let Asking::Rename(id) = &asking {
             let Some(name) = self.playlist(id).map(|list| list.name.clone()) else { return };
-            self.new_playlist.update(cx, |input, cx| input.set_value(name, window, cx));
+            self.new_playlist.update(cx, |input, cx| {
+                input.set_value(name, window, cx);
+                // So that typing takes the place of the old name.
+                input.select_all(window, cx);
+            });
         }
         if !matches!(asking, Asking::Delete(_)) {
             // The menu this was chosen from gives the focus back as it closes.

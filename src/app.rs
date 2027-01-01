@@ -1715,7 +1715,9 @@ impl Shell {
         this.watch_equaliser(window, cx);
         this.restore_session(window, cx);
         // By now all of them have been asked for.
-        this.files.unread(config::unread_files());
+        if this.files.unread(config::unread_files()) {
+            this.save_settings();
+        }
         this.notice = this.files.said();
         this.plan_start();
         for source in this.enabled_sources().cloned().collect::<Vec<_>>() {
