@@ -82,6 +82,11 @@ is untested and there is no macOS build yet.
   half of it, or four minutes, has been heard; a Jellyfin server judges that
   itself from where the song stopped. A switch in Settings, under Library,
   turns it off.
+- **Listening along.** See who else on your Navidrome server has a song on, and
+  play the same with them: it starts where they are, and their skips, seeks,
+  pauses and speed are followed. They choose the songs; your own queue comes
+  back when you leave. Needs Navidrome 0.62 or later, and for them an app that
+  tells the server what it plays, as sympHH does.
 - **Smaller copies from your server.** In Settings, under Library, Streaming
   format has a Navidrome, other Subsonic or Jellyfin server send each song as
   Opus, AAC or MP3 in place of the song's own file, at a bitrate you choose
