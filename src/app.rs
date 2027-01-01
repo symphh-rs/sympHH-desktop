@@ -4,6 +4,7 @@
 mod equaliser;
 mod headphones;
 mod queue;
+mod volume;
 
 use std::collections::{HashMap, HashSet};
 use std::ops::Range;
@@ -124,13 +125,14 @@ const SETTINGS_TABS: [&str; 8] =
 /// The choices of the sleep timer. `Shell::set_sleep` knows them by their place.
 const SLEEP_CHOICES: [&str; 5] = ["Off", "15 min", "30 min", "60 min", "End of track"];
 
-/// Every shortcut, in the order the Settings page lists them.
+/// Every shortcut, in the order the Settings page lists them. `{step}` stands
+/// for the chosen number of seconds.
 const SHORTCUTS: [(&str, &str); 24] = [
     ("space", "Play or pause"),
     (sec!("right"), "Next track"),
     (sec!("left"), "Previous track"),
-    ("right", "Forward 5 seconds"),
-    ("left", "Back 5 seconds"),
+    ("right", "Forward {step} seconds"),
+    ("left", "Back {step} seconds"),
     (sec!("up"), "Volume up"),
     (sec!("down"), "Volume down"),
     ("m", "Mute"),
@@ -151,6 +153,11 @@ const SHORTCUTS: [(&str, &str); 24] = [
     (sec!(","), "Settings"),
     (sec!("/"), "Show these shortcuts"),
 ];
+
+/// What a shortcut does, with Left and Right jumping by `step` seconds.
+fn shortcut_does(what: &str, step: u32) -> String {
+    what.replace("{step}", &step.to_string())
+}
 
 /// Free services sympHH asks for things, run by other people at their own cost.
 /// Someone sympHH has to thank: what for in a word or two, who, what for in
@@ -4441,7 +4448,7 @@ impl Shell {
 
     /// A cheap fingerprint of everything the session file records.
     fn session_mark(&self, cx: &App) -> (u64, usize, u32, bool, bool, u32) {
-        let volume = (single(self.volume.read(cx).value()) * 100.).round() as u32;
+        let volume = (self.volume_to_remember(cx) * 100.).round() as u32;
         // Position within the track is saved every five seconds.
         (self.queue_rev, self.position, self.elapsed / 5, self.shuffle, self.settings.playback.repeat != Repeat::Off, volume)
     }
@@ -4459,7 +4466,7 @@ impl Shell {
             elapsed: self.elapsed,
             shuffle: self.shuffle,
             repeat: self.settings.playback.repeat != Repeat::Off,
-            volume: Some(single(self.volume.read(cx).value())),
+            volume: Some(self.volume_to_remember(cx)),
         };
         if let Err(err) = config::save_session(&session) {
             log::warn!("saving the session: {err:#}");
@@ -4485,7 +4492,7 @@ impl Shell {
     fn handle_media_commands(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(media) = &self.media else { return };
         for event in media.poll() {
-            use media::{Event, SeekDirection};
+            use media::Event;
             match event {
                 Event::Play if !self.playing => self.toggle_play(window, cx),
                 Event::Pause if self.playing => self.toggle_play(window, cx),
@@ -4497,10 +4504,6 @@ impl Shell {
                     self.publish_media();
                     cx.notify();
                 }
-                Event::Seek(SeekDirection::Forward) => self.seek_by(5., cx),
-                Event::Seek(SeekDirection::Backward) => self.seek_by(-5., cx),
-                Event::SeekBy(SeekDirection::Forward, by) => self.seek_by(by.as_secs_f32(), cx),
-                Event::SeekBy(SeekDirection::Backward, by) => self.seek_by(-by.as_secs_f32(), cx),
                 Event::SetPosition(position) => {
                     let now = self.player.as_ref().map(|p| p.position().as_secs_f32()).unwrap_or(0.);
                     self.seek_by(position.0.as_secs_f32() - now, cx);
@@ -4509,7 +4512,11 @@ impl Shell {
                     self.muted = None;
                     self.set_volume(volume as f32, window, cx);
                 }
-                _ => {}
+                event => {
+                    if let Some(by) = media::moves_by(&event, self.settings.playback.seek_step) {
+                        self.seek_by(by, cx);
+                    }
+                }
             }
         }
     }
@@ -6418,14 +6425,7 @@ impl Shell {
             })
         };
         let volume_pill = pill("page-volume", Side::Right)
-            .child(
-                icon_button(
-                    "page-mute",
-                    if volume <= 0. { Lucide::VolumeX } else { Lucide::Volume2 },
-                    if self.muted.is_some() { "Unmute" } else { "Mute" },
-                )
-                .on_click(cx.listener(|this, _, window, cx| this.toggle_mute(window, cx))),
-            )
+            .child(self.mute_button("page-mute", cx))
             .child(value(if self.muted.is_some() { "Muted".to_string() } else { format!("{:.0}%", volume * 100.) }))
             .children(reveal("page-volume", Side::Right, Slider::new(&self.volume).accessibility_label("Volume")));
         // Mirrored, so this one opens towards the middle too. Whether the pitch
@@ -8476,14 +8476,14 @@ impl Shell {
 
     /// The Ctrl+/ overlay listing every shortcut. Click outside or press Escape to close.
     fn shortcuts_overlay(&self, p: Palette, cx: &mut Context<Self>) -> impl IntoElement {
-        let half = SHORTCUTS.len().div_ceil(2);
+        let (half, step) = (SHORTCUTS.len().div_ceil(2), self.settings.playback.seek_step);
         let column = |rows: &[(&'static str, &'static str)]| {
             v_flex().flex_1().gap_3().children(rows.iter().map(|(keys, what)| {
                 h_flex()
                     .gap_4()
                     .justify_between()
                     .items_center()
-                    .child(div().text_sm().child(*what))
+                    .child(div().text_sm().child(shortcut_does(what, step)))
                     .children(Keystroke::parse(keys).ok().map(Kbd::new))
             }))
         };
@@ -8592,7 +8592,7 @@ impl Shell {
             "Equaliser" => self.equaliser_settings(p, cx),
             "Lyrics" => vec![self.lyrics_settings(p, cx), self.dictionary_settings(p, cx)],
             "Library" => vec![self.library_settings(p, cx)],
-            "Shortcuts" => vec![shortcut_settings()],
+            "Shortcuts" => vec![shortcut_settings(self.settings.playback.seek_step)],
             _ => Vec::new(),
         }
     }
@@ -11165,7 +11165,7 @@ impl Shell {
                     .gap_3()
                     .items_center()
                     .when_some(source, |d, label| d.child(chip(label, p)))
-                    .child(Icon::new(Lucide::Volume2).small().text_color(p.on_surface_variant))
+                    .child(self.mute_button("bar-mute", cx))
                     // The now-playing page has its own volume slider, and two
                     // sliders drawn from one state fight over where it is.
                     .child(div().w(px(112.)).when(self.view != View::Player, |d| {
@@ -12525,14 +12525,15 @@ impl SettingsCard {
 }
 
 /// The Shortcuts tab: every key and what it does.
-fn shortcut_settings() -> SettingsCard {
+fn shortcut_settings(step: u32) -> SettingsCard {
     SettingsCard::new("Shortcuts", "Keyboard shortcuts").children(SHORTCUTS.iter().map(|(keys, what)| {
+        let what = shortcut_does(what, step);
         let row = h_flex()
             .justify_between()
             .items_center()
-            .child(div().child(*what))
+            .child(div().child(what.clone()))
             .children(Keystroke::parse(keys).ok().map(Kbd::new));
-        Setting::new(&[what, keys], row).apart(px(12.))
+        Setting::new(&[&what, keys], row).apart(px(12.))
     }))
 }
 
@@ -12833,7 +12834,7 @@ mod tests {
         artist_tracks, colour_pieces, drifted, follows_on, held_tracks, mixed, no_rows_text, seek_redraw, server_playlist_detail, thin_out,
         unknown_tracks, wanted_pictures, gains_to_set, copy_to_ask, still_wanted,
         Length, SHORTCUTS, Setting, SettingControl as _, SettingsCard, Styled as _, div, relative, segmented,
-        settings_column, shortcut_settings,
+        settings_column, shortcut_does, shortcut_settings,
     };
     use crate::sources::{Codec, Conversion};
 
@@ -13661,8 +13662,12 @@ mod tests {
     #[test]
     fn every_shortcut_is_found_by_what_it_does() {
         for (_, what) in SHORTCUTS {
-            assert!(shortcut_settings().found(what).is_some(), "{what}");
+            let what = shortcut_does(what, 5);
+            assert!(shortcut_settings(5).found(&what).is_some(), "{what}");
         }
-        assert_eq!(shortcut_settings().found("mute").map(|card| card.settings.len()), Some(1));
+        let found = |query, step| shortcut_settings(step).found(query).map_or(0, |card| card.settings.len());
+        assert_eq!(found("mute", 5), 1);
+        // The arrow keys say how far they jump.
+        assert_eq!((found("30 seconds", 30), found("5 seconds", 30)), (2, 0));
     }
 }

@@ -19,6 +19,7 @@ gpui_kit::assets::icon_assets!(
         Repeat,
         Repeat1,
         Timer,
+        Volume1,
         Volume2,
         VolumeX,
         Gauge,

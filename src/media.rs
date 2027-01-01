@@ -110,6 +110,20 @@ impl Media {
     }
 }
 
+/// How many seconds a command moves the song on, or back when it is less than
+/// nothing. `step` is for a command that does not say how far.
+pub fn moves_by(event: &Event, step: u32) -> Option<f32> {
+    let (way, by) = match event {
+        Event::Seek(way) => (way, step as f32),
+        Event::SeekBy(way, by) => (way, by.as_secs_f32()),
+        _ => return None,
+    };
+    Some(match way {
+        SeekDirection::Forward => by,
+        SeekDirection::Backward => -by,
+    })
+}
+
 /// The name this copy goes by on the session bus, after
 /// `org.mpris.MediaPlayer2.`: the plain one, or, when a copy of the app that
 /// is already running has that, the one MPRIS gives a further instance.
@@ -156,6 +170,17 @@ fn is_news(told: &mut Option<Details>, now: Details) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_seek_goes_as_far_as_it_says_or_else_by_the_chosen_step() {
+        use SeekDirection::{Backward, Forward};
+        assert_eq!(moves_by(&Event::Seek(Forward), 30), Some(30.));
+        assert_eq!(moves_by(&Event::Seek(Backward), 30), Some(-30.));
+        let two = Duration::from_secs(2);
+        assert_eq!(moves_by(&Event::SeekBy(Forward, two), 30), Some(2.));
+        assert_eq!(moves_by(&Event::SeekBy(Backward, two), 30), Some(-2.));
+        assert_eq!(moves_by(&Event::Next, 30), None);
+    }
 
     #[test]
     fn a_copy_alone_goes_by_the_plain_name() {
