@@ -1,8 +1,125 @@
 //! What plays after what. Plain rules over places in the queue, with nothing
 //! in them of the sound or the window, so that they can be tested as they are.
 
+use std::borrow::Borrow;
+use std::collections::HashSet;
+use std::ops::{Deref, DerefMut};
+use std::sync::atomic::{AtomicU64, Ordering};
+
 use crate::config::Repeat;
 use crate::library::Track;
+
+/// The number of a song in the queue.
+pub type Id = u64;
+
+/// A song in the queue. It has a number of its own, which no other has or
+/// gets: places change, and a song can be in the queue twice.
+#[derive(Clone, Debug)]
+pub struct Entry {
+    pub id: Id,
+    pub track: Track,
+}
+
+impl From<Track> for Entry {
+    fn from(track: Track) -> Self {
+        static NEXT: AtomicU64 = AtomicU64::new(1);
+        Self { id: NEXT.fetch_add(1, Ordering::Relaxed), track }
+    }
+}
+
+impl Deref for Entry {
+    type Target = Track;
+
+    fn deref(&self) -> &Track {
+        &self.track
+    }
+}
+
+impl DerefMut for Entry {
+    fn deref_mut(&mut self) -> &mut Track {
+        &mut self.track
+    }
+}
+
+impl Borrow<Track> for Entry {
+    fn borrow(&self) -> &Track {
+        &self.track
+    }
+}
+
+pub fn ids(queue: &[Entry]) -> Vec<Id> {
+    queue.iter().map(|entry| entry.id).collect()
+}
+
+/// Which songs of the queue were on, and in which order.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Heard {
+    /// The way the music took. Songs can come up in it again.
+    way: Vec<Id>,
+    /// Where on it the song is that is on: Previous goes back on it.
+    at: usize,
+    /// Those that had their turn since all had.
+    once: HashSet<Id>,
+}
+
+impl Heard {
+    /// How many songs back the way is known.
+    const MOST: usize = 1000;
+
+    /// The song with this number is on now.
+    pub fn began(&mut self, id: Id, queue: &[Id]) {
+        if self.way.get(self.at) == Some(&id) {
+            return;
+        }
+        if let Some(next) = self.next_on_way(queue, self.way.get(self.at)).filter(|next| self.way[*next] == id) {
+            self.at = next;
+            return;
+        }
+        // All had their turn, so a new round begins with this one.
+        if queue.iter().all(|id| self.once.contains(id)) {
+            self.once.clear();
+        }
+        self.once.insert(id);
+        self.at = (self.at + 1).min(self.way.len());
+        self.way.insert(self.at, id);
+        if self.way.len() > Self::MOST && self.at > 0 {
+            self.way.remove(0);
+            self.at -= 1;
+        }
+    }
+
+    /// Where on the way the next song is that is still in the queue, and not
+    /// the one that is on.
+    fn next_on_way(&self, queue: &[Id], playing: Option<&Id>) -> Option<usize> {
+        (self.at + 1..self.way.len()).find(|n| Some(&self.way[*n]) != playing && queue.contains(&self.way[*n]))
+    }
+
+    /// The place in the queue of the song that was on before this one. None
+    /// where there was none, or none that is still there.
+    pub fn go_back(&mut self, queue: &[Id]) -> Option<usize> {
+        let playing = self.way.get(self.at).copied();
+        let before = (0..self.at).rev().find(|n| Some(self.way[*n]) != playing && queue.contains(&self.way[*n]))?;
+        self.at = before;
+        queue.iter().position(|id| *id == self.way[before])
+    }
+
+    /// A song is picked by hand: what was on after this one is not gone
+    /// through again.
+    pub fn leave_way(&mut self) {
+        self.way.truncate(self.at + 1);
+    }
+}
+
+/// What decides which song follows.
+#[derive(Clone, Copy)]
+pub struct Order<'a> {
+    pub queue: &'a [Id],
+    pub heard: &'a Heard,
+    pub shuffle: bool,
+    /// Shuffle plays every song once before one comes again.
+    pub once: bool,
+    pub repeat: Repeat,
+}
 
 /// Where things are in the queue. They move along when songs are put in or
 /// taken out.
@@ -17,12 +134,18 @@ pub struct Places {
     pub asked: usize,
 }
 
+/// Whether Previous starts the song over, `elapsed` seconds into it, and does
+/// not go back yet.
+pub fn starts_over(elapsed: u32, restarts: bool) -> bool {
+    restarts && elapsed > 3
+}
+
 /// Where Previous goes, `elapsed` seconds into the song at `position`. As in
 /// most players the song starts over first, if it `restarts`, and a second
 /// press goes back.
 pub fn before(len: usize, position: usize, elapsed: u32, restarts: bool) -> usize {
     match position {
-        _ if restarts && elapsed > 3 => position,
+        _ if starts_over(elapsed, restarts) => position,
         0 => len.saturating_sub(1),
         _ => position - 1,
     }
@@ -40,8 +163,9 @@ pub fn follows_on(song: &Track, next: &Track) -> bool {
 
 /// Whether the song at `n` plays as part of its album: the one in front of it or
 /// behind it in the queue is its neighbour there too, and is not picked by chance.
-pub fn in_order(queue: &[Track], n: usize, shuffle: bool) -> bool {
-    let follow = |first: usize| matches!(queue.get(first..first + 2), Some([song, next]) if follows_on(song, next));
+pub fn in_order<T: Borrow<Track>>(queue: &[T], n: usize, shuffle: bool) -> bool {
+    let follow =
+        |first: usize| matches!(queue.get(first..first + 2), Some([song, next]) if follows_on(song.borrow(), next.borrow()));
     !shuffle && (follow(n) || n.checked_sub(1).is_some_and(follow))
 }
 
@@ -51,43 +175,52 @@ fn asked_first(position: usize, asked: usize, len: usize) -> Option<usize> {
 }
 
 impl Places {
-    /// Where a queue of `len` songs goes from the playing one. `auto` is for a
-    /// song ending on its own; a skip by hand ignores repeat-one, and goes
-    /// round at the end. `random` gives a number below the one it gets.
-    pub fn follower(
-        &self,
-        len: usize,
-        shuffle: bool,
-        repeat: Repeat,
-        auto: bool,
-        random: impl FnOnce(usize) -> usize,
-    ) -> Option<usize> {
+    /// The songs one of which follows the playing one: several where chance
+    /// picks. `auto` is for a song ending on its own; a skip by hand ignores
+    /// repeat-one, and goes round at the end.
+    fn followers(&self, order: &Order, auto: bool) -> Vec<usize> {
+        let Order { queue, heard, shuffle, once, repeat } = *order;
+        let len = queue.len();
         if len == 0 {
-            return None;
+            return Vec::new();
         }
         if auto && repeat == Repeat::One {
-            return Some(self.position);
+            return vec![self.position];
         }
         if let Some(asked) = asked_first(self.position, self.asked, len) {
-            return Some(asked);
+            return vec![asked];
         }
+        let round = repeat == Repeat::All || !auto;
         if shuffle && len > 1 {
-            let pick = random(len - 1);
-            return Some(if pick >= self.position { pick + 1 } else { pick });
+            // After Previous it goes on the way it went before.
+            let next = heard.next_on_way(queue, queue.get(self.position)).map(|n| heard.way[n]);
+            if let Some(next) = next.and_then(|next| queue.iter().position(|id| *id == next)) {
+                return vec![next];
+            }
+            let others = (0..len).filter(|n| *n != self.position);
+            if !once {
+                return others.collect();
+            }
+            let left: Vec<usize> = others.clone().filter(|n| !heard.once.contains(&queue[*n])).collect();
+            return if left.is_empty() && round { others.collect() } else { left };
         }
         if self.position + 1 < len {
-            return Some(self.position + 1);
+            return vec![self.position + 1];
         }
-        (repeat == Repeat::All || !auto).then_some(0)
+        if round { vec![0] } else { Vec::new() }
+    }
+
+    /// Where the queue goes from the playing song. `random` gives a number
+    /// below the one it gets.
+    pub fn follower(&self, order: &Order, auto: bool, random: impl FnOnce(usize) -> usize) -> Option<usize> {
+        let of = self.followers(order, auto);
+        if of.len() > 1 { of.get(random(of.len())).copied() } else { of.first().copied() }
     }
 
     /// Whether the song that is next up is still right. Under shuffle that is
     /// any that chance could have picked.
-    pub fn next_stays(&self, len: usize, shuffle: bool, repeat: Repeat) -> bool {
-        self.next_up.is_some_and(|next| {
-            let the_same = |_| next - usize::from(next > self.position);
-            self.follower(len, shuffle, repeat, true, the_same) == Some(next)
-        })
+    pub fn next_stays(&self, order: &Order) -> bool {
+        self.next_up.is_some_and(|next| self.followers(order, true).contains(&next))
     }
 
     /// The song at `next` has its turn.
@@ -128,6 +261,34 @@ impl Places {
         }
     }
 
+    /// Move a song that is not the playing one, so that it is at `to` then.
+    /// Among those asked for it is one of them.
+    pub fn move_to<T>(&mut self, queue: &mut Vec<T>, from: usize, to: usize) {
+        if from == self.position || from == to || from.max(to) >= queue.len() {
+            return;
+        }
+        let was_next = self.next_up == Some(from);
+        let was_asked = (self.position + 1..=self.position + self.asked).contains(&from);
+        let song = self.take_out(queue, from);
+        // The last of them stays one where it was one before.
+        let last = self.position + self.asked + usize::from(was_asked);
+        if to > self.position {
+            self.asked += usize::from(to <= last);
+        }
+        self.put_in(queue, to, song);
+        if was_next {
+            self.next_up = Some(to);
+        }
+    }
+
+    /// Put a song in at this place, in front of the playing one where that is
+    /// its own.
+    fn put_in<T>(&mut self, queue: &mut Vec<T>, at: usize, song: T) {
+        self.position += usize::from(at <= self.position);
+        self.next_up = self.next_up.map(|next| next + usize::from(next >= at));
+        queue.insert(at, song);
+    }
+
     /// Take a song out that is not the playing one.
     pub fn take_out<T>(&mut self, queue: &mut Vec<T>, from: usize) -> T {
         if from > self.position && from <= self.position + self.asked {
@@ -146,6 +307,26 @@ mod tests {
     use crate::library::Locator;
 
     const HERE: Places = Places { position: 0, next_up: None, asked: 0 };
+
+    /// Songs that are numbered as they stand, none of which was heard yet.
+    fn follower(
+        places: &Places,
+        len: usize,
+        shuffle: bool,
+        repeat: Repeat,
+        auto: bool,
+        random: impl FnOnce(usize) -> usize,
+    ) -> Option<usize> {
+        places.follower(&Order { queue: &numbered(len), heard: &Heard::default(), shuffle, once: false, repeat }, auto, random)
+    }
+
+    fn next_stays(places: &Places, len: usize, shuffle: bool, repeat: Repeat) -> bool {
+        places.next_stays(&Order { queue: &numbered(len), heard: &Heard::default(), shuffle, once: false, repeat })
+    }
+
+    fn numbered(len: usize) -> Vec<Id> {
+        (0..len as Id).collect()
+    }
 
     fn never(_: usize) -> usize {
         panic!("nothing random was wanted")
@@ -208,7 +389,7 @@ mod tests {
         let mixed = [on(1, 7, "Studio"), on(1, 2, "Live"), on(1, 3, "Live"), on(1, 9, "Studio"), on(1, 1, "Live"), on(1, 3, "Live")];
         assert_eq!(in_order(&mixed, false), [false, true, true, false, false, false]);
         assert_eq!(in_order(&album[..1], false), [false]);
-        assert!(!super::in_order(&[], 0, false) && !super::in_order(&album, 9, false), "no such song");
+        assert!(!super::in_order::<Track>(&[], 0, false) && !super::in_order(&album, 9, false), "no such song");
     }
 
     #[test]
@@ -237,23 +418,23 @@ mod tests {
     #[test]
     fn a_queue_ends_or_goes_round() {
         let at = |position| Places { position, ..HERE };
-        assert_eq!(at(0).follower(3, false, Repeat::Off, true, never), Some(1));
-        assert_eq!(at(2).follower(3, false, Repeat::Off, true, never), None);
-        assert_eq!(at(2).follower(3, false, Repeat::All, true, never), Some(0));
-        assert_eq!(at(2).follower(3, false, Repeat::Off, false, never), Some(0), "Next goes round by hand");
-        assert_eq!(at(0).follower(0, false, Repeat::All, true, never), None);
+        assert_eq!(follower(&at(0), 3, false, Repeat::Off, true, never), Some(1));
+        assert_eq!(follower(&at(2), 3, false, Repeat::Off, true, never), None);
+        assert_eq!(follower(&at(2), 3, false, Repeat::All, true, never), Some(0));
+        assert_eq!(follower(&at(2), 3, false, Repeat::Off, false, never), Some(0), "Next goes round by hand");
+        assert_eq!(follower(&at(0), 0, false, Repeat::All, true, never), None);
     }
 
     #[test]
     fn shuffle_never_picks_the_playing_song() {
         for pick in 0..3 {
-            let next = Places { position: 2, ..HERE }.follower(4, true, Repeat::Off, true, |below| {
+            let next = follower(&Places { position: 2, ..HERE }, 4, true, Repeat::Off, true, |below| {
                 assert_eq!(below, 3);
                 pick
             });
             assert_ne!(next, Some(2));
         }
-        assert_eq!(HERE.follower(1, true, Repeat::Off, true, never), None, "one song cannot be shuffled");
+        assert_eq!(follower(&HERE, 1, true, Repeat::Off, true, never), None, "one song cannot be shuffled");
     }
 
     #[test]
@@ -262,12 +443,12 @@ mod tests {
         places.play_next(&mut songs, vec!['x', 'y', 'z']);
         assert_eq!(told(&places, &songs), ("abxyzcde".into(), 'b', None, 3));
         for expected in ['x', 'y', 'z'] {
-            let next = places.follower(songs.len(), true, Repeat::Off, true, never).expect("one follows");
+            let next = follower(&places, songs.len(), true, Repeat::Off, true, never).expect("one follows");
             assert_eq!(songs[next], expected);
             places.go_on_to(next);
         }
         assert_eq!(places.asked, 0);
-        assert_eq!(places.follower(songs.len(), true, Repeat::Off, true, |_| 0), Some(0));
+        assert_eq!(follower(&places, songs.len(), true, Repeat::Off, true, |_| 0), Some(0));
     }
 
     #[test]
@@ -300,8 +481,8 @@ mod tests {
     fn repeating_a_song_goes_before_what_was_asked_for_until_next_is_pressed() {
         let places = Places { position: 1, next_up: None, asked: 1 };
         for shuffle in [false, true] {
-            assert_eq!(places.follower(4, shuffle, Repeat::One, true, never), Some(1));
-            assert_eq!(places.follower(4, shuffle, Repeat::One, false, never), Some(2));
+            assert_eq!(follower(&places, 4, shuffle, Repeat::One, true, never), Some(1));
+            assert_eq!(follower(&places, 4, shuffle, Repeat::One, false, never), Some(2));
         }
         let mut again = places;
         again.go_on_to(1);
@@ -324,7 +505,7 @@ mod tests {
         for shuffle in [false, true] {
             let (mut places, mut songs) = queue("a", 'a', None);
             places.play_next(&mut songs, vec!['x']);
-            assert_eq!(places.follower(2, shuffle, Repeat::Off, true, never), Some(1));
+            assert_eq!(follower(&places, 2, shuffle, Repeat::Off, true, never), Some(1));
             places.go_on_to(1);
             assert_eq!(told(&places, &songs), ("ax".into(), 'x', None, 0));
         }
@@ -358,13 +539,13 @@ mod tests {
         // It cannot be taken back, so what was asked for comes behind it.
         places.move_up(&mut songs, 0);
         assert_eq!(told(&places, &songs), ("bcax".into(), 'c', Some('a'), 2));
-        assert!(places.next_stays(4, false, Repeat::Off));
+        assert!(next_stays(&places, 4, false, Repeat::Off));
     }
 
     #[test]
     fn a_lined_up_song_stays_only_while_it_is_the_right_one() {
         let (places, songs) = queue("abcd", 'b', Some('c'));
-        let stays = |places: &Places, len, shuffle, repeat| places.next_stays(len, shuffle, repeat);
+        let stays = |places: &Places, len, shuffle, repeat| next_stays(places, len, shuffle, repeat);
         assert!(stays(&places, 4, false, Repeat::Off));
         assert!(!stays(&places, 4, false, Repeat::One), "the playing one is to be repeated now");
         // Put behind the last song, or asked for: another one follows.
@@ -384,5 +565,197 @@ mod tests {
             let picked = Places { position: 1, next_up: Some(next), asked: 0 };
             assert_eq!(stays(&picked, 4, true, Repeat::Off), next != 1, "{next}");
         }
+    }
+
+    /// A queue that is played under shuffle, with a repeatable stand-in for
+    /// the player's random numbers.
+    struct Played {
+        queue: Vec<Id>,
+        places: Places,
+        heard: Heard,
+        once: bool,
+        repeat: Repeat,
+        rng: u64,
+    }
+
+    impl Played {
+        fn new(len: usize, once: bool, repeat: Repeat) -> Self {
+            let mut this = Self { queue: numbered(len), places: HERE, heard: Heard::default(), once, repeat, rng: 0x9E37_79B9_7F4A_7C15 };
+            this.begins();
+            this
+        }
+
+        fn playing(&self) -> Id {
+            self.queue[self.places.position]
+        }
+
+        fn begins(&mut self) {
+            self.heard.began(self.playing(), &self.queue);
+        }
+
+        /// The next song starts, as one ends or, not `auto`, by hand.
+        fn next(&mut self, auto: bool) -> Option<Id> {
+            let Self { queue, places, heard, once, repeat, rng } = self;
+            let order = Order { queue, heard, shuffle: true, once: *once, repeat: *repeat };
+            let next = places.follower(&order, auto, |below| {
+                *rng ^= *rng << 13;
+                *rng ^= *rng >> 7;
+                *rng ^= *rng << 17;
+                (*rng % below as u64) as usize
+            })?;
+            self.places.go_on_to(next);
+            self.begins();
+            Some(self.playing())
+        }
+
+        fn previous(&mut self) -> Option<Id> {
+            let before = self.heard.go_back(&self.queue)?;
+            self.places.jump_to(before);
+            self.begins();
+            Some(self.playing())
+        }
+
+        fn rest(&mut self) -> Vec<Id> {
+            std::iter::from_fn(|| self.next(true)).take(1000).collect()
+        }
+    }
+
+    fn sorted(mut ids: Vec<Id>) -> Vec<Id> {
+        ids.sort_unstable();
+        ids
+    }
+
+    #[test]
+    fn shuffle_can_play_every_song_once() {
+        let mut played = Played::new(100, true, Repeat::Off);
+        let rest = played.rest();
+        assert_ne!(rest, sorted(rest.clone()), "by chance");
+        assert_eq!(sorted(rest), (1..100).collect::<Vec<_>>());
+        // By hand it goes round, and then each has its turn again.
+        let first = played.next(false).expect("one follows");
+        let again = played.rest();
+        assert_eq!(again.len(), 99);
+        assert!(!again.contains(&first));
+        // Without it songs come twice, and it never ends.
+        assert_eq!(Played::new(100, false, Repeat::Off).rest().len(), 1000);
+    }
+
+    #[test]
+    fn repeating_the_queue_starts_it_over_with_another_song() {
+        for seed in 1..50 {
+            let mut played = Played::new(5, true, Repeat::All);
+            played.rng = seed;
+            let mut all = vec![0];
+            all.extend((0..24).map(|_| played.next(true).expect("it goes on")));
+            assert!(all.windows(2).all(|two| two[0] != two[1]), "{all:?}");
+            for round in all.chunks(5) {
+                assert_eq!(sorted(round.to_vec()), [0, 1, 2, 3, 4], "{all:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_changed_queue_still_has_every_song_once() {
+        let mut played = Played::new(20, true, Repeat::Off);
+        let mut all = vec![played.playing()];
+        all.extend((0..8).map(|_| played.next(true).unwrap()));
+        // Songs are added, one that was heard is moved, and one is taken out
+        // that was not.
+        played.queue.extend([100, 101]);
+        let heard = played.queue.iter().position(|id| *id == all[3]).unwrap();
+        let heard = if heard == played.places.position { 0 } else { heard };
+        played.places.move_to(&mut played.queue, heard, 12);
+        let gone = (0..20).find(|id| !all.contains(id)).unwrap();
+        let at = played.queue.iter().position(|id| *id == gone).unwrap();
+        played.places.take_out(&mut played.queue, at);
+        all.extend(played.rest());
+        let wanted: Vec<Id> = (0..20).filter(|id| *id != gone).chain([100, 101]).collect();
+        assert_eq!(sorted(all), wanted);
+    }
+
+    #[test]
+    fn previous_goes_the_way_back_and_next_forward_again() {
+        for once in [false, true] {
+            let mut played = Played::new(50, once, Repeat::Off);
+            let way: Vec<Id> = std::iter::once(0).chain((0..6).map(|_| played.next(true).unwrap())).collect();
+            let back: Vec<Id> = (0..3).map(|_| played.previous().unwrap()).collect();
+            assert_eq!(back, [way[5], way[4], way[3]]);
+            let forward: Vec<Id> = [false, true, false].map(|auto| played.next(auto).unwrap()).into();
+            assert_eq!(forward, way[4..]);
+            // Then it picks anew.
+            let next = played.next(true).unwrap();
+            assert!(!once || !way.contains(&next));
+            // All the way back, and no further.
+            let back: Vec<Id> = std::iter::from_fn(|| played.previous()).collect();
+            assert_eq!(back, way.iter().rev().copied().collect::<Vec<_>>());
+        }
+    }
+
+    #[test]
+    fn a_song_that_is_gone_is_left_out_on_the_way() {
+        let mut played = Played::new(50, true, Repeat::Off);
+        let way: Vec<Id> = (0..4).map(|_| played.next(true).unwrap()).collect();
+        for gone in [way[2], way[1]] {
+            let at = played.queue.iter().position(|id| *id == gone).unwrap();
+            played.places.take_out(&mut played.queue, at);
+        }
+        assert_eq!(played.previous(), Some(way[0]));
+        assert_eq!(played.next(false), Some(way[3]));
+    }
+
+    #[test]
+    fn a_song_asked_for_on_the_way_back_comes_in_between() {
+        let mut played = Played::new(50, true, Repeat::Off);
+        let way: Vec<Id> = (0..3).map(|_| played.next(true).unwrap()).collect();
+        played.previous();
+        played.places.play_next(&mut played.queue, vec![100]);
+        assert_eq!([(); 2].map(|()| played.next(true).unwrap()), [100, way[2]]);
+        // One that is picked by hand leaves the way.
+        played.previous();
+        played.previous();
+        assert_eq!(played.playing(), way[1]);
+        played.heard.leave_way();
+        let other = (1..50).find(|id| !way.contains(id)).unwrap();
+        played.places.jump_to(played.queue.iter().position(|id| *id == other).unwrap());
+        played.begins();
+        let next = played.next(true).unwrap();
+        assert!(next != 100 && !way.contains(&next), "they were heard");
+        assert_eq!([(); 2].map(|()| played.previous().unwrap()), [other, way[1]]);
+    }
+
+    #[test]
+    fn a_repeated_song_has_one_turn() {
+        let mut played = Played::new(3, true, Repeat::One);
+        assert_eq!([(); 3].map(|()| played.next(true)), [Some(0); 3]);
+        played.repeat = Repeat::Off;
+        assert_eq!(sorted(played.rest()), [1, 2]);
+        // At the very end as well.
+        played.repeat = Repeat::One;
+        played.next(true);
+        played.repeat = Repeat::Off;
+        assert_eq!(played.next(true), None);
+    }
+
+    #[test]
+    fn what_was_picked_early_counts_as_heard_once_it_starts() {
+        let played = Played::new(3, true, Repeat::Off);
+        let order = Order { queue: &played.queue, heard: &played.heard, shuffle: true, once: true, repeat: Repeat::Off };
+        let first = played.places.follower(&order, true, |_| 0);
+        assert_eq!(played.places.follower(&order, true, |_| 0), first);
+        let up = Places { next_up: first, ..played.places };
+        assert!(up.next_stays(&order));
+        // One that was heard would not be picked.
+        let mut heard = played.heard.clone();
+        heard.began(1, &played.queue);
+        assert!(!Places { position: 1, next_up: Some(0), asked: 0 }.next_stays(&Order { heard: &heard, ..order }));
+        assert!(Places { position: 1, next_up: Some(2), asked: 0 }.next_stays(&Order { heard: &heard, ..order }));
+    }
+
+    #[test]
+    fn every_entry_has_a_number_of_its_own() {
+        let song = on(1, 1, "Live");
+        let queue = [Entry::from(song.clone()), Entry::from(song)];
+        assert_ne!(queue[0].id, queue[1].id, "also for the same song");
+        assert_eq!(ids(&queue), [queue[0].id, queue[1].id]);
     }
 }

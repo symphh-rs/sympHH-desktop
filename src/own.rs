@@ -41,6 +41,8 @@ pub struct Own {
     pub albums_whole: bool,
     /// Other songs of the library follow the last one of the queue.
     pub goes_on: bool,
+    /// Shuffle plays every song of the queue before one comes again.
+    pub shuffle_once: bool,
     /// The sleep timer lets the song end.
     pub sleep_finishes: bool,
     /// How many seconds the music fades before the sleep timer ends. 0: it
@@ -90,6 +92,7 @@ impl Default for Own {
             tuned: Vec::new(),
             albums_whole: true,
             goes_on: false,
+            shuffle_once: false,
             sleep_finishes: true,
             sleep_fade: 0,
             fade_secs: 0.15,
@@ -173,6 +176,7 @@ impl Own {
         Self {
             albums_whole: of.albums_whole,
             goes_on: of.goes_on,
+            shuffle_once: of.shuffle_once,
             sleep_finishes: of.sleep_finishes,
             sleep_fade: of.sleep_fade,
             fade_secs: of.fade_secs,
@@ -292,11 +296,12 @@ mod tests {
     fn playing_is_as_before_until_something_is_chosen() {
         let (own, left_out) = read(b"{}");
         assert!(!left_out && own.previous_restarts && own.tap_plays == TapPlays::List);
-        assert!(!own.plays_on_start && own.sleep_fade == 0);
+        assert!(!own.plays_on_start && own.sleep_fade == 0 && !own.shuffle_once);
         let chosen = Own {
             previous_restarts: false,
             tap_plays: TapPlays::Next,
             plays_on_start: true,
+            shuffle_once: true,
             sleep_fade: 30,
             ..Own::default()
         };

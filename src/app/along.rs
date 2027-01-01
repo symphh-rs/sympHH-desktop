@@ -58,16 +58,18 @@ struct Following {
 
 /// One's own queue while somebody else chooses the songs.
 pub(super) struct Kept {
-    pub(super) queue: Vec<Track>,
+    pub(super) queue: Vec<Entry>,
     pub(super) position: usize,
     pub(super) elapsed: u32,
     /// How many songs behind that one were asked for with Play next.
     pub(super) asked: usize,
+    /// Which of them were on.
+    pub(super) heard: Heard,
 }
 
 impl Kept {
     /// Put songs in for afterwards: to be `next` then, or behind all others.
-    pub(super) fn put_in(&mut self, songs: Vec<Track>, next: bool) {
+    pub(super) fn put_in(&mut self, songs: Vec<Entry>, next: bool) {
         // With no song to follow they are the queue themselves.
         if !next || self.queue.is_empty() {
             self.queue.extend(songs);
@@ -166,7 +168,7 @@ fn shown(listener: &Listener) -> (&str, TrackKey, bool) {
 
 impl Shell {
     /// One's own queue, also while somebody else chooses the songs.
-    pub(super) fn own_queue(&self) -> &[Track] {
+    pub(super) fn own_queue(&self) -> &[Entry] {
         self.company.kept().map_or(&self.queue, |kept| &kept.queue)
     }
 
@@ -323,6 +325,7 @@ impl Shell {
                 elapsed: if self.loading { self.pending_seek.unwrap_or(0) } else { self.exact_position() as u32 },
                 position: self.position,
                 asked: self.asked,
+                heard: std::mem::take(&mut self.heard),
                 queue: std::mem::take(&mut self.queue),
             },
         };
@@ -348,7 +351,7 @@ impl Shell {
     pub(super) fn leave_along(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.stop();
         let Some(kept) = self.end_along() else { return };
-        self.queue = kept.queue;
+        (self.queue, self.heard) = (kept.queue, kept.heard);
         (self.position, self.asked) = (kept.position, kept.asked);
         self.queue_rev += 1;
         self.begin_track(cx);
@@ -364,7 +367,7 @@ impl Shell {
     /// Their song is the whole queue.
     fn put_theirs(&mut self) {
         let Some(following) = &self.company.following else { return };
-        self.queue = vec![following.along.theirs().track.clone()];
+        self.queue = vec![following.along.theirs().track.clone().into()];
         (self.position, self.asked) = (0, 0);
         self.queue_rev += 1;
         self.resume_at = None;
@@ -728,7 +731,7 @@ impl Shell {
         }
         let track = match n {
             0 => self.current(),
-            n => self.company.kept().and_then(|kept| kept.queue.get(kept.position + n - 2)),
+            n => self.company.kept().and_then(|kept| kept.queue.get(kept.position + n - 2)).map(|entry| &entry.track),
         };
         let Some(track) = track else { return div().h(ROW).into_any_element() };
         let theirs = n == 0;
@@ -771,7 +774,7 @@ impl Shell {
 mod tests {
     // Not `super::*`: GPUI has a `test` attribute of its own.
     use super::{
-        Along, Asking, Company, Duration, Following, Here, Instant, Kept, Listener, Sound, SourceConfig, SourceKind,
+        Along, Asking, Company, Duration, Entry, Following, Heard, Here, Instant, Kept, Listener, Sound, SourceConfig, SourceKind,
         Step, Track, one_each,
     };
 
@@ -834,7 +837,7 @@ mod tests {
         assert_eq!(every(&company), Some(20));
         company.open = true;
         assert_eq!(every(&company), Some(3));
-        let kept = || Kept { queue: Vec::new(), position: 0, elapsed: 0, asked: 0 };
+        let kept = || Kept { queue: Vec::new(), position: 0, elapsed: 0, asked: 0, heard: Heard::default() };
         company.following = Some(Following { along: Along::with(on("home", "sam", "web", false), now), kept: kept() });
         assert_eq!(every(&company), Some(1));
         company.following.as_mut().unwrap().along.pause_here(true);
@@ -866,12 +869,12 @@ mod tests {
 
     #[test]
     fn songs_put_in_the_queue_meanwhile_are_for_afterwards() {
-        let songs = |names: &str| -> Vec<Track> {
-            let named = |name: char| Track { title: name.into(), ..on("home", "me", "here", false).track };
+        let songs = |names: &str| -> Vec<Entry> {
+            let named = |name: char| Track { title: name.into(), ..on("home", "me", "here", false).track }.into();
             names.chars().map(named).collect()
         };
         let titles = |kept: &Kept| kept.queue.iter().map(|track| track.title.as_str()).collect::<String>();
-        let mut kept = Kept { queue: songs("abcd"), position: 1, elapsed: 30, asked: 0 };
+        let mut kept = Kept { queue: songs("abcd"), position: 1, elapsed: 30, asked: 0, heard: Heard::default() };
         kept.put_in(songs("x"), true);
         kept.put_in(songs("yz"), true);
         kept.put_in(songs("e"), false);
@@ -879,7 +882,7 @@ mod tests {
         assert_eq!(kept.asked, 3, "they come first then, also under shuffle");
         // Nothing was on before: there is no song for them to follow.
         for next in [true, false] {
-            let mut none = Kept { queue: Vec::new(), position: 0, elapsed: 0, asked: 0 };
+            let mut none = Kept { queue: Vec::new(), position: 0, elapsed: 0, asked: 0, heard: Heard::default() };
             none.put_in(songs("xy"), next);
             assert_eq!((titles(&none).as_str(), none.position, none.asked), ("xy", 0, 0));
         }
@@ -890,7 +893,7 @@ mod tests {
         let now = Instant::now();
         let with = |paused| {
             let along = Along::with(on("home", "sam", "web", paused), now);
-            let kept = Kept { queue: Vec::new(), position: 0, elapsed: 0, asked: 0 };
+            let kept = Kept { queue: Vec::new(), position: 0, elapsed: 0, asked: 0, heard: Heard::default() };
             Company { following: Some(Following { along, kept }), ..Company::default() }
         };
         assert_eq!(Company::default().goes_on(), None);
@@ -908,7 +911,7 @@ mod tests {
         let now = Instant::now();
         let theirs = on("home", "sam", "web", false);
         let here = Here { song: Some(theirs.track.key()), at: Duration::ZERO, sound: Sound::Nothing };
-        let kept = Kept { queue: Vec::new(), position: 0, elapsed: 0, asked: 0 };
+        let kept = Kept { queue: Vec::new(), position: 0, elapsed: 0, asked: 0, heard: Heard::default() };
         let following = Some(Following { along: Along::with(theirs, now), kept });
         let mut company = Company { following, ..Company::default() };
         let step = |company: &mut Company| company.following.as_mut().unwrap().along.step(&here, now);

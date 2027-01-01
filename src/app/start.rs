@@ -1,6 +1,7 @@
 //! How the app begins where it was left: songs asked for with Play next are
 //! next again, and the music goes on by itself if that is wanted.
 
+use std::borrow::Borrow;
 use std::fs::File;
 use std::path::Path;
 
@@ -22,8 +23,8 @@ impl Asked {
     const FILE: &str = "asked.json";
 
     /// So many `songs` were asked for to follow the one at this place.
-    fn noted(queue: &[Track], at: usize, songs: usize) -> Option<Self> {
-        queue.get(at).filter(|_| songs > 0).map(|track| Self { after: track.key(), at, songs })
+    fn noted<T: Borrow<Track>>(queue: &[T], at: usize, songs: usize) -> Option<Self> {
+        queue.get(at).filter(|_| songs > 0).map(|track| Self { after: track.borrow().key(), at, songs })
     }
 
     fn load(folder: &Path) -> Option<Self> {
@@ -160,7 +161,7 @@ mod tests {
         let queue = songs("abcde");
         let asked = Asked::noted(&queue, 1, 2).unwrap();
         assert_eq!(asked, Asked { after: queue[1].key(), at: 1, songs: 2 });
-        assert!(Asked::noted(&queue, 1, 0).is_none() && Asked::noted(&[], 0, 2).is_none());
+        assert!(Asked::noted(&queue, 1, 0).is_none() && Asked::noted::<Track>(&[], 0, 2).is_none());
         Asked::save(Some(&asked), &folder.0).unwrap();
         let read = Asked::load(&folder.0).unwrap();
         assert_eq!(read, asked);

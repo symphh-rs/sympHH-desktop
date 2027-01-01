@@ -53,8 +53,9 @@ is untested and there is no macOS build yet.
   source you add, and one search finds artists, albums and songs. Covers are
   cached locally. Tracks, albums and artists can
   each be sorted in several ways, either way round, and stay as you sorted them.
-- **Playback** with a queue, shuffle, repeat, seeking and volume. The queue and
-  your place in it come back after a restart. It plays MP3, AAC, FLAC, Vorbis,
+- **Playback** with a queue, shuffle, repeat, seeking and volume. Shuffle can
+  play every song once before one comes again. The queue and your place in it
+  come back after a restart. It plays MP3, AAC, FLAC, Vorbis,
   Opus and WAV.
 - **Equaliser:** ten sliders with presets, or parametric with bands at any
   frequency that you drag on the curve. It takes profiles for thousands of
@@ -64,8 +65,8 @@ is untested and there is no macOS build yet.
 - **Playback options:** volume levelling from ReplayGain, crossfade that can
   leave albums whole, gapless playback, short fades when you pause, skip or
   jump, speed with or without a change of pitch, another key at the same tempo,
-  bass and treble, balance, stereo width, crossfeed for headphones, mono, a sleep timer that can fade
-  out, and stop-after-track.
+  bass and treble, balance, stereo width, crossfeed for headphones, mono, a
+  sleep timer that can fade out, and stop-after-track.
   The music can pause when your headphones come out, go on with other songs when
   the queue ends, and start with the app. A click on a song plays its list from
   there, only the song, or puts it next. Levelling has a pre-amp, and a level

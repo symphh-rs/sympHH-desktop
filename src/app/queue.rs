@@ -2,7 +2,7 @@
 //! the next one is in the player already.
 
 use super::*;
-use crate::order::Places;
+use crate::order::{Id, Order, Places};
 
 /// How long, in seconds, the playing song takes to fade into itself where it
 /// is put on again.
@@ -58,7 +58,7 @@ impl Shell {
     }
 
     /// Change the queue, with the places in it kept track of.
-    fn rearrange(&mut self, change: impl FnOnce(&mut Places, &mut Vec<Track>)) {
+    fn rearrange(&mut self, change: impl FnOnce(&mut Places, &mut Vec<Entry>)) {
         let mut places = self.places();
         change(&mut places, &mut self.queue);
         Places { position: self.position, next_up: self.next_up, asked: self.asked } = places;
@@ -85,8 +85,24 @@ impl Shell {
         if auto && self.stops_here() {
             return None;
         }
-        let (places, len, repeat) = (self.places(), self.queue.len(), self.settings.playback.repeat);
-        places.follower(len, self.shuffle, repeat, auto, |below| self.random(below))
+        let queue = order::ids(&self.queue);
+        let heard = std::mem::take(&mut self.heard);
+        let next = self.places().follower(&self.order(&queue, &heard), auto, |below| self.random(below));
+        self.heard = heard;
+        next
+    }
+
+    /// What decides which song follows.
+    fn order<'a>(&self, queue: &'a [Id], heard: &'a Heard) -> Order<'a> {
+        let (once, repeat) = (self.own.shuffle_once, self.settings.playback.repeat);
+        Order { queue, heard, shuffle: self.shuffle, once, repeat }
+    }
+
+    /// The song that is on has its turn.
+    pub(super) fn note_heard(&mut self) {
+        if let Some(playing) = self.queue.get(self.position) {
+            self.heard.began(playing.id, &order::ids(&self.queue));
+        }
     }
 
     /// Whether the music is to stop when the current track ends.
@@ -104,12 +120,12 @@ impl Shell {
             self.play(tracks, 0, window, cx);
             return;
         }
-        let added: Vec<Track> = tracks
+        let added: Vec<Entry> = tracks
             .into_iter()
             .map(|i| {
                 let mut track = self.library.tracks[i].clone();
                 track.cover = self.library.cover_of(i).cloned();
-                track
+                track.into()
             })
             .collect();
         // While somebody else chooses the songs, this is for afterwards.
@@ -153,6 +169,10 @@ impl Shell {
         cx.notify();
     }
 
+    fn next_stays(&self) -> bool {
+        self.places().next_stays(&self.order(&order::ids(&self.queue), &self.heard))
+    }
+
     /// Whether it is still open what follows the current track. It is not once
     /// that is lined up in the player, unless another one is to follow by now:
     /// then it is taken out again.
@@ -161,7 +181,7 @@ impl Shell {
             return true;
         }
         let stops = self.stops_here();
-        if !stops && self.places().next_stays(self.queue.len(), self.shuffle, self.settings.playback.repeat) {
+        if !stops && self.next_stays() {
             return false;
         }
         if self.unline(cx) {

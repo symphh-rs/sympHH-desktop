@@ -56,7 +56,7 @@ use crate::equal;
 use crate::kept::{self, Files};
 use crate::media::{self, Media};
 use crate::outputs::{self, News};
-use crate::order;
+use crate::order::{self, Entry, Heard};
 use crate::own::{self, Own, TapPlays};
 use crate::material::{self, DISPLAY_FONT, Material as _, Palette, art};
 use crate::player::{Audio, EQ_BANDS, EQ_PRESETS, EQ_RANGE, Player};
@@ -1256,7 +1256,7 @@ pub struct Shell {
     media: Option<Media>,
     /// Last whole second reported to the system, to report each only once.
     media_second: u32,
-    queue: Vec<Track>,
+    queue: Vec<Entry>,
     /// Bumped whenever the queue's contents change, so it gets saved.
     queue_rev: u64,
     /// What the saved session last recorded; a change triggers a save.
@@ -1285,6 +1285,8 @@ pub struct Shell {
     next_up: Option<usize>,
     /// How many tracks right behind the current one were asked for with Play next.
     asked: usize,
+    /// Which of the queue were on, for Previous and for shuffle.
+    heard: Heard,
     /// The next track's audio, downloaded ahead of time (remote tracks only),
     /// with the copy it was asked for as.
     preloaded: Option<(TrackKey, Option<Conversion>, Fetched)>,
@@ -1659,6 +1661,7 @@ impl Shell {
             in_order: false,
             next_up: None,
             asked: 0,
+            heard: Heard::default(),
             preloaded: None,
             arrived: HashMap::new(),
             unconvertible: HashSet::new(),
@@ -2286,7 +2289,7 @@ impl Shell {
         if !all_read(&self.sources, &self.status, &self.artist_pictures) {
             return;
         }
-        let mut keep = covers_in_use(&self.synced, &self.library, self.own_queue());
+        let mut keep = covers_in_use(&self.synced, &self.library, self.own_queue().iter().map(|entry| &entry.track));
         keep.extend(self.current().and_then(|track| track.cover.clone()));
         keep.extend(self.aside.values().flatten().filter_map(|track| track.cover.clone()));
         cx.background_executor()
@@ -3757,7 +3760,7 @@ impl Shell {
     // ---- Playback ------------------------------------------------------
 
     fn current(&self) -> Option<&Track> {
-        self.queue.get(self.position)
+        self.queue.get(self.position).map(|entry| &entry.track)
     }
 
     fn is_current(&self, track: &Track) -> bool {
@@ -3805,9 +3808,10 @@ impl Shell {
             .map(|i| {
                 let mut track = self.library.tracks[i].clone();
                 track.cover = self.library.cover_of(i).cloned();
-                track
+                track.into()
             })
             .collect();
+        self.heard = Heard::default();
         self.position = start.min(self.queue.len().saturating_sub(1));
         self.asked = 0;
         self.queue_rev += 1;
@@ -3829,6 +3833,7 @@ impl Shell {
         self.loading = false;
         self.waiting = None;
         self.in_order = order::in_order(&self.queue, self.position, self.shuffle);
+        self.note_heard();
         self.hurried = self.put_on.replace(std::time::Instant::now()).is_some_and(|before| before.elapsed() < HURRY);
         self.taken_up = None;
         self.elapsed = 0;
@@ -4092,7 +4097,7 @@ impl Shell {
         if !self.is_ready(position) {
             return None;
         }
-        let track = self.queue.get(position)?.clone();
+        let track = self.queue.get(position)?.track.clone();
         match &track.locator {
             Locator::File(path) => Some((Audio::from_file(path), None)),
             _ => {
@@ -4301,7 +4306,7 @@ impl Shell {
     /// ones that are not in it if there are any. False where there are none.
     fn add_others(&mut self) -> bool {
         const MANY: usize = 25;
-        let queued: HashSet<TrackKey> = self.queue.iter().map(Track::key).collect();
+        let queued: HashSet<TrackKey> = self.queue.iter().map(|track| track.key()).collect();
         let (known, new): (Vec<usize>, Vec<usize>) =
             (0..self.library.shown_tracks).partition(|&i| queued.contains(&self.library.tracks[i].key()));
         let from = if new.is_empty() { known } else { new };
@@ -4309,7 +4314,7 @@ impl Shell {
         let added = picked.into_iter().take(MANY).map(|i| {
             let mut track = self.library.tracks[i].clone();
             track.cover = self.library.cover_of(i).cloned();
-            track
+            Entry::from(track)
         });
         let before = self.queue.len();
         self.queue.extend(added);
@@ -4329,7 +4334,7 @@ impl Shell {
             return;
         }
         self.next_up = self.what_follows();
-        let Some(track) = self.next_up.and_then(|n| self.queue.get(n)).cloned() else { return };
+        let Some(track) = self.next_up.and_then(|n| self.queue.get(n)).map(|entry| entry.track.clone()) else { return };
         if matches!(track.locator, Locator::File(_)) {
             return;
         }
@@ -4577,7 +4582,7 @@ impl Shell {
         // Tracks from sources that were removed or switched off since can't be played.
         self.restore_asked(&session.queue, session.position);
         let found = start::place_left(&session.queue, session.position, |track| self.is_enabled(&track.source_id));
-        self.queue = session.queue.into_iter().filter(|t| self.is_enabled(&t.source_id)).collect();
+        self.queue = session.queue.into_iter().filter(|t| self.is_enabled(&t.source_id)).map(Entry::from).collect();
         for track in &mut self.queue {
             track.cover = track.cover.take().filter(|path| path.exists());
         }
@@ -4590,6 +4595,7 @@ impl Shell {
         self.resume_at = same_track.then_some(session.elapsed);
         self.shuffle = session.shuffle;
         self.in_order = order::in_order(&self.queue, self.position, self.shuffle);
+        self.note_heard();
         if let Some(volume) = session.volume {
             self.set_volume(volume, window, cx);
         }
@@ -4618,7 +4624,7 @@ impl Shell {
         // While somebody else chooses the songs, one's own are what comes back.
         let (position, elapsed) = self.company.kept().map_or((self.position, self.elapsed), |own| (own.position, own.elapsed));
         let session = config::Session {
-            queue: self.own_queue().to_vec(),
+            queue: self.own_queue().iter().map(|entry| entry.track.clone()).collect(),
             position,
             elapsed,
             shuffle: self.shuffle,
@@ -5295,6 +5301,13 @@ impl Shell {
             )
             .also("autoplay endless radio"))
             .child(setting_row(
+                "Shuffle plays every song once",
+                "No song comes again until all others in the queue have been on. Otherwise chance may pick it at any time.",
+                own_toggle("shuffle-once", self.own.shuffle_once, |own, on| own.shuffle_once = on, cx),
+                p,
+            )
+            .also("random repeat twice"))
+            .child(setting_row(
                 "Previous starts the song again",
                 "Once it has played for a few seconds. A second press goes back.",
                 own_toggle("previous-restarts", self.own.previous_restarts, |own, on| own.previous_restarts = on, cx),
@@ -5452,6 +5465,9 @@ impl Shell {
         }
         self.shuffle = !self.shuffle;
         self.in_order = order::in_order(&self.queue, self.position, self.shuffle);
+        // Shuffle begins anew each time, with the song that is on.
+        self.heard = Heard::default();
+        self.note_heard();
         self.plan_next(cx);
         self.set_gains();
         cx.notify();
@@ -5462,7 +5478,13 @@ impl Shell {
             return;
         }
         self.stir();
-        self.jump_to(order::before(self.queue.len(), self.position, self.elapsed, self.own.previous_restarts));
+        let back = order::before(self.queue.len(), self.position, self.elapsed, self.own.previous_restarts);
+        // Under shuffle the song above in the queue is not the one that was on.
+        let back = match self.shuffle && !order::starts_over(self.elapsed, self.own.previous_restarts) {
+            true => self.heard.go_back(&order::ids(&self.queue)).unwrap_or(self.position),
+            false => back,
+        };
+        self.jump_to(back);
         self.start_current(window, cx);
     }
 
@@ -5481,7 +5503,7 @@ impl Shell {
     /// Queue every track of a set that isn't in the queue yet, keeping what
     /// is playing: right after the current track, or at the end.
     fn enqueue_rest(&mut self, tracks: Vec<usize>, next: bool, window: &mut Window, cx: &mut Context<Self>) {
-        let queued: std::collections::HashSet<TrackKey> = self.own_queue().iter().map(Track::key).collect();
+        let queued: std::collections::HashSet<TrackKey> = self.own_queue().iter().map(|track| track.key()).collect();
         let rest = tracks.into_iter().filter(|&i| !queued.contains(&self.library.tracks[i].key())).collect();
         self.enqueue(rest, next, window, cx);
     }
@@ -6385,6 +6407,9 @@ impl Shell {
     fn play_queued(&mut self, position: usize, window: &mut Window, cx: &mut Context<Self>) {
         if position < self.queue.len() {
             self.stir();
+            if position != self.position {
+                self.heard.leave_way();
+            }
             self.jump_to(position);
             self.start_current(window, cx);
         }
@@ -12984,7 +13009,11 @@ fn artist_tracks(library: &Library, name: &str) -> Vec<usize> {
 /// the songs read from each source and of those in the queue, the covers
 /// albums may get from elsewhere, and artists' pictures with the collages
 /// made of them, also the ones still being made.
-fn covers_in_use(synced: &HashMap<String, Vec<Track>>, library: &Library, queue: &[Track]) -> HashSet<PathBuf> {
+fn covers_in_use<'a>(
+    synced: &'a HashMap<String, Vec<Track>>,
+    library: &Library,
+    queue: impl IntoIterator<Item = &'a Track>,
+) -> HashSet<PathBuf> {
     let songs = synced.values().flatten().chain(queue).filter_map(|track| track.cover.as_ref());
     let albums = library.albums.iter().flat_map(|album| &album.cover_candidates);
     let artists = library.artists.iter().flat_map(|artist| artist.members.iter().flatten().chain(&artist.picture));
