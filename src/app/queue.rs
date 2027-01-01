@@ -31,19 +31,19 @@ impl Click {
 }
 
 impl Shell {
-    /// The song at `n` of a list was clicked.
+    /// The song at `n` of a list was clicked, this many times in a row by now.
     pub(super) fn clicked(
         &mut self,
         list: Vec<usize>,
         n: usize,
-        event: &ClickEvent,
+        clicks: usize,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         match Click::on(list, n, self.own.tap_plays, self.queue.is_empty()) {
             Some(Click::Play(songs, at)) => self.play(songs, at, window, cx),
             // The second click of a double click: once is enough.
-            Some(Click::Next(_)) if event.click_count() > 1 => {}
+            Some(Click::Next(_)) if clicks > 1 => {}
             Some(Click::Next(song)) => {
                 let place = if self.company.leads() { "Next in your own queue" } else { "Next" };
                 self.notice = Some(format!("{place}: {}", self.library.tracks[song].title));

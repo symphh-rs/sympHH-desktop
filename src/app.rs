@@ -8,6 +8,7 @@ mod headphones;
 mod output;
 mod playlists;
 mod queue;
+mod search;
 mod sleep;
 mod start;
 mod tone;
@@ -459,13 +460,22 @@ struct Place {
     /// results were scrolled.
     page: Point<Pixels>,
     recent: Point<Pixels>,
-    results: Point<Pixels>,
+    results: ListOffset,
+    /// Whether the results showed all artists and all albums.
+    whole: [bool; 2],
 }
 
 impl Place {
     /// A page opened anew: nothing searched for, and at its top.
     fn top_of(view: View) -> Self {
-        Self { view, query: String::new(), page: Point::default(), recent: Point::default(), results: Point::default() }
+        Self {
+            view,
+            query: String::new(),
+            page: Point::default(),
+            recent: Point::default(),
+            results: ListOffset::default(),
+            whole: [false; 2],
+        }
     }
 
     fn searching(&self) -> bool {
@@ -1010,8 +1020,8 @@ pub struct Shell {
     /// `playlist_request` for the songs of one.
     fetching: HashSet<String>,
     library: Library,
-    /// Search results (track indices) for the current query.
-    results: Vec<usize>,
+    /// What the search box finds.
+    results: search::Results,
     form: ServerForm,
     /// Source id waiting for a second click on Remove.
     confirm_remove: Option<String>,
@@ -1233,7 +1243,6 @@ pub struct Shell {
     recent_scroll: ScrollHandle,
     albums_scroll: UniformListScrollHandle,
     artists_scroll: UniformListScrollHandle,
-    results_scroll: UniformListScrollHandle,
     queue_scroll: UniformListScrollHandle,
 
     /// Away while another output is looked for, and not there before the first.
@@ -1375,7 +1384,7 @@ impl Shell {
             settings.player_panel = PlayerPanel::Queue;
         }
         Theme::set_scrollbar_mode(ScrollbarMode::Always, cx);
-        let search = cx.new(|cx| InputState::new(window, cx).placeholder("Search all sources"));
+        let search = cx.new(|cx| InputState::new(window, cx).placeholder("Search all sources").clean_on_escape());
         let settings_search =
             cx.new(|cx| InputState::new(window, cx).placeholder("Search settings").clean_on_escape());
         let volume = cx.new(|_| SliderState::new().min(0.).max(1.).step(0.01).default_value(0.8));
@@ -1450,12 +1459,6 @@ impl Shell {
             cx.observe_window_appearance(window, |this, window, cx| {
                 material::apply_mode(this.settings.theme, Some(window), cx);
             }),
-            cx.subscribe(&search, |this, _, event: &InputEvent, cx| {
-                if matches!(event, InputEvent::Change) {
-                    this.refresh_results(cx);
-                    cx.notify();
-                }
-            }),
             cx.subscribe(&settings_search, |this, _, event: &InputEvent, cx| {
                 if matches!(event, InputEvent::Change) {
                     // What is found now is shown from its first line.
@@ -1511,7 +1514,7 @@ impl Shell {
             server_playlists: HashMap::new(),
             fetching: HashSet::new(),
             library: Library::default(),
-            results: Vec::new(),
+            results: search::Results::new(cx),
             form,
             confirm_remove: None,
             notice: None,
@@ -1628,7 +1631,6 @@ impl Shell {
             recent_scroll: ScrollHandle::new(),
             albums_scroll: UniformListScrollHandle::new(),
             artists_scroll: UniformListScrollHandle::new(),
-            results_scroll: UniformListScrollHandle::new(),
             queue_scroll: UniformListScrollHandle::new(),
             saved_asked: None,
             starts_itself: false,
@@ -1710,6 +1712,7 @@ impl Shell {
         this.watch_playback_sliders(cx);
         this.watch_tone(cx);
         this.watch_fades(cx);
+        this.watch_search(window, cx);
         this.watch_playlist_name(window, cx);
         this.watch_visual(cx);
         this.watch_equaliser(window, cx);
@@ -3568,11 +3571,6 @@ impl Shell {
             .ok();
         })
         .detach();
-    }
-
-    fn refresh_results(&mut self, cx: &mut Context<Self>) {
-        let query = self.search.read(cx).value();
-        self.results = self.library.search(&query);
     }
 
     fn add_folder(&mut self, cx: &mut Context<Self>) {
@@ -5690,6 +5688,9 @@ impl Shell {
             cx.notify();
             return;
         }
+        if self.end_search(window, cx) {
+            return;
+        }
         self.step_back(window, cx);
     }
 
@@ -5709,7 +5710,8 @@ impl Shell {
             query: self.search.read(cx).value().to_string(),
             page: self.page_scroll.offset(),
             recent: self.recent_scroll.offset(),
-            results: self.results_scroll.0.borrow().base_handle.offset(),
+            results: self.results.list.logical_scroll_top(),
+            whole: self.results.whole,
         }
     }
 
@@ -6108,7 +6110,6 @@ impl Shell {
         self.momentum.stop();
         self.page_scroll.set_offset(place.page);
         self.recent_scroll.set_offset(place.recent);
-        self.results_scroll.0.borrow().base_handle.set_offset(place.results);
         self.confirm_remove = None;
         self.stop_asking(window, cx);
         self.about_open = false;
@@ -6122,6 +6123,7 @@ impl Shell {
         // the one before. A place gone back to has its search again.
         self.search.update(cx, |input, cx| input.set_value(place.query, window, cx));
         self.refresh_results(cx);
+        self.results.go_back_to(place.whole, place.results);
         // A server's playlists can change at any time, so look again.
         match self.view.clone() {
             View::Playlists => {
@@ -6163,7 +6165,7 @@ impl Shell {
                         .child(logo(px(26.), p))
                         .child("sympHH"),
                 )
-                .child(search_box(&self.search, px(440.), p).occlude())
+                .child(self.library_search(p, cx))
                 .child(
                     // The padding is on what is inside: on the side itself it
                     // would make it wider than the other, and the search box
@@ -9632,7 +9634,7 @@ impl Shell {
                         let queue = queue.clone();
                         let row = self
                             .track_row_saying(("most-played", n), track, None, Some(plural(count as usize, "play")), p)
-                            .on_click(cx.listener(move |this, event, window, cx| this.clicked(queue.clone(), n, event, window, cx)));
+                            .on_click(cx.listener(move |this, event: &ClickEvent, window, cx| this.clicked(queue.clone(), n, event.click_count(), window, cx)));
                         h_flex()
                             .items_center()
                             .child(
@@ -9724,9 +9726,9 @@ impl Shell {
                         // Played from here, it goes on through the liked songs,
                         // which may hold more than this row shows.
                         let row = self.track_row(("liked-lately", n), track, None, p).on_click(cx.listener(
-                            move |this, event, window, cx| {
+                            move |this, event: &ClickEvent, window, cx| {
                                 let (queue, at) = home::liked_from(&this.library, &this.collections.liked, track);
-                                this.clicked(queue, at, event, window, cx)
+                                this.clicked(queue, at, event.click_count(), window, cx)
                             },
                         ));
                         self.track_menu(row, track, cx)
@@ -9743,7 +9745,7 @@ impl Shell {
                         let queue = recent.clone();
                         let row = self
                             .track_row(("new", n), track, None, p)
-                            .on_click(cx.listener(move |this, event, window, cx| this.clicked(queue.clone(), n, event, window, cx)));
+                            .on_click(cx.listener(move |this, event: &ClickEvent, window, cx| this.clicked(queue.clone(), n, event.click_count(), window, cx)));
                         self.track_menu(row, track, cx)
                     })
                     .collect();
@@ -10134,7 +10136,7 @@ impl Shell {
                             _ => None,
                         };
                         let row = this.track_row_saying(("all-track", n), index, None, saying, p).on_click(cx.listener(
-                            move |this, event, window, cx| this.clicked(this.track_view.clone(), n, event, window, cx),
+                            move |this, event: &ClickEvent, window, cx| this.clicked(this.track_view.clone(), n, event.click_count(), window, cx),
                         ));
                         this.track_menu(row, index, cx)
                     })
@@ -10361,7 +10363,7 @@ impl Shell {
                         let queue = tracks.clone();
                         let row = this
                             .track_row(("playlist-track", n), index, None, p)
-                            .on_click(cx.listener(move |this, event, window, cx| this.clicked(queue.to_vec(), n, event, window, cx)));
+                            .on_click(cx.listener(move |this, event: &ClickEvent, window, cx| this.clicked(queue.to_vec(), n, event.click_count(), window, cx)));
                         Some(this.track_menu_in(row, index, inside.clone(), cx))
                     })
                     .collect::<Vec<_>>()
@@ -10542,42 +10544,6 @@ impl Shell {
             } else {
                 scrolling_list(list, &self.playlist_scroll, p)
             })
-            .into_any_element()
-    }
-
-    fn search_page(&self, query: &str, p: Palette, cx: &mut Context<Self>) -> AnyElement {
-        if self.results.is_empty() {
-            return empty_state(
-                Lucide::Disc3,
-                "Nothing found",
-                &format!("No title, artist or album contains “{query}”."),
-                p,
-            )
-            .into_any_element();
-        }
-        list_page()
-            .child(page_header(headline("Search"), plural(self.results.len(), "track"), p))
-            .child(
-                scrolling_list(
-                uniform_list(
-                    "search-results",
-                    self.results.len(),
-                    cx.processor(move |this, range: Range<usize>, _, cx| {
-                        let p = cx.m3();
-                        range
-                            .map(|n| {
-                                let row = this.track_row(("result", n), this.results[n], None, p).on_click(cx.listener(
-                                    move |this, event, window, cx| this.clicked(this.results.clone(), n, event, window, cx),
-                                ));
-                                this.track_menu(row, this.results[n], cx)
-                            })
-                            .collect::<Vec<_>>()
-                    }),
-                ),
-                &self.results_scroll,
-                p,
-            ),
-            )
             .into_any_element()
     }
 
@@ -10944,7 +10910,7 @@ impl Shell {
                 let queue = songs.clone();
                 let row = self
                     .track_row(("artist-song", n), song, None, p)
-                    .on_click(cx.listener(move |this, event, window, cx| this.clicked(queue.clone(), n, event, window, cx)));
+                    .on_click(cx.listener(move |this, event: &ClickEvent, window, cx| this.clicked(queue.clone(), n, event.click_count(), window, cx)));
                 self.track_menu(row, song, cx)
             })
             .collect();
@@ -10999,7 +10965,7 @@ impl Shell {
                 let queue = tracks.clone();
                 let row = self
                     .track_row(("album-track", n), i, Some(self.library.tracks[i].number), p)
-                    .on_click(cx.listener(move |this, event, window, cx| this.clicked(queue.clone(), n, event, window, cx)));
+                    .on_click(cx.listener(move |this, event: &ClickEvent, window, cx| this.clicked(queue.clone(), n, event.click_count(), window, cx)));
                 self.track_menu(row, i, cx)
             })
             .collect();
@@ -11637,7 +11603,9 @@ impl Render for Shell {
         let p = cx.m3();
         let wide = f32::from(window.viewport_size().width);
         // Rail 88 + pane margin 12 + the page's padding 4 + the list's 44 leave this for the grid of albums.
-        (self.columns, self.card) = album_grid(wide - 88. - 12. - 4. - 44.);
+        let room = wide - 88. - 12. - 4. - 44.;
+        (self.columns, self.card) = album_grid(room);
+        self.arrange_results(room, window, cx);
         self.home_room = crate::home::room(wide);
         // The now-playing page has its own controls, so the bottom bar steps aside for it.
         let immersive = self.view == View::Player
@@ -12549,13 +12517,19 @@ fn list_fade(scrolled: f32) -> f32 {
 /// into the page at the top: cut off in a line, they looked sliced under
 /// whatever stands above the list.
 fn scrolling_list(list: UniformList, handle: &UniformListScrollHandle, p: Palette) -> Div {
-    let fade = list_fade(-f32::from(handle.0.borrow().base_handle.offset().y));
+    let scrolled = -f32::from(handle.0.borrow().base_handle.offset().y);
+    list_frame(list.track_scroll(handle).size_full().pl_5().pr_6(), scrolled, Scrollbar::vertical(handle), p)
+}
+
+/// What is around such a list that is `scrolled` so many pixels.
+fn list_frame(list: impl IntoElement, scrolled: f32, scrollbar: Scrollbar, p: Palette) -> Div {
+    let fade = list_fade(scrolled);
     div()
         .relative()
         .flex_1()
         .min_h_0()
         .w_full()
-        .child(list.track_scroll(handle).size_full().pl_5().pr_6())
+        .child(list)
         // Painted over the rows and clear of the scrollbar; it takes no clicks.
         .children((fade > 0.).then(|| {
             div().absolute().top_0().left_0().right_4().h(px(28.)).bg(linear_gradient(
@@ -12564,7 +12538,7 @@ fn scrolling_list(list: UniformList, handle: &UniformListScrollHandle, p: Palett
                 linear_color_stop(p.surface.opacity(0.), 1.),
             ))
         }))
-        .child(Scrollbar::vertical(handle))
+        .child(scrollbar)
 }
 
 /// One choice out of a few, as a rounded track with a pill for each: the
@@ -13133,7 +13107,7 @@ mod tests {
     // Not `super::*`: GPUI has a `test` attribute of its own.
     use super::{
         Arc, Asked, AtomicU64, Dictionary, DictionaryChoice, DictionaryDownload, DictionaryRow, Duration, HashMap, HashSet, Library, Locator, LyricFit, LyricLine, PathBuf,
-        ABOUT_BUILT_WITH, ABOUT_INSPIRED_BY, ABOUT_SERVICES, Biographies, Credit, Place, PlaylistInfo, album_grid, list_fade, lyrics_detail, timing_on_screen, PlayerPanel, QUIET_ENERGY, ServerPlaylists, SourceArtist, Trail, View, point, px,
+        ABOUT_BUILT_WITH, ABOUT_INSPIRED_BY, ABOUT_SERVICES, Biographies, Credit, Place, PlaylistInfo, album_grid, list_fade, lyrics_detail, timing_on_screen, PlayerPanel, QUIET_ENERGY, ServerPlaylists, ListOffset, SourceArtist, Trail, View, point, px,
         SourceConfig, Status, Thinned, Track, TrackKey, album_tracks, all_read, covers_in_use, dictionary_actions, dictionary_row,
         lyric_block,
         readings_of,
@@ -13281,7 +13255,7 @@ mod tests {
 
     /// The search results for `query`, over `view`, scrolled down a little.
     fn searched(view: View, query: &str) -> Place {
-        Place { query: query.into(), results: point(px(0.), px(-300.)), ..Place::top_of(view) }
+        Place { query: query.into(), results: ListOffset { item_ix: 5, offset_in_item: px(20.) }, ..Place::top_of(view) }
     }
 
     fn album(title: &str) -> View {
