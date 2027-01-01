@@ -53,6 +53,7 @@ gpui_kit::assets::icon_assets!(
         Music4,
         LayoutDashboard,
         Headphones,
+        Users,
         Download,
         Cog,
         Languages,

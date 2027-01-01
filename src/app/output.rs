@@ -89,6 +89,10 @@ pub(super) struct Steps {
     unheard: u32,
     /// How many looks ago a song was last seen getting on.
     since: u32,
+    /// Where the song that was put on last begins.
+    begins: Duration,
+    /// When the one before it has faded out.
+    down: Option<Instant>,
 }
 
 impl Steps {
@@ -105,13 +109,13 @@ impl Steps {
     /// `at` is where the song is, if it has to get on.
     fn look(&mut self, at: Option<Duration>) {
         match at {
-            Some(Duration::ZERO) if self.due > 0 => {
+            Some(at) if self.due > 0 && at == self.begins => {
                 self.due -= 1;
                 self.since += 1;
-                (self.at, self.still) = (Duration::ZERO, 0);
+                (self.at, self.still) = (at, 0);
                 return;
             }
-            Some(at) if !at.is_zero() => (self.due, self.unheard) = (0, 0),
+            Some(at) if at != self.begins => (self.due, self.unheard) = (0, 0),
             _ => {}
         }
         self.still = if at == Some(self.at) { self.still + 1 } else { 0 };
@@ -145,6 +149,24 @@ impl Steps {
     fn begin_softly(&mut self, secs: f32) {
         self.due = (secs * 10.).ceil() as u32 + 1;
         self.unheard += 1;
+    }
+
+    /// The song that was just put on does not begin at its beginning.
+    pub(super) fn begin_at(&mut self, place: Duration) {
+        self.begins = place;
+    }
+
+    /// The song that is on is told to fade out in so many seconds. One that is
+    /// told so again is down when it was to be.
+    fn go_down(&mut self, sounds: bool, secs: f32) {
+        if sounds {
+            self.down = Some(Instant::now() + Duration::from_secs_f32(secs));
+        }
+    }
+
+    /// For how long yet the song before fades out. One put on now begins then.
+    pub(super) fn still_fades(&self) -> Duration {
+        self.down.map_or(Duration::ZERO, |down| down.saturating_duration_since(Instant::now()))
     }
 
     /// It is known from elsewhere that nothing gets on.
@@ -243,6 +265,12 @@ impl Shell {
         true
     }
 
+    /// Whether the song that is on was heard until its output went, and has
+    /// yet to be taken up again.
+    pub(super) fn is_left_off(&self) -> bool {
+        !self.playing && self.listening.is_some() && self.player.as_ref().is_some_and(Player::finished)
+    }
+
     /// Headphones that are gone must not be followed by the speakers. On Linux
     /// the sound system itself tells of those, see `output_heard`: there an
     /// output only goes when that is started again, with the headphones in.
@@ -264,13 +292,16 @@ impl Shell {
     /// Stop the song for another, which may be here `at_once`. In how many
     /// seconds, if it fades out: one that is cut shows whether the output has
     /// stopped.
-    pub(super) fn make_way(&self, at_once: bool) -> Option<f32> {
-        let player = self.player.as_ref()?;
+    pub(super) fn make_way(&mut self, at_once: bool) -> Option<f32> {
         let (skip, _) = self.own.cuts();
-        if skip > 0. && self.steps.let_fade(at_once) && !self.may_have_stopped() {
+        let fades = skip > 0. && self.steps.let_fade(at_once) && !self.may_have_stopped();
+        let player = self.player.as_ref()?;
+        if fades {
+            self.steps.go_down(self.playing && !player.finished(), skip);
             player.stop_softly();
             return Some(skip);
         }
+        self.steps.down = None;
         player.stop();
         None
     }
@@ -290,6 +321,7 @@ impl Shell {
         {
             self.steps.stop();
         }
+        self.steps.begin_at(Duration::ZERO);
         match fades {
             Some(secs) => self.steps.begin_softly(secs),
             None => self.steps.unheard = 0,
@@ -319,6 +351,10 @@ impl Shell {
                 stops: self.stops_with_output(),
             };
             let (goes_on, at) = scene.left();
+            if scene.stops {
+                // Nor is what somebody else plays to be heard from the speakers.
+                self.company.stay_paused();
+            }
             log::warn!("the sound output is gone");
             self.wait_for_output(goes_on, at, cx);
         }
@@ -363,7 +399,11 @@ impl Shell {
         match opened {
             Ok(()) => {
                 self.equip_player(cx);
-                if self.gone.take().is_some_and(|gone| gone.goes_on) {
+                let goes_on = self.gone.take().is_some_and(|gone| gone.goes_on);
+                // Whoever is listened along with may be in another song by now.
+                if self.company.leads() {
+                    self.company.try_again();
+                } else if goes_on {
                     self.take_up(cx);
                 }
             }
@@ -382,7 +422,7 @@ impl Shell {
         self.apply_volume(single(self.volume.read(cx).value()));
         if let Some(player) = &self.player {
             player.set_effects(&self.settings.playback.effects);
-            player.set_speed(self.settings.playback.speed, self.settings.playback.keep_pitch);
+            player.set_speed(self.speed(), self.settings.playback.keep_pitch);
         }
         self.set_cuts();
     }
@@ -394,8 +434,10 @@ impl Shell {
             player.stop();
         }
         if self.playing
-            && let Some(what) = self.listening.as_ref().map(|listening| listening.paused(true))
+            && let Some(listening) = &mut self.listening
         {
+            listening.moved_to(Duration::from_secs(at.unwrap_or(0) as u64));
+            let what = listening.paused(true);
             self.tell(what);
         }
         // A song that is being fetched is not to start.
@@ -542,6 +584,42 @@ mod tests {
         steps.begin_softly(0.15);
         (0..3 + Steps::STUCK).for_each(|_| steps.look(start));
         assert!(steps.are_stuck());
+    }
+
+    #[test]
+    fn a_song_that_begins_further_on_waits_for_the_last_one_as_well() {
+        let secs = Duration::from_secs_f32;
+        let there = Some(secs(45.));
+        let mut steps = Steps::default();
+        steps.look(Some(secs(10.)));
+        steps.begin_softly(0.5);
+        steps.begin_at(secs(45.));
+        for _ in 0..6 {
+            steps.look(there);
+            assert!(!steps.are_doubtful());
+        }
+        assert_eq!(steps.unheard, 1, "it has yet to sound");
+        steps.look(Some(secs(45.1)));
+        assert_eq!(steps.unheard, 0);
+        // Later that place is one like any other.
+        (0..4).for_each(|_| steps.look(there));
+        assert!(steps.are_doubtful());
+    }
+
+    #[test]
+    fn the_last_song_is_down_when_it_was_first_to_be() {
+        let mut steps = Steps::default();
+        assert!(steps.still_fades().is_zero());
+        steps.go_down(false, 0.5);
+        assert!(steps.still_fades().is_zero(), "nothing was to be heard");
+        steps.go_down(true, 0.5);
+        let down = steps.down;
+        assert!(steps.still_fades() > Duration::from_millis(100));
+        // Told again once the next song is here, it fades already.
+        steps.go_down(false, 0.5);
+        assert_eq!(steps.down, down);
+        steps.down = Some(Instant::now());
+        assert!(steps.still_fades().is_zero());
     }
 
     #[test]

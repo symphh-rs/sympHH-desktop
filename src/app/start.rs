@@ -21,6 +21,11 @@ pub(super) struct Asked {
 impl Asked {
     const FILE: &str = "asked.json";
 
+    /// So many `songs` were asked for to follow the one at this place.
+    fn noted(queue: &[Track], at: usize, songs: usize) -> Option<Self> {
+        queue.get(at).filter(|_| songs > 0).map(|track| Self { after: track.key(), at, songs })
+    }
+
     fn load(folder: &Path) -> Option<Self> {
         let text = std::fs::read_to_string(folder.join(Self::FILE)).ok()?;
         serde_json::from_str(&text).ok()
@@ -94,11 +99,11 @@ impl Shell {
     }
 
     pub(super) fn save_asked(&mut self) {
-        let asked = self.current().filter(|_| self.asked > 0).map(|track| Asked {
-            after: track.key(),
-            at: self.position,
-            songs: self.asked,
-        });
+        // While somebody else chooses the songs, one's own are what comes back.
+        let asked = match self.company.kept() {
+            Some(own) => Asked::noted(&own.queue, own.position, own.asked),
+            None => Asked::noted(&self.queue, self.position, self.asked),
+        };
         if asked == self.saved_asked {
             return;
         }
@@ -153,7 +158,9 @@ mod tests {
         let folder = Folder::new("asked");
         assert_eq!(Asked::load(&folder.0), None);
         let queue = songs("abcde");
-        let asked = Asked { after: queue[1].key(), at: 1, songs: 2 };
+        let asked = Asked::noted(&queue, 1, 2).unwrap();
+        assert_eq!(asked, Asked { after: queue[1].key(), at: 1, songs: 2 });
+        assert!(Asked::noted(&queue, 1, 0).is_none() && Asked::noted(&[], 0, 2).is_none());
         Asked::save(Some(&asked), &folder.0).unwrap();
         let read = Asked::load(&folder.0).unwrap();
         assert_eq!(read, asked);

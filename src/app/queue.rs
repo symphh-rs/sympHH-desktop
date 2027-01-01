@@ -45,7 +45,8 @@ impl Shell {
             // The second click of a double click: once is enough.
             Some(Click::Next(_)) if event.click_count() > 1 => {}
             Some(Click::Next(song)) => {
-                self.notice = Some(format!("Next: {}", self.library.tracks[song].title));
+                let place = if self.company.leads() { "Next in your own queue" } else { "Next" };
+                self.notice = Some(format!("{place}: {}", self.library.tracks[song].title));
                 self.enqueue(vec![song], true, window, cx);
             }
             None => {}
@@ -111,6 +112,13 @@ impl Shell {
                 track
             })
             .collect();
+        // While somebody else chooses the songs, this is for afterwards.
+        if let Some(own) = self.company.kept_mut() {
+            own.put_in(added, next);
+            self.queue_rev += 1;
+            cx.notify();
+            return;
+        }
         self.rearrange(|places, queue| match next {
             true => places.play_next(queue, added),
             false => queue.extend(added),
@@ -190,7 +198,7 @@ impl Shell {
         };
         let at = player.position();
         let length = audio.total().unwrap_or(Duration::from_secs(track.secs as u64));
-        let left = length.saturating_sub(at).as_secs_f32() / self.settings.playback.speed.max(0.25);
+        let left = length.saturating_sub(at).as_secs_f32() / self.speed().max(0.25);
         // With one track left in the player the next one sounds already, and
         // the place is its own.
         if left < TOO_LATE || player.loaded() < 2 {

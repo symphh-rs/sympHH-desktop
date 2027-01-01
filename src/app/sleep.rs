@@ -104,11 +104,12 @@ impl Shell {
         if self.loading {
             return;
         }
-        let playback = &self.settings.playback;
         let secs = self.current().map_or(0, |track| track.secs) as f32;
-        let song = (secs > 0.).then(|| (secs - self.exact_position()).max(0.) / playback.speed.max(0.25));
+        let song = (secs > 0.).then(|| (secs - self.exact_position()).max(0.) / self.speed().max(0.25));
         let timer = self.sleep_at.map(|at| at.saturating_duration_since(std::time::Instant::now()).as_secs_f32());
-        let left = left(timer, self.sleep_after_track, self.own.sleep_finishes, song, playback.crossfade);
+        // Songs that somebody else chooses do not fade into each other.
+        let blended = if self.company.leads() { 0. } else { self.settings.playback.crossfade };
+        let left = left(timer, self.sleep_after_track, self.own.sleep_finishes, song, blended);
         if self.dusk.look(left, self.own.sleep_fade, self.playing) {
             self.apply_volume(single(self.volume.read(cx).value()));
         }
@@ -118,7 +119,11 @@ impl Shell {
     /// be heard coming back for the pause.
     pub(super) fn fall_asleep(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let fade = self.settings.playback.fade_on_pause && !self.dusk.is_falling();
-        self.toggle_play_with(fade, window, cx);
+        if self.company.leads() {
+            self.pause_along(fade, window, cx);
+        } else {
+            self.toggle_play_with(fade, window, cx);
+        }
     }
 }
 
@@ -212,5 +217,6 @@ mod tests {
         assert_eq!(left(Some(90.), false, true, Some(100.), 0.), Some(100.));
         assert_eq!(left(Some(90.), false, true, Some(80.), 0.), None);
         assert_eq!(left(Some(90.), false, true, Some(95.), 8.), None, "the next one has begun by then");
+        assert_eq!(left(Some(90.), false, true, Some(95.), 0.), Some(95.), "nothing fades into it");
     }
 }
