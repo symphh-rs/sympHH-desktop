@@ -39,8 +39,12 @@ impl Files {
     }
 
     /// The settings, the queue and the play history, where the engine could
-    /// not read them. It sets damaged ones aside by itself.
-    pub fn unread(&mut self, files: Vec<Unread>) {
+    /// not read them. It sets damaged ones aside by itself. Settings that could
+    /// be read in part are still in their place, though: true where they are to
+    /// be saved as they were read, or this would be said with every start.
+    #[must_use]
+    pub fn unread(&mut self, files: Vec<Unread>) -> bool {
+        let in_part = files.iter().any(|file| file.partly && file.kept.is_ok());
         for Unread { path, partly, kept } in files {
             let what = match path.file_name().and_then(|name| name.to_str()) {
                 Some("session.json") => QUEUE,
@@ -53,6 +57,7 @@ impl Files {
                 Err(why) => self.leave_alone(what, why),
             }
         }
+        in_part
     }
 
     pub fn set_aside(&mut self, what: &'static str, kept: &Path) {
@@ -164,7 +169,7 @@ mod tests {
     #[test]
     fn files_that_are_well_are_not_spoken_of() {
         let mut files = Files::default();
-        files.unread(Vec::new());
+        assert!(!files.unread(Vec::new()));
         assert_eq!(files.take(SOURCES, Ok(vec![1, 2])), [1, 2]);
         assert_eq!((files.said(), files.leaves(SOURCES), files.leaves(SETTINGS)), (None, false, false));
     }
@@ -177,11 +182,12 @@ mod tests {
             kept: kept.map(|name| Path::new("/cfg").join(name)).map_err(String::from),
         };
         let mut files = Files::default();
-        files.unread(vec![
+        let in_part = files.unread(vec![
             unread("settings.json", true, Ok("settings.json.broken")),
             unread("session.json", false, Ok("session.json.broken-2")),
             unread("history.json", false, Err("reading /cfg/history.json: Permission denied")),
         ]);
+        assert!(in_part, "what could be read of the settings is saved, or the next start says it again");
         let said = files.said().unwrap();
         let wanted = [
             "Some of your settings could not be read. The file is kept as /cfg/settings.json.broken.",
@@ -194,8 +200,10 @@ mod tests {
         assert_eq!(left, [false, false, false, true], "what was set aside is saved anew");
 
         // No copy of it could be made, so the file stays as it is.
-        files.unread(vec![unread("settings.json", true, Err("Permission denied"))]);
+        assert!(!files.unread(vec![unread("settings.json", true, Err("Permission denied"))]));
         assert!(files.leaves(SETTINGS) && !files.leaves(MORE_SETTINGS));
         assert!(files.said().unwrap().starts_with("Your settings could not be read, so changes to them are not saved"));
+        // One of which nothing could be read is out of its place by itself.
+        assert!(!files.unread(vec![unread("settings.json", false, Ok("settings.json.broken"))]));
     }
 }
