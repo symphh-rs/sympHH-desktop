@@ -214,7 +214,8 @@ impl Shell {
             setting_row(
                 "A curve for each output",
                 format!(
-                    "Speakers and headphones each keep their own, and their own bass, treble, balance and width. Now: {}.",
+                    "Speakers and headphones each keep their own, and their own bass, treble, balance, width and \
+                     crossfeed. Now: {}.",
                     place.name
                 ),
                 Switch::new("eq-each-output").checked(self.own.each_output).on_click(cx.listener(

@@ -5077,6 +5077,7 @@ impl Shell {
                 p,
             ))
             .child(self.tone_row(Tone::Width, p))
+            .child(self.crossfeed_row(p, cx))
             .child(setting_row(
                 "Mono",
                 "Play both channels as one, for a single speaker or one earbud.",

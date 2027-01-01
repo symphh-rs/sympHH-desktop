@@ -1,8 +1,26 @@
-//! The sliders of the Playback tab that shape the sound itself: bass and
-//! treble, which work whether or not the equaliser is on, and the stereo width.
+//! What shapes the sound itself on the Playback tab: bass and treble, which
+//! work whether or not the equaliser is on, the stereo width and the crossfeed.
 
 use super::*;
+use crate::channels::Crossfeed;
 use crate::player::{Effects, WIDEST};
+
+const MONO: &str = "Mono is on, which plays the same on both sides.";
+
+const CROSSFEEDS: [(Crossfeed, &str); 4] = [
+    (Crossfeed::Off, "Off"),
+    (Crossfeed::Light, "Light"),
+    (Crossfeed::Medium, "Medium"),
+    (Crossfeed::Strong, "Strong"),
+];
+
+/// Why the crossfeed does nothing just now, if that is so.
+fn nothing_to_feed(effects: &Effects) -> Option<&'static str> {
+    if effects.mono {
+        return Some(MONO);
+    }
+    (effects.width == 0.).then_some("The stereo width is 0%, which plays the same on both sides.")
+}
 
 /// What one of these sliders sets.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -75,7 +93,7 @@ impl Tone {
 
     /// Why it does nothing just now, if that is so.
     fn idle(self, effects: &Effects) -> Option<&'static str> {
-        (self == Self::Width && effects.mono).then_some("Mono is on, which plays the same on both sides.")
+        (self == Self::Width && effects.mono).then_some(MONO)
     }
 
     pub(super) fn slider(self, effects: &Effects, cx: &mut Context<Shell>) -> Entity<SliderState> {
@@ -119,12 +137,34 @@ impl Shell {
         )
         .also(tone.also())
     }
+
+    /// The row under the stereo width.
+    pub(super) fn crossfeed_row(&self, p: Palette, cx: &mut Context<Self>) -> Setting {
+        let effects = &self.settings.playback.effects;
+        let idle = nothing_to_feed(effects);
+        setting_row(
+            "Crossfeed",
+            idle.unwrap_or("Lets each ear hear a little of the other side, as from loudspeakers. For headphones."),
+            choices(
+                "crossfeed",
+                &CROSSFEEDS,
+                effects.crossfeed,
+                idle.is_none(),
+                cx.listener(|this, strength: &Crossfeed, _, cx| {
+                    this.settings.playback.effects.crossfeed = *strength;
+                    this.playback_changed(true, cx);
+                }),
+            ),
+            p,
+        )
+        .also("headphones earphones earbuds speakers cross-feed")
+    }
 }
 
 #[cfg(test)]
 mod tests {
     // Not `super::*`: GPUI has a `test` attribute of its own.
-    use super::{Effects, Tone};
+    use super::{CROSSFEEDS, Crossfeed, Effects, Tone, nothing_to_feed};
 
     #[test]
     fn untouched_the_sliders_stand_where_the_sound_is_as_it_came() {
@@ -148,6 +188,24 @@ mod tests {
         assert!(Tone::ALL.iter().all(|tone| tone.idle(&effects).is_none()));
         effects.mono = true;
         assert_eq!(Tone::ALL.map(|tone| tone.idle(&effects).is_some()), [false, false, true]);
+    }
+
+    #[test]
+    fn the_crossfeed_is_off_until_it_is_chosen_and_kept_under_its_name() {
+        assert_eq!(Effects::default().crossfeed, CROSSFEEDS[0].0);
+        for (strength, name) in CROSSFEEDS {
+            let kept = serde_json::to_value(Effects { crossfeed: strength, ..Effects::default() }).unwrap();
+            assert_eq!(kept["crossfeed"], name.to_lowercase());
+            assert_eq!(serde_json::from_value::<Effects>(kept).unwrap().crossfeed, strength);
+        }
+    }
+
+    #[test]
+    fn with_the_same_on_both_sides_there_is_nothing_to_feed() {
+        let with = |mono, width| nothing_to_feed(&Effects { mono, width, crossfeed: Crossfeed::Light, ..Effects::default() });
+        assert!(with(false, 1.).is_none() && with(false, 0.05).is_none());
+        assert!(with(false, 0.).is_some_and(|why| why.contains("width")));
+        assert!(with(true, 0.).is_some_and(|why| why.starts_with("Mono")));
     }
 
     #[test]

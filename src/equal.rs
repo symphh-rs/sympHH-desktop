@@ -5,6 +5,7 @@
 use serde::{Deserialize, Serialize};
 use symphh_engine::equaliser::{Band, HZ, Q, Shape};
 
+use crate::channels::Crossfeed;
 use crate::config::Playback;
 use crate::player::Effects;
 
@@ -81,6 +82,8 @@ pub struct Tuned {
     pub treble: f32,
     #[serde(default = "as_it_came")]
     pub width: f32,
+    #[serde(default)]
+    pub crossfeed: Crossfeed,
 }
 
 fn as_it_came() -> f32 {
@@ -100,6 +103,7 @@ impl Tuned {
             bass: effects.bass,
             treble: effects.treble,
             width: effects.width,
+            crossfeed: effects.crossfeed,
         }
     }
 
@@ -107,7 +111,8 @@ impl Tuned {
         (effects.eq_on, effects.eq) = (self.on, self.gains);
         (effects.parametric, effects.bands) = (self.parametric, self.bands.clone());
         (effects.preamp, effects.balance) = (self.preamp, self.balance);
-        (effects.bass, effects.treble, effects.width) = (self.bass, self.treble, self.width);
+        (effects.bass, effects.treble) = (self.bass, self.treble);
+        (effects.width, effects.crossfeed) = (self.width, self.crossfeed);
     }
 }
 
@@ -317,6 +322,7 @@ mod tests {
         note(&mut tuned, Tuned::of("speakers".into(), &effects));
         free("IEM", 5.).set(&mut effects);
         (effects.bass, effects.treble, effects.width) = (-1.5, 2., 1.4);
+        effects.crossfeed = Crossfeed::Medium;
         note(&mut tuned, Tuned::of("ears".into(), &effects));
         note(&mut tuned, Tuned::of("ears".into(), &effects));
         assert_eq!(tuned.len(), 2);
@@ -332,7 +338,7 @@ mod tests {
         let old = r#"{"output":"ears","on":true,"gains":[1,1,1,1,1,1,1,1,1,1],"parametric":false,"bands":[],
             "preamp":-2.0,"balance":0.1}"#;
         let tuned: Tuned = serde_json::from_str(old).unwrap();
-        let mut effects = Effects { bass: 6., treble: 6., width: 0., ..Default::default() };
+        let mut effects = Effects { bass: 6., treble: 6., width: 0., crossfeed: Crossfeed::Strong, ..Default::default() };
         tuned.set(&mut effects);
         assert_eq!(effects, Effects { eq_on: true, eq: [1.; 10], preamp: -2., balance: 0.1, ..Default::default() });
     }
@@ -343,10 +349,11 @@ mod tests {
         free("IEM", 5.).set(&mut playback.effects);
         playback.effects.mono = true;
         (playback.effects.bass, playback.effects.treble, playback.effects.width) = (3., -3., 0.5);
+        playback.effects.crossfeed = Crossfeed::Light;
         let reset = with_equaliser_of(Playback::default(), &playback);
         assert_eq!((reset.crossfade, reset.effects.mono), (0., false));
-        let Effects { bass, treble, width, .. } = reset.effects;
-        assert_eq!((bass, treble, width), (0., 0., 1.), "they stand on that tab");
+        let Effects { bass, treble, width, crossfeed, .. } = reset.effects;
+        assert_eq!((bass, treble, width, crossfeed), (0., 0., 1., Crossfeed::Off), "they stand on that tab");
         assert!(free("IEM", 5.).is_on(&reset.effects) && reset.effects.eq_on);
         assert_eq!(reset.effects.preamp, -5.);
     }
