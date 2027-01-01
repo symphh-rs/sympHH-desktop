@@ -8,6 +8,7 @@ mod queue;
 mod sleep;
 mod start;
 mod tone;
+mod visual;
 mod volume;
 
 use std::collections::{HashMap, HashSet};
@@ -1069,8 +1070,11 @@ pub struct Shell {
     visual_opened: std::time::Instant,
     /// The menu of visualiser styles is open.
     visual_styles: bool,
-    /// The layout before it was reset, and whether lyrics were on.
-    visual_undo: Option<(VisualLayout, bool)>,
+    /// The layout before it was reset, whether lyrics were on, and the
+    /// drawing and the controls.
+    visual_undo: Option<(VisualLayout, bool, Own)>,
+    /// In the order of `visual::Amount::ALL`.
+    visual_sliders: [Entity<SliderState>; visual::Amount::ALL.len()],
     /// What the Halo, Ridges, LED and Dots styles remember of the music.
     halo_trail: crate::visualizer::Trail,
     ridge_trail: crate::visualizer::Trail,
@@ -1381,6 +1385,7 @@ impl Shell {
         let every_lyric_slider = cx.new(|_| {
             SliderState::new().min(-own::DELAY_MOST).max(own::DELAY_MOST).step(0.1).default_value(own.lyrics_delay)
         });
+        let visual_sliders = visual::Amount::ALL.map(|amount| amount.slider(&own, cx));
         let outputs = {
             let (tell, outputs) = std::sync::mpsc::channel();
             outputs::watch(move |news| {
@@ -1529,6 +1534,7 @@ impl Shell {
             visual_opened: std::time::Instant::now(),
             visual_styles: false,
             visual_undo: None,
+            visual_sliders,
             halo_trail: crate::visualizer::Trail::new(1. / 60., drawing::HALO_LAYERS * drawing::HALO_LAG),
             ridge_trail: crate::visualizer::Trail::new(drawing::RIDGE_EVERY, drawing::RIDGES),
             peaks: Default::default(),
@@ -1688,6 +1694,7 @@ impl Shell {
         this.equip_player(cx);
         this.watch_playback_sliders(cx);
         this.watch_tone(cx);
+        this.watch_visual(cx);
         this.watch_equaliser(window, cx);
         this.restore_session(window, cx);
         this.plan_start();
@@ -5447,7 +5454,8 @@ impl Shell {
         cx.notify();
     }
 
-    /// Open the visualiser over the whole window, and go fullscreen.
+    /// Open the visualiser over the whole window, and go fullscreen unless
+    /// that is not wanted.
     fn open_visualizer(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.current().is_none() {
             self.notice = Some("Play something to see the visualiser.".into());
@@ -5467,14 +5475,11 @@ impl Shell {
         // What it covers isn't drawn, so the keyboard can't stay with it.
         self.focus.focus(window, cx);
         self.show_visual_controls(cx);
-        if !window.is_fullscreen() {
+        if self.own.visual_fullscreen && !window.is_fullscreen() {
             window.toggle_fullscreen();
         }
         cx.notify();
     }
-
-    /// How long the visualiser's controls stay up without the pointer on them.
-    const VISUAL_CONTROLS: Duration = Duration::from_secs(3);
 
     /// For this long after the visualiser opens its drawing goes straight to
     /// where it belongs, while the window is still growing to the full screen.
@@ -5482,16 +5487,21 @@ impl Shell {
 
     /// Show the visualiser's controls, and hide them again after a while.
     fn show_visual_controls(&mut self, cx: &mut Context<Self>) {
+        let Some(stay) = visual::controls_stay(self.own.visual_hides_after, self.visual_locked) else {
+            cx.notify();
+            return;
+        };
         let now = std::time::Instant::now();
         // Already freshly shown: nothing to do (pointer moves arrive in bursts).
-        if self.visual_controls_until > now + Self::VISUAL_CONTROLS - Duration::from_millis(300) {
+        let left = self.visual_controls_until.saturating_duration_since(now);
+        if left <= stay && left + Duration::from_millis(300) > stay {
             return;
         }
-        self.visual_controls_until = now + Self::VISUAL_CONTROLS;
+        self.visual_controls_until = now + stay;
         cx.notify();
         // Redraw once the time is up, in case nothing else is animating.
         cx.spawn(async move |this, cx| {
-            cx.background_executor().timer(Self::VISUAL_CONTROLS + Duration::from_millis(50)).await;
+            cx.background_executor().timer(stay + Duration::from_millis(50)).await;
             this.update(cx, |_, cx| cx.notify()).ok();
         })
         .detach();
@@ -7570,25 +7580,6 @@ impl Shell {
         cx.notify();
     }
 
-    /// Put the cover and the lyrics back where they start out, or, right
-    /// after that, back to how they were.
-    fn reset_visual_layout(&mut self, cx: &mut Context<Self>) {
-        let undo = match self.visual_undo {
-            Some((layout, lyrics)) => {
-                (self.settings.visual_layout, self.settings.visual_lyrics) = (layout, lyrics);
-                None
-            }
-            None => {
-                let before = (self.settings.visual_layout, self.settings.visual_lyrics);
-                self.settings.reset_visual_layout();
-                Some(before)
-            }
-        };
-        self.visual_undo = undo;
-        self.save_settings();
-        cx.notify();
-    }
-
     /// Go `steps` styles further in the menu's order.
     fn step_style(&mut self, steps: isize, cx: &mut Context<Self>) {
         let at = STYLES.iter().position(|(style, _)| *style == self.settings.visualizer).unwrap_or(0) as isize;
@@ -7968,6 +7959,16 @@ impl Shell {
                 |settings, on| settings.visual_logo = on,
                 cx,
             ));
+        let drawing_group = group("Drawing").gap_4().children(self.visual_amounts(p));
+        let controls_group = group("Controls").child(named("Hide them after", self.visual_hides(cx))).child(
+            h_flex()
+                .h(px(36.))
+                .gap_4()
+                .items_center()
+                .justify_between()
+                .child(div().text_sm().child("Open in full screen"))
+                .child(self.visual_fullscreen(cx).accessibility_label("Open in full screen")),
+        );
 
         v_flex()
             .id("visual-options")
@@ -8009,7 +8010,9 @@ impl Shell {
                     .gap_6()
                     .child(cover_group)
                     .child(lyric_group)
-                    .child(show_group),
+                    .child(drawing_group)
+                    .child(show_group)
+                    .child(controls_group),
             )
             .into_any_element()
     }
@@ -8021,9 +8024,9 @@ impl Shell {
         let levels = if style == Visualizer::Wave {
             // Scale each layer to its height; near silence stays near flat
             // instead of being blown up.
-            let mut wave = self.wave.clone();
+            let (mut wave, feel) = (self.wave.clone(), visual::Feel::of(&self.own));
             for ((layer, shown), peak) in WAVE_LAYERS.iter().zip(wave.chunks_mut(WAVE_POINTS)).zip(self.wave_peaks) {
-                let scale = layer.height / peak.max(0.01);
+                let scale = feel.wave_scale(layer.height, peak);
                 shown.iter_mut().for_each(|value| *value *= scale);
             }
             wave
@@ -8034,11 +8037,13 @@ impl Shell {
         let track = self.current();
         let fullscreen = window.is_fullscreen();
         // 1.0 while the controls show, fading to 0 over their last 400 ms.
-        // They stay for as long as the options or the style menu are open.
+        // They stay for as long as the options or the style menu are open, or
+        // for good if they are never to hide.
         let left = self.visual_controls_until.saturating_duration_since(std::time::Instant::now());
         let options = self.visual_options && !self.visual_locked;
         let styles = self.visual_styles && !self.visual_locked;
-        let controls = if options || styles { 1. } else { (left.as_secs_f32() / 0.4).min(1.) };
+        let stay = visual::controls_stay(self.own.visual_hides_after, self.visual_locked).is_none();
+        let controls = if options || styles || stay { 1. } else { (left.as_secs_f32() / 0.4).min(1.) };
         if controls > 0. && controls < 1. {
             window.request_animation_frame();
         }
@@ -8091,8 +8096,11 @@ impl Shell {
             p,
         };
         let ring = is_ring(style);
-        // A ring fills a square, which can stand anywhere along the width.
-        let (square, ring_left) = (room.square, room.ring_left);
+        // A ring fills a square, which can stand anywhere along the width, and
+        // the others all of the room. Drawn smaller they stay in the middle of it.
+        let size = self.own.visual_size as f32 / 100.;
+        let (square, high) = (room.square * size, h * size);
+        let ring_left = room.ring_left + (room.square - square) / 2.;
         let radius = square * drawing.cover_radius();
         // What is left of the width beside the ring, on the side the lyrics
         // are on, is theirs to use: long lines need not wrap next to a gap.
@@ -8112,7 +8120,7 @@ impl Shell {
                 .top(px((h - square) / 2.))
                 .left(px(ring_left))
         } else {
-            div().relative().size_full()
+            div().absolute().left_0().w_full().h(px(high)).top(px((h - high) / 2.))
         };
         let drawing = frame
             .child(
@@ -8190,10 +8198,10 @@ impl Shell {
                 icon_button(
                     "visual-reset",
                     if undo { Lucide::Undo2 } else { Lucide::RotateCcw },
-                    if undo { "Undo the reset" } else { "Reset the cover and lyrics layout" },
+                    if undo { "Undo the reset" } else { "Reset the layout, the drawing and the controls" },
                 )
-                .disabled(!undo && self.settings.visual_layout_is_default())
-                .on_click(cx.listener(|this, _, _, cx| this.reset_visual_layout(cx))),
+                .disabled(!undo && self.settings.visual_layout_is_default() && self.own.visual_is_default())
+                .on_click(cx.listener(|this, _, window, cx| this.reset_visual(window, cx))),
             )
             .child(icon_button("visual-lock", Lucide::LockOpen, "Lock: hide the controls until you unlock").on_click(
                 cx.listener(|this, _, _, cx| {
@@ -11581,7 +11589,7 @@ impl Render for Shell {
             // The circular styles read as slow with the smoothing that suits bars.
             self.analyzer.set_quick(is_ring(self.settings.visualizer));
             self.analyzer.step(&samples, rate, seconds);
-            self.levels = self.analyzer.levels().to_vec();
+            visual::Feel::of(&self.own).follow(&mut self.levels, self.analyzer.levels(), seconds);
             if self.settings.visualizer == Visualizer::Wave {
                 // Each layer eases towards its newest waveform at its own pace,
                 // and all of them settle back to a flat line when paused. A

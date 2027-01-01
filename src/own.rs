@@ -3,6 +3,7 @@
 //! of sympHH does not know the file and leaves it as it is.
 
 use std::io::ErrorKind;
+use std::ops::RangeInclusive;
 use std::path::{Path, PathBuf};
 
 use anyhow::Result;
@@ -52,6 +53,16 @@ pub struct Own {
     pub plays_on_start: bool,
     /// How many seconds later all lyrics come, besides each song's own timing.
     pub lyrics_delay: f32,
+    /// How strongly the visualiser answers to the sound, in percent.
+    pub visual_strength: u32,
+    /// How much more gently it moves than it has to, in percent.
+    pub visual_smoothness: u32,
+    /// How large it is drawn, in percent of the room there is.
+    pub visual_size: u32,
+    /// After how many seconds its controls go. 0: they stay.
+    pub visual_hides_after: u32,
+    /// It opens in full screen, and not in the window as it is.
+    pub visual_fullscreen: bool,
 }
 
 impl Default for Own {
@@ -69,6 +80,11 @@ impl Default for Own {
             tap_plays: TapPlays::List,
             plays_on_start: false,
             lyrics_delay: 0.,
+            visual_strength: 100,
+            visual_smoothness: 0,
+            visual_size: 100,
+            visual_hides_after: 3,
+            visual_fullscreen: true,
         }
     }
 }
@@ -76,6 +92,12 @@ impl Default for Own {
 /// The most that lyrics are moved for every song: Bluetooth takes up to about
 /// a third of a second, a television some more.
 pub const DELAY_MOST: f32 = 2.;
+
+/// What the visualiser's strength, smoothness and size go from and to. At 100
+/// it has all of its room: larger, it would be cut off or cover the lyrics.
+pub const VISUAL_STRENGTH: RangeInclusive<u32> = 50..=200;
+pub const VISUAL_SMOOTHNESS: RangeInclusive<u32> = 0..=100;
+pub const VISUAL_SIZE: RangeInclusive<u32> = 50..=100;
 
 impl Own {
     pub fn load(files: &mut Files) -> Self {
@@ -132,8 +154,29 @@ impl Own {
         }
     }
 
+    /// These with what the visualiser's Reset puts back as `of` has it.
+    pub fn with_visual_of(&self, of: &Self) -> Self {
+        Self {
+            visual_strength: of.visual_strength,
+            visual_smoothness: of.visual_smoothness,
+            visual_size: of.visual_size,
+            visual_hides_after: of.visual_hides_after,
+            visual_fullscreen: of.visual_fullscreen,
+            ..self.clone()
+        }
+    }
+
+    pub fn visual_is_default(&self) -> bool {
+        *self == self.with_visual_of(&Self::default())
+    }
+
     /// With what is out of range brought into it.
     fn tidied(mut self) -> Self {
+        let within = |value: u32, range: RangeInclusive<u32>| value.clamp(*range.start(), *range.end());
+        self.visual_strength = within(self.visual_strength, VISUAL_STRENGTH);
+        self.visual_smoothness = within(self.visual_smoothness, VISUAL_SMOOTHNESS);
+        self.visual_size = within(self.visual_size, VISUAL_SIZE);
+        self.visual_hides_after = self.visual_hides_after.min(60);
         let delay = self.lyrics_delay;
         self.lyrics_delay = if delay.is_finite() { delay.clamp(-DELAY_MOST, DELAY_MOST) } else { 0. };
         let bands = self.curves.iter_mut().map(|curve| &mut curve.bands).chain(self.tuned.iter_mut().map(|tuned| &mut tuned.bands));
@@ -217,6 +260,28 @@ mod tests {
         // The Playback tab's Reset takes them back, and leaves the rest.
         let mine = Own { lyrics_delay: 1., ..chosen };
         assert_eq!(mine.with_playback_of(&Own::default()), Own { lyrics_delay: 1., ..Own::default() });
+    }
+
+    #[test]
+    fn the_visualiser_is_as_before_until_something_is_chosen() {
+        let (own, left_out) = read(br#"{"goes_on": true}"#);
+        assert!(!left_out && own.visual_fullscreen);
+        let numbers = |own: &Own| [own.visual_strength, own.visual_smoothness, own.visual_size, own.visual_hides_after];
+        assert_eq!(numbers(&own), [100, 0, 100, 3]);
+        let chosen = Own {
+            visual_strength: 150,
+            visual_smoothness: 40,
+            visual_size: 60,
+            visual_hides_after: 0,
+            visual_fullscreen: false,
+            ..own.clone()
+        };
+        assert_eq!(read(serde_json::to_string(&chosen).unwrap().as_bytes()), (chosen.clone(), false));
+        // Its Reset takes them back, and leaves the rest.
+        assert_eq!(chosen.with_visual_of(&Own::default()), own);
+        let over = read(br#"{"visual_strength": 900, "visual_smoothness": 101, "visual_size": 150, "visual_hides_after": 999}"#).0;
+        assert_eq!(numbers(&over), [200, 100, 100, 60]);
+        assert_eq!(numbers(&read(br#"{"visual_strength": 1, "visual_size": 0}"#).0), [50, 0, 50, 3]);
     }
 
     #[test]

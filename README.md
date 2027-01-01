@@ -107,7 +107,8 @@ is untested and there is no macOS build yet.
   starts (IPADIC, 10 MB, or SudachiDict, 131 MB). You can change or remove
   it in Settings. Search uses it too, to find kanji names typed in Latin
   letters. Without one, kana are still read and kanji are left as they are.
-- **Visualiser** in twelve styles, fullscreen.
+- **Visualiser** in twelve styles, fullscreen or in the window, as strong, as
+  smooth and as large as you like it.
 - **Colour** taken from the playing album's cover, or from a palette, with
   light, dark and true-black themes.
 - **Desktop integration** on Linux through MPRIS: media keys, shell widgets
