@@ -307,10 +307,16 @@ impl Places {
     /// since, and is on or was asked for, stays in front of them.
     pub fn leave_room<T>(&self, queue: &[Id], after: Id, known: &[Id], songs: &mut [(usize, T)]) {
         let Some(home) = queue.iter().position(|id| *id == after) else { return };
-        let end = (self.position + self.asked + 1).min(queue.len());
-        let since = queue[..end].iter().skip(home + 1).filter(|id| !known.contains(id)).count();
+        let end = self.position + self.asked + 1;
+        // Where the songs are that came since. They move as the others go in.
+        let mut since: Vec<usize> = (home + 1..end.min(queue.len())).filter(|n| !known.contains(&queue[*n])).collect();
         for (at, _) in songs.iter_mut().filter(|(at, _)| *at > home) {
-            *at += since;
+            // Only those it would come in front of: behind songs that were
+            // there before, and are over by now, it has its own place.
+            for place in &since {
+                *at += usize::from(place <= at);
+            }
+            since.iter_mut().for_each(|place| *place += usize::from(*place >= *at));
         }
     }
 
@@ -759,6 +765,30 @@ mod tests {
             places.play_next(&mut songs, vec!['z']);
             assert_eq!(put_back(&mut places, &mut songs, &known, taken, 0), (now.into(), 'b', None, 1));
         }
+        // The music went on to one that was left, and another was asked for
+        // there: what comes back is not put between the two.
+        for (gone, now) in [(2, "abcdze"), (4, "abcdze")] {
+            let (mut places, mut songs) = queue("abcde", 'b', None);
+            let taken = vec![(gone, places.take_out(&mut songs, gone))];
+            let known = ids(&songs);
+            let d = songs.iter().position(|song| *song == 'd').unwrap();
+            places.jump_to(d);
+            places.play_next(&mut songs, vec!['z']);
+            assert_eq!(put_back(&mut places, &mut songs, &known, taken, 0), (now.into(), 'd', None, 1));
+        }
+        // One that was left is asked for: it is no longer among the known ones.
+        let (mut places, mut songs) = queue("abcde", 'b', None);
+        let taken = vec![(2, places.take_out(&mut songs, 2))];
+        let known: Vec<Id> = ids(&songs).into_iter().filter(|id| *id != 'e' as Id).collect();
+        places.move_up(&mut songs, 3);
+        assert_eq!(put_back(&mut places, &mut songs, &known, taken, 0), ("abecd".into(), 'b', None, 1));
+        // One stayed when all was cleared, as it was in the player, and is on.
+        let (mut places, mut songs) = queue("abcdef", 'b', Some('e'));
+        let taken = places.clear(&mut songs, Some(4));
+        let known = ids(&songs);
+        places.go_on_to(2);
+        places.play_next(&mut songs, vec!['z']);
+        assert_eq!(put_back(&mut places, &mut songs, &known, taken, 0), ("abcdezf".into(), 'e', Some('e'), 1));
     }
 
     /// A queue that is played under shuffle, with a repeatable stand-in for

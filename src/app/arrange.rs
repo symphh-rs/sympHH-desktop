@@ -37,6 +37,14 @@ impl Undo {
             many => format!("Removed {}", plural(many.len(), "track")),
         }
     }
+
+    /// A song at `n`, which was left in the queue, is asked for now. From behind
+    /// those taken out it comes in front of them, as one does that is new.
+    fn asked_since(&mut self, id: Id, n: usize) {
+        if self.taken.first().is_some_and(|(at, _)| n >= *at) {
+            self.known.retain(|known| *known != id);
+        }
+    }
 }
 
 /// A song of the queue on its way to another place, as it is under the pointer.
@@ -157,6 +165,9 @@ impl Shell {
     /// Move a queued track to right after the playing one.
     pub(super) fn queue_next(&mut self, id: Id, cx: &mut Context<Self>) {
         let Some(n) = self.place_of(id).filter(|n| *n != self.position && !self.company.leads()) else { return };
+        if let Some(undo) = &mut self.undo {
+            undo.asked_since(id, n);
+        }
         self.rearrange(|places, queue| places.move_up(queue, n));
         self.plan_next(cx);
         cx.notify();
@@ -332,5 +343,22 @@ mod tests {
             Undo { taken, asked: 0, after: None, known: Vec::new(), filled: Vec::new(), until: Instant::now() }.said()
         };
         assert_eq!([said(1), said(2)], ["Removed “Alone”", "Removed 2 tracks"]);
+    }
+
+    #[test]
+    fn a_song_asked_for_from_behind_what_was_removed_is_as_good_as_new() {
+        let song: Track = serde_json::from_value(serde_json::json!({
+            "source_id": "home", "locator": Locator::Subsonic("1".into()), "title": "Alone", "artist": "A", "album": "A",
+            "album_artist": "A", "disc": 1, "number": 1, "secs": 60, "added": 0, "cover": null, "cover_id": null,
+        }))
+        .unwrap();
+        let known_after = |id, n| {
+            let taken = vec![(3, song.clone().into())];
+            let mut undo = Undo { taken, asked: 0, after: None, known: vec![10, 11, 12, 13], filled: Vec::new(), until: Instant::now() };
+            undo.asked_since(id, n);
+            undo.known
+        };
+        assert_eq!(known_after(13, 3), [10, 11, 12]);
+        assert_eq!(known_after(12, 2), [10, 11, 12, 13], "it was in front of it before");
     }
 }
