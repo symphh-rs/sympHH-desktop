@@ -129,6 +129,11 @@ impl Company {
         self.following.is_some()
     }
 
+    /// The source that whoever chooses the songs was seen on.
+    pub(super) fn source(&self) -> Option<&str> {
+        self.following.as_ref().map(|f| f.along.theirs().source_id.as_str())
+    }
+
     /// Whether the song is silent because they have paused it.
     pub(super) fn has_paused(&self) -> bool {
         self.following.as_ref().is_some_and(|f| f.along.theirs().paused && !f.along.paused_here())
@@ -230,9 +235,17 @@ impl Shell {
 
     // ---- Who listens ---------------------------------------------------
 
-    /// Everybody else with a song on, and whoever is listened along with.
+    /// The sources that are asked who listens and which groups there are, as
+    /// `to_ask` says: somebody may be listening to the song that is on, too.
+    pub(super) fn asked_sources(&self) -> Vec<&SourceConfig> {
+        let playing = self.current().map(|track| track.source_id.as_str());
+        to_ask(&self.settings, &self.sources, &[playing, self.company.source(), self.circle.source()])
+    }
+
+    /// Everybody else with a song on where one looks, and whoever is listened
+    /// along with.
     fn people(&self) -> Vec<&Listener> {
-        let seen = self.company.people.iter().filter(|(source, _)| self.is_enabled(source)).flat_map(|(_, all)| all);
+        let seen = self.company.people.iter().filter(|(source, _)| self.shows(source)).flat_map(|(_, all)| all);
         let mut people = one_each(seen);
         // Between two songs the server does not list them.
         if let Some(theirs) = self.company.following.as_ref().map(|f| f.along.theirs())
@@ -247,7 +260,8 @@ impl Shell {
     pub(super) fn ask_who_listens(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let now = Instant::now();
         let due: Vec<SourceConfig> = self
-            .enabled_sources()
+            .asked_sources()
+            .into_iter()
             .filter(|source| matches!(source.kind, SourceKind::Subsonic { .. }) && self.company.is_due(source, now))
             .cloned()
             .collect();
@@ -335,6 +349,11 @@ impl Shell {
         let key = listener.track.key();
         if let Some(before) = before.iter().find(|before| before.track.cover.is_some() && before.track.key() == key) {
             listener.track = before.track.clone();
+            return listener;
+        }
+        let mut out_of_sight = self.songs_out_of_sight(&key.source_id, &HashSet::from([&key.locator]));
+        if let Some(known) = out_of_sight.remove(&key.locator) {
+            listener.track = known;
             return listener;
         }
         let in_library = self.library.by_key.get(&key).copied();

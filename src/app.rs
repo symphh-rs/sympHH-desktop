@@ -4,6 +4,7 @@
 mod along;
 mod equaliser;
 mod headphones;
+mod switcher;
 mod together;
 
 use std::collections::{HashMap, HashSet};
@@ -304,6 +305,12 @@ fn playlist_items(
     ))
 }
 
+/// The playlists a menu can add to, by id and name, as it is opened.
+fn playlists_to_offer(shell: &WeakEntity<Shell>, cx: &App) -> Vec<(String, String)> {
+    let listed = |this: &Shell, _: &App| this.own_playlists().map(|list| (list.id.clone(), list.name.clone())).collect();
+    shell.read_with(cx, listed).unwrap_or_default()
+}
+
 /// Plays what a menu was opened on. With nothing left of it, the queue stays.
 fn play_clicked(clicked: &Clicked) -> MenuAction {
     let clicked = clicked.clone();
@@ -488,6 +495,14 @@ impl Trail {
             }
         }
         Place::top_of(to)
+    }
+
+    /// Leave out the pages that are `gone`, and what is then the same step
+    /// twice: a page that comes twice in a row, or the one that is `open`.
+    fn forget(&mut self, open: &View, gone: impl Fn(&View) -> bool) {
+        self.0.retain(|place| !gone(&place.view));
+        self.0.dedup_by(|next, before| (&next.view, &next.query) == (&before.view, &before.query));
+        self.0.pop_if(|last| last.view == *open && !last.searching());
     }
 
     /// One step back from the page `from`: the place left last, or the page
@@ -906,15 +921,15 @@ impl PageBackdrop {
     }
 }
 
-/// What the servers have said about artists. Kept until the app closes, by
-/// the artist's name in the library, so an answer that comes late is still
-/// its own artist's.
+/// What the servers have said about artists. Kept until other sources are
+/// shown or the app closes, by the artist's name in the library, so an answer
+/// that comes late is still its own artist's.
 #[derive(Default)]
 struct Biographies {
     /// `None`: the server has nothing to say about them.
     known: HashMap<String, Option<String>>,
-    /// Asked, and not answered yet.
-    asking: HashSet<String>,
+    /// Asked about, and not answered yet, with the source that is asked.
+    asking: HashMap<String, String>,
     /// Asked in vain. Tried again when a page is next opened.
     failed: HashSet<String>,
 }
@@ -922,14 +937,18 @@ struct Biographies {
 impl Biographies {
     /// Whether a server should be asked about this artist now.
     fn wanted(&self, name: &str) -> bool {
-        !self.known.contains_key(name) && !self.asking.contains(name) && !self.failed.contains(name)
+        !self.known.contains_key(name) && !self.asking.contains_key(name) && !self.failed.contains(name)
     }
 
-    fn asked(&mut self, name: &str) {
-        self.asking.insert(name.to_string());
+    fn asked(&mut self, name: &str, source: &str) {
+        self.asking.insert(name.to_string(), source.to_string());
     }
 
-    fn answered(&mut self, name: &str, answer: Result<Option<String>, String>) {
+    fn answered(&mut self, name: &str, source: &str, answer: Result<Option<String>, String>) {
+        // Another source is shown by now: this is not its answer.
+        if self.asking.get(name).is_none_or(|asked| asked != source) {
+            return;
+        }
         self.asking.remove(name);
         match answer {
             Ok(biography) => {
@@ -966,6 +985,11 @@ pub struct Shell {
     aside: HashMap<String, Vec<Track>>,
     /// Source id whose options are open on the Sources page.
     source_options: Option<String>,
+    /// The list of sources to pick the shown one from is open.
+    picking_source: bool,
+    /// How far from the left edge of the shell the title bar's pill that
+    /// opens it was last painted.
+    source_pill_left: Rc<Cell<Pixels>>,
     /// The libraries of each server that was asked, or why that failed.
     server_libraries: HashMap<String, Result<Vec<ServerLibrary>, String>>,
     /// Each source's artists and the pictures it has of them, per source id.
@@ -1328,7 +1352,7 @@ impl Shell {
             settings.player_panel = PlayerPanel::Queue;
         }
         Theme::set_scrollbar_mode(ScrollbarMode::Always, cx);
-        let search = cx.new(|cx| InputState::new(window, cx).placeholder("Search all sources"));
+        let search = cx.new(|cx| InputState::new(window, cx).placeholder(switcher::search_hint(settings.several_sources)));
         let settings_search =
             cx.new(|cx| InputState::new(window, cx).placeholder("Search settings").clean_on_escape());
         let volume = cx.new(|_| SliderState::new().min(0.).max(1.).step(0.01).default_value(0.8));
@@ -1459,6 +1483,8 @@ impl Shell {
             synced: HashMap::new(),
             aside: HashMap::new(),
             source_options: None,
+            picking_source: false,
+            source_pill_left: Rc::default(),
             server_libraries: HashMap::new(),
             artist_pictures: HashMap::new(),
             downloading: HashSet::new(),
@@ -1661,7 +1687,7 @@ impl Shell {
         this.watch_playback_sliders(cx);
         this.watch_equaliser(window, cx);
         this.restore_session(window, cx);
-        for source in this.enabled_sources().cloned().collect::<Vec<_>>() {
+        for source in this.shown_sources().cloned().collect::<Vec<_>>() {
             this.sync(source, cx);
         }
         // Read Japanese with the dictionary in use, and fetch what is wanted
@@ -1832,28 +1858,30 @@ impl Shell {
         self.sources.iter().find(|s| s.id == id)
     }
 
-    /// The sources whose songs are shown.
-    fn enabled_sources(&self) -> impl Iterator<Item = &SourceConfig> {
-        self.sources.iter().filter(|s| s.enabled)
+    /// The sources whose songs are shown: the one picked, or those switched on.
+    fn shown_sources(&self) -> impl Iterator<Item = &SourceConfig> {
+        self.sources.iter().filter(|s| self.shows(&s.id))
     }
 
-    /// Whether a source that is on leaves out some of its server's libraries.
+    /// Whether a source that is shown leaves out some of its server's libraries.
     fn hides_libraries(&self) -> bool {
-        self.enabled_sources().any(|s| !s.hidden_libraries.is_empty())
+        self.shown_sources().any(|s| !s.hidden_libraries.is_empty())
     }
 
-    fn is_enabled(&self, id: &str) -> bool {
-        self.source(id).is_some_and(|s| s.enabled)
+    /// Whether a source's songs are in the library and everywhere one looks.
+    fn shows(&self, id: &str) -> bool {
+        self.settings.shows(&self.sources, id)
     }
 
-    /// Show or hide a source's songs.
+    /// Whether a source's songs may be in the queue, which they also may while
+    /// another source is the one that is shown.
+    fn may_play(&self, id: &str) -> bool {
+        self.settings.may_play(&self.sources, id)
+    }
+
+    /// Switch a source on or off, where several are shown together.
     fn enable_source(&mut self, id: &str, on: bool, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(index) = self.sources.iter().position(|s| s.id == id) else { return };
-        let was = std::mem::replace(&mut self.sources[index].enabled, on);
-        if let Err(err) = config::save_sources(&self.sources) {
-            self.sources[index].enabled = was;
-            self.notice = Some(format!("Could not save the source: {err:#}"));
-            cx.notify();
+        if !self.save_enabled(id, on, cx) {
             return;
         }
         if !on {
@@ -1861,14 +1889,32 @@ impl Shell {
         }
         self.drop_hidden_songs(window, cx);
         self.rebuild(cx);
-        if on {
-            let source = self.sources[index].clone();
-            if self.synced.contains_key(id) {
-                self.fetch_playlists(source.clone(), cx);
-                self.fetch_covers(source, cx);
-            } else if !matches!(self.status.get(id), Some(Status::Syncing)) {
-                self.sync(source, cx);
-            }
+        if let Some(source) = self.source(id).filter(|_| on).cloned() {
+            self.bring_in(source, cx);
+        }
+    }
+
+    /// Keep whether a source is switched on. False if that could not be saved.
+    fn save_enabled(&mut self, id: &str, on: bool, cx: &mut Context<Self>) -> bool {
+        let Some(index) = self.sources.iter().position(|s| s.id == id) else { return false };
+        let was = std::mem::replace(&mut self.sources[index].enabled, on);
+        let saved = config::save_sources(&self.sources);
+        if let Err(err) = &saved {
+            self.sources[index].enabled = was;
+            self.notice = Some(format!("Could not save the source: {err:#}"));
+            cx.notify();
+        }
+        saved.is_ok()
+    }
+
+    /// Read a source that is shown from now on. One that was read since the
+    /// start only lacks what is fetched while it is shown.
+    fn bring_in(&mut self, source: SourceConfig, cx: &mut Context<Self>) {
+        if self.synced.contains_key(&source.id) {
+            self.fetch_playlists(source.clone(), cx);
+            self.fetch_covers(source, cx);
+        } else if !self.is_syncing(&source.id) {
+            self.sync(source, cx);
         }
     }
 
@@ -1876,21 +1922,21 @@ impl Shell {
     /// If one of them is current, the next one left takes over.
     fn drop_hidden_songs(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         // The songs of whoever is listened along with are its songs too.
-        if self.company.leads() && self.current().is_some_and(|track| !self.is_enabled(&track.source_id)) {
+        if self.company.leads() && self.current().is_some_and(|track| !self.may_play(&track.source_id)) {
             self.leave_along(window, cx);
             return;
         }
         // Nor is there a group without its server. One's own queue is seen to
         // when it is back.
         if self.shares() {
-            if self.current().is_some_and(|track| !self.is_enabled(&track.source_id)) {
+            if self.current().is_some_and(|track| !self.may_play(&track.source_id)) {
                 self.leave_group(window, cx);
             }
             return;
         }
         let mut queue = std::mem::take(&mut self.queue);
         let lined_up = self.next_up.filter(|_| self.gapless_queued);
-        let thinned = thin_out(&mut queue, self.position, lined_up, |t| !self.is_enabled(&t.source_id));
+        let thinned = thin_out(&mut queue, self.position, lined_up, |t| !self.may_play(&t.source_id));
         self.queue = queue;
         let Some(thinned) = thinned else { return };
         self.queue_rev += 1;
@@ -1970,9 +2016,9 @@ impl Shell {
     }
 
     /// Whether a source can be asked for playlists: a Subsonic server that is
-    /// switched on.
+    /// shown.
     fn has_playlists(&self, id: &str) -> bool {
-        self.source(id).is_some_and(|s| s.enabled && matches!(s.kind, SourceKind::Subsonic { .. }))
+        self.shows(id) && self.source(id).is_some_and(|s| matches!(s.kind, SourceKind::Subsonic { .. }))
     }
 
     /// Ask a server in the background which playlists it keeps.
@@ -1990,8 +2036,8 @@ impl Shell {
             this.update(cx, |this, cx| {
                 this.fetching.remove(&source.id);
                 cx.notify();
-                // The source may have been switched off or removed meanwhile.
-                if !this.is_enabled(&source.id) {
+                // Meanwhile the source may have been removed, or others shown.
+                if !this.shows(&source.id) {
                     return;
                 }
                 this.server_playlists.entry(source.id).or_default().list_answered(result);
@@ -2022,8 +2068,8 @@ impl Shell {
             this.update(cx, |this, cx| {
                 this.fetching.remove(&fetching);
                 cx.notify();
-                // The source may have been switched off or removed meanwhile.
-                if !this.is_enabled(&source.id) {
+                // Meanwhile the source may have been removed, or others shown.
+                if !this.shows(&source.id) {
                     return;
                 }
                 match result {
@@ -2086,8 +2132,9 @@ impl Shell {
         cx.spawn(async move |this, cx| {
             let result = task.await;
             this.update(cx, |this, cx| {
-                // The source may have been switched off or removed meanwhile.
-                if !this.is_enabled(&source.id) {
+                // The source may have been removed meanwhile. Of one that is just
+                // not shown they are kept, as they are asked for only once.
+                if this.source(&source.id).is_none() {
                     return;
                 }
                 match result {
@@ -2111,10 +2158,10 @@ impl Shell {
         .detach();
     }
 
-    /// Give the library's artists the pictures the enabled sources have of them.
+    /// Give the library's artists the pictures the shown sources have of them.
     fn show_artist_pictures(&mut self, cx: &mut Context<Self>) {
         let listed: Vec<SourceArtist> =
-            self.enabled_sources().filter_map(|s| self.artist_pictures.get(&s.id)).flatten().cloned().collect();
+            self.shown_sources().filter_map(|s| self.artist_pictures.get(&s.id)).flatten().cloned().collect();
         self.library.set_artist_pictures(&listed);
         self.make_collages(cx);
     }
@@ -2156,7 +2203,7 @@ impl Shell {
     /// not cached yet, in batches, refreshing the library after each batch.
     /// What an earlier call is still downloading is left to it.
     fn fetch_covers(&mut self, source: SourceConfig, cx: &mut Context<Self>) {
-        if !self.is_enabled(&source.id) {
+        if !self.shows(&source.id) {
             return;
         }
         let mut missing: Vec<(String, PathBuf)> = self
@@ -2188,17 +2235,19 @@ impl Shell {
                 }
                 // Only fill in the new covers: no re-sort, no scroll jump.
                 let alive = this.update(cx, |this, cx| {
-                    let alive = this.is_enabled(&source.id);
-                    if alive && this.library.refresh_covers() {
+                    let shown = this.shows(&source.id);
+                    let awaited = !shown && this.queue_awaits_covers(&source.id);
+                    if awaited || shown && this.library.refresh_covers() {
                         this.adopt_queue_covers();
                         this.publish_media();
                         this.update_scheme(cx);
                         cx.notify();
                     }
-                    if alive {
+                    if shown {
                         this.make_collages(cx);
                     }
-                    alive
+                    // Of one left behind, those of the queue are still wanted.
+                    shown || this.queue_awaits_covers(&source.id)
                 });
                 if !matches!(alive, Ok(true)) {
                     break;
@@ -2219,7 +2268,7 @@ impl Shell {
     /// gives a cover a new id when it reads its files again leaves the old
     /// file behind each time.
     fn tidy_covers(&self, cx: &mut Context<Self>) {
-        if !all_read(&self.sources, &self.status, &self.artist_pictures) {
+        if !all_read(&self.settings, &self.sources, &self.status, &self.artist_pictures) {
             return;
         }
         let mut keep = covers_in_use(&self.synced, &self.library, self.own_queue());
@@ -2235,19 +2284,42 @@ impl Shell {
             .detach();
     }
 
+    /// Songs of a source that is not shown, as `known_songs` gives them: the
+    /// library has none of it. Nothing for one that is shown.
+    fn songs_out_of_sight(&self, source: &str, wanted: &HashSet<&Locator>) -> HashMap<Locator, Track> {
+        if wanted.is_empty() || self.shows(source) {
+            return HashMap::new();
+        }
+        known_songs(self.synced.get(source).into_iter().chain(self.aside.get(source)).flatten(), wanted)
+    }
+
+    /// Whether the queue, which goes on while another source is shown, has
+    /// songs of this one whose covers may still come.
+    fn queue_awaits_covers(&self, source: &str) -> bool {
+        self.queue.iter().any(|t| t.source_id == source && t.cover.is_none() && t.cover_id.is_some())
+    }
+
     /// Give queued tracks the covers that arrived after they were queued.
     fn adopt_queue_covers(&mut self) {
+        for source in self.sources.iter().map(|s| s.id.clone()).collect::<Vec<_>>() {
+            let lacks = |t: &Track| t.cover.is_none() && t.source_id == source;
+            let wanted = self.queue.iter().filter(|t| lacks(t)).map(|t| &t.locator).collect();
+            let known = self.songs_out_of_sight(&source, &wanted);
+            for track in self.queue.iter_mut().filter(|t| lacks(t)) {
+                track.cover = known.get(&track.locator).and_then(|known| known.cover.clone());
+            }
+        }
         for track in self.queue.iter_mut().filter(|t| t.cover.is_none()) {
             let album = self.library.albums.iter().find(|a| a.title == track.album && a.artist == track.album_artist);
             track.cover = album.and_then(|a| a.cover.clone());
         }
     }
 
-    /// Rebuild the merged library from what each enabled source last synced,
-    /// and the songs a server playlist has brought in since.
+    /// Rebuild the library from what each source that is shown last synced, and
+    /// the songs a server playlist has brought in since.
     fn rebuild(&mut self, cx: &mut Context<Self>) {
-        let of_enabled = |kept: &HashMap<String, Vec<Track>>| -> Vec<Track> {
-            self.enabled_sources().filter_map(|s| kept.get(&s.id)).flatten().cloned().collect()
+        let of_shown = |kept: &HashMap<String, Vec<Track>>| -> Vec<Track> {
+            self.shown_sources().filter_map(|s| kept.get(&s.id)).flatten().cloned().collect()
         };
         // What Home picked at random is noted by name: its places in the
         // library are about to change.
@@ -2258,7 +2330,7 @@ impl Shell {
         let (featured, explore) = (albums_of(&self.home_featured), albums_of(&self.home_explore));
         let artists: Vec<String> =
             self.home_artists.iter().filter_map(|&artist| self.library.artists.get(artist)).map(|a| a.name.clone()).collect();
-        self.library = Library::build_with(of_enabled(&self.synced), of_enabled(&self.aside));
+        self.library = Library::build_with(of_shown(&self.synced), of_shown(&self.aside));
         // Found again, it stays as it was, so that Home does not change under
         // the user with every sync. Others are picked only for a row that
         // has lost one of its own, or had none yet.
@@ -2281,7 +2353,7 @@ impl Shell {
             None => self.deal(crate::home::Section::Artists),
         }
         self.show_artist_pictures(cx);
-        if self.source_filter.as_ref().is_some_and(|id| !self.is_enabled(id)) {
+        if self.source_filter.as_ref().is_some_and(|id| !self.shows(id)) {
             self.source_filter = None;
         }
         self.refresh_album_view();
@@ -2370,6 +2442,17 @@ impl Shell {
     /// source is not loaded (yet) are skipped, not forgotten.
     fn liked_tracks(&self) -> Vec<usize> {
         self.collections.liked.iter().rev().filter_map(|k| self.library.by_key.get(k).copied()).collect()
+    }
+
+    /// How many of these songs count, as `counted` says.
+    fn counted(&self, songs: &[TrackKey]) -> usize {
+        counted(&self.settings, &self.sources, songs)
+    }
+
+    /// The user's own playlists that are listed: while one source is shown at a
+    /// time, not those with songs of other sources only.
+    fn own_playlists(&self) -> impl Iterator<Item = &Playlist> {
+        self.collections.playlists.iter().filter(|list| self.settings.shows_list(&self.sources, &list.tracks))
     }
 
     fn playlist(&self, id: &str) -> Option<&Playlist> {
@@ -3588,17 +3671,17 @@ impl Shell {
         self.results = self.library.search(&query);
     }
 
-    fn add_folder(&mut self, cx: &mut Context<Self>) {
+    fn add_folder(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let paths = cx.prompt_for_paths(PathPromptOptions {
             files: false,
             directories: true,
             multiple: false,
             prompt: Some("Add folder".into()),
         });
-        cx.spawn(async move |this, cx| {
+        cx.spawn_in(window, async move |this, cx| {
             let Ok(Ok(Some(paths))) = paths.await else { return };
             let Some(path) = paths.into_iter().next() else { return };
-            this.update(cx, |this, cx| {
+            this.update_in(cx, |this, window, cx| {
                 let exists = this
                     .sources
                     .iter()
@@ -3606,7 +3689,7 @@ impl Shell {
                 if exists {
                     this.notice = Some(format!("{} is already a source.", path.display()));
                 } else {
-                    this.add_source(SourceConfig::new(config::new_id(), SourceKind::Local { path }), cx);
+                    this.add_source(SourceConfig::new(config::new_id(), SourceKind::Local { path }), window, cx);
                 }
                 cx.notify();
             })
@@ -3615,15 +3698,19 @@ impl Shell {
         .detach();
     }
 
-    /// Save a new source and start syncing it. Returns false if saving failed.
-    fn add_source(&mut self, source: SourceConfig, cx: &mut Context<Self>) -> bool {
+    /// Save a new source and start syncing it. Where one is shown at a time, it
+    /// is this one from now on. Returns false if saving failed.
+    fn add_source(&mut self, source: SourceConfig, window: &mut Window, cx: &mut Context<Self>) -> bool {
         self.sources.push(source.clone());
         if let Err(err) = config::save_sources(&self.sources) {
             self.sources.pop();
             self.notice = Some(format!("Could not save the source: {err:#}"));
             return false;
         }
-        self.sync(source, cx);
+        match self.settings.several_sources {
+            true => self.sync(source, cx),
+            false => self.turn_to(&source.id, window, cx),
+        }
         true
     }
 
@@ -3659,7 +3746,7 @@ impl Shell {
                         if duplicate {
                             let _ = crate::secrets::delete(&id);
                             this.form.error = Some("This server and user is already a source.".into());
-                        } else if this.add_source(SourceConfig::new(id.clone(), kind), cx) {
+                        } else if this.add_source(SourceConfig::new(id.clone(), kind), window, cx) {
                             if store == crate::secrets::Store::File {
                                 this.notice = Some(
                                     "No system keychain was available, so the sign-in token is kept in a \
@@ -3743,6 +3830,7 @@ impl Shell {
 
     fn remove_source(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
         let Some(index) = self.sources.iter().position(|s| s.id == id) else { return };
+        let was_picked = !self.settings.several_sources && self.shows(id);
         let removed = self.sources.remove(index);
         if let Err(err) = config::save_sources(&self.sources) {
             self.sources.insert(index, removed);
@@ -3761,7 +3849,11 @@ impl Shell {
         self.server_playlists.remove(id);
         self.confirm_remove = None;
         self.drop_hidden_songs(window, cx);
-        self.rebuild(cx);
+        // Another one is shown in its place.
+        match was_picked {
+            true => self.show_anew(window, cx),
+            false => self.rebuild(cx),
+        }
     }
 
     // ---- Playback ------------------------------------------------------
@@ -4275,18 +4367,24 @@ impl Shell {
         self.pick_next(true)
     }
 
-    /// Put songs of the library behind the last of the queue, by chance, and
-    /// ones that are not in it if there are any. False where there are none.
+    /// Put songs of the library, or of the source that plays where that is not
+    /// shown, behind the last of the queue, by chance, and ones that are not in
+    /// it if there are any. False where there are none.
     fn add_others(&mut self) -> bool {
         const MANY: usize = 25;
+        let playing = self.current().map(|track| &track.source_id);
+        let is_shown = playing.is_none_or(|source| self.shows(source));
+        let spare = spare_library(is_shown, playing.and_then(|source| self.synced.get(source)));
         let queued: HashSet<TrackKey> = self.queue.iter().map(Track::key).collect();
+        let library = spare.as_ref().unwrap_or(&self.library);
         let (known, new): (Vec<usize>, Vec<usize>) =
-            (0..self.library.shown_tracks).partition(|&i| queued.contains(&self.library.tracks[i].key()));
+            (0..library.shown_tracks).partition(|&i| queued.contains(&library.tracks[i].key()));
         let from = if new.is_empty() { known } else { new };
         let picked = mixed(from, |below| self.random(below));
+        let library = spare.as_ref().unwrap_or(&self.library);
         let added = picked.into_iter().take(MANY).map(|i| {
-            let mut track = self.library.tracks[i].clone();
-            track.cover = self.library.cover_of(i).cloned();
+            let mut track = library.tracks[i].clone();
+            track.cover = library.cover_of(i).cloned();
             track
         });
         let before = self.queue.len();
@@ -4542,7 +4640,7 @@ impl Shell {
         let session = config::load_session();
         // Tracks from sources that were removed or switched off since can't be played.
         let current = session.queue.get(session.position).map(|t| (t.source_id.clone(), t.locator.clone()));
-        self.queue = session.queue.into_iter().filter(|t| self.is_enabled(&t.source_id)).collect();
+        self.queue = session.queue.into_iter().filter(|t| self.may_play(&t.source_id)).collect();
         for track in &mut self.queue {
             track.cover = track.cover.take().filter(|path| path.exists());
         }
@@ -5562,7 +5660,7 @@ impl Shell {
             cx.notify();
             return;
         }
-        if std::mem::take(&mut self.company.open) {
+        if std::mem::take(&mut self.company.open) || std::mem::take(&mut self.picking_source) {
             cx.notify();
             return;
         }
@@ -5678,9 +5776,8 @@ impl Shell {
         let liked = self.is_liked(&key);
         let album = View::Album { artist: track.album_artist.clone(), title: track.album.clone() };
         let artist = View::Artist(track.album_artist.clone());
-        let playlists: Vec<(String, String)> =
-            self.collections.playlists.iter().map(|p| (p.id.clone(), p.name.clone())).collect();
-        row.context_menu(move |menu, _, _| {
+        row.context_menu(move |menu, _, cx| {
+            let playlists = playlists_to_offer(&shell, cx);
             let (album, artist, key) = (album.clone(), artist.clone(), key.clone());
             let clicked: Clicked = {
                 let key = key.clone();
@@ -5727,9 +5824,8 @@ impl Shell {
         let (name, title) = (album.artist.clone(), album.title.clone());
         let artist = View::Artist(name.clone());
         let clicked: Clicked = Rc::new(move |this| album_tracks(&this.library, &name, &title));
-        let playlists: Vec<(String, String)> =
-            self.collections.playlists.iter().map(|p| (p.id.clone(), p.name.clone())).collect();
-        row.context_menu(move |menu, _, _| {
+        row.context_menu(move |menu, _, cx| {
+            let playlists = playlists_to_offer(&shell, cx);
             let artist = artist.clone();
             menu.item(menu_item(&shell, "Play", play_clicked(&clicked)))
                 .item(menu_item(&shell, "Play next", {
@@ -5761,13 +5857,20 @@ impl Shell {
         .into_any_element()
     }
 
+    /// The pages of a song's album and of its artist, where the library has
+    /// them: it has neither for a song of a source that is not shown.
+    fn pages_of(&self, track: &Track) -> (Option<View>, Option<View>) {
+        let there = |view: View| in_library(&self.library, &view).then_some(view);
+        let album = View::Album { artist: track.album_artist.clone(), title: track.album.clone() };
+        (there(album), there(View::Artist(track.album_artist.clone())))
+    }
+
     /// Right-click menu for a track in the queue.
     fn queue_menu(&self, row: Stateful<Div>, n: usize, cx: &mut Context<Self>) -> AnyElement {
         let shell = cx.weak_entity();
         let track = &self.queue[n];
         let current = n == self.position;
-        let album = View::Album { artist: track.album_artist.clone(), title: track.album.clone() };
-        let artist = View::Artist(track.album_artist.clone());
+        let (album, artist) = self.pages_of(track);
         row.context_menu(move |menu, _, _| {
             let (album, artist) = (album.clone(), artist.clone());
             let menu = if current {
@@ -5779,10 +5882,13 @@ impl Shell {
                         "Remove from queue",
                         Rc::new(move |this, _, cx| this.remove_queued(n, cx)),
                     ))
-                    .separator()
+                    .when(album.is_some() || artist.is_some(), |menu| menu.separator())
             };
-            menu.item(menu_item(&shell, "Go to album", Rc::new(move |this, w, cx| this.go(album.clone(), w, cx))))
-                .item(menu_item(&shell, "Go to artist", Rc::new(move |this, w, cx| this.go(artist.clone(), w, cx))))
+            let go_to = |label: &'static str, view: View| {
+                menu_item(&shell, label, Rc::new(move |this, w, cx| this.go(view.clone(), w, cx)))
+            };
+            menu.when_some(album, |menu, album| menu.item(go_to("Go to album", album)))
+                .when_some(artist, |menu, artist| menu.item(go_to("Go to artist", artist)))
         })
         .into_any_element()
     }
@@ -5908,19 +6014,20 @@ impl Shell {
     // ---- Chrome --------------------------------------------------------
 
     /// Ask the artist's server what it knows about them, unless that was done.
-    /// The first enabled source that lists them under this name is asked; an
+    /// The first shown source that lists them under this name is asked; an
     /// artist that none lists, as one from a folder, is never asked about.
     fn ask_biography(&mut self, name: &str, cx: &mut Context<Self>) {
         if !self.biographies.wanted(name) {
             return;
         }
-        let lists_them = self.enabled_sources().find_map(|source| {
+        let lists_them = self.shown_sources().find_map(|source| {
             let listed = self.artist_pictures.get(&source.id)?;
             Some((source.clone(), sources::biography::listed_id(listed, name)?.to_string()))
         });
         let Some((source, id)) = lists_them else { return };
-        self.biographies.asked(name);
+        self.biographies.asked(name, &source.id);
         let name = name.to_string();
+        let from = source.id.clone();
         let asking = cx.background_executor().spawn(async move { sources::biography(&source, &id) });
         cx.spawn(async move |this, cx| {
             let answer = asking.await;
@@ -5928,7 +6035,7 @@ impl Shell {
                 if let Err(err) = &answer {
                     log::warn!("biography of {name}: {err:#}");
                 }
-                this.biographies.answered(&name, answer.map_err(|err| format!("{err:#}")));
+                this.biographies.answered(&name, &from, answer.map_err(|err| format!("{err:#}")));
                 cx.notify();
             })
             .ok();
@@ -6085,7 +6192,7 @@ impl Shell {
         // A server's playlists can change at any time, so look again.
         match self.view.clone() {
             View::Playlists => {
-                for source in self.enabled_sources().cloned().collect::<Vec<_>>() {
+                for source in self.shown_sources().cloned().collect::<Vec<_>>() {
                     self.fetch_playlists(source, cx);
                 }
             }
@@ -6111,14 +6218,18 @@ impl Shell {
                 .items_center()
                 .gap_2()
                 .child(
+                    // No narrower than the logo and the name: what gives way is
+                    // the name of the source.
                     h_flex()
                         .flex_1()
+                        .min_w(px(100.))
                         .gap_2()
                         .items_center()
-                        .font_family(DISPLAY_FONT)
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .child(logo(px(26.), p))
-                        .child("sympHH"),
+                        .child(logo(px(26.), p).flex_none())
+                        .child(
+                            div().flex_none().font_family(DISPLAY_FONT).font_weight(FontWeight::SEMIBOLD).child("sympHH"),
+                        )
+                        .children(self.source_pill(p, cx)),
                 )
                 .child(search_box(&self.search, px(440.), p).occlude())
                 .child(
@@ -6277,8 +6388,8 @@ impl Shell {
                 || (self.library.shown_tracks == 0
                     && matches!(self.view, View::Home | View::Tracks | View::Albums | View::Artists)) =>
             {
-                let syncing = self.enabled_sources().any(|s| matches!(self.status.get(&s.id), Some(Status::Syncing)));
-                if self.enabled_sources().next().is_none() {
+                let syncing = self.shown_sources().any(|s| matches!(self.status.get(&s.id), Some(Status::Syncing)));
+                if self.shown_sources().next().is_none() {
                     empty_state(
                         Lucide::EyeOff,
                         "Your sources are switched off",
@@ -6294,17 +6405,16 @@ impl Shell {
                     )
                     .into_any_element()
                 } else if syncing {
-                    empty_state(Lucide::Disc3, "Reading your library…", "This can take a while the first time.", p)
-                        .into_any_element()
+                    reading_library(p)
                 } else {
-                    empty_state(
-                        Lucide::Disc3,
-                        "No music found",
+                    let why = if self.picks_source() {
+                        "This source has no tracks, could not be read, or has its libraries switched off. \
+                         Check it on the Sources page."
+                    } else {
                         "Your sources have no tracks, could not be read, or have their libraries switched off. \
-                         Check them on the Sources page.",
-                        p,
-                    )
-                    .into_any_element()
+                         Check them on the Sources page."
+                    };
+                    empty_state(Lucide::Disc3, "No music found", why, p).into_any_element()
                 }
             }
             View::Home => self.home_page(p, cx),
@@ -6478,8 +6588,7 @@ impl Shell {
                 .into_any_element();
         };
         let panel = self.settings.player_panel;
-        let album = View::Album { artist: track.album_artist.clone(), title: track.album.clone() };
-        let artist = View::Artist(track.album_artist.clone());
+        let (album, artist) = self.pages_of(track);
         let secs = track.secs;
         // The cover on top or on the left, as the user chose; how large each
         // part is for this pane is worked out in `now_playing`.
@@ -6751,9 +6860,11 @@ impl Shell {
             .min_w_0()
             .text_color(p.primary)
             .truncate()
-            .cursor_pointer()
-            .hover(|s| s.underline())
-            .on_click(cx.listener(move |this, _, window, cx| this.go(artist.clone(), window, cx)))
+            .when_some(artist, |by, artist| {
+                by.cursor_pointer()
+                    .hover(|s| s.underline())
+                    .on_click(cx.listener(move |this, _, window, cx| this.go(artist.clone(), window, cx)))
+            })
             .child(track.artist.clone());
         let on = div()
             .id("player-album")
@@ -6761,9 +6872,11 @@ impl Shell {
             .text_sm()
             .text_color(p.on_surface_variant)
             .truncate()
-            .cursor_pointer()
-            .hover(|s| s.underline())
-            .on_click(cx.listener(move |this, _, window, cx| this.go(album.clone(), window, cx)))
+            .when_some(album, |on, album| {
+                on.cursor_pointer()
+                    .hover(|s| s.underline())
+                    .on_click(cx.listener(move |this, _, window, cx| this.go(album.clone(), window, cx)))
+            })
             .child(track.album.clone());
         let names = if compact {
             // One line: each is cut where it must be, the album first.
@@ -8653,9 +8766,7 @@ impl Shell {
             many => plural(many.len(), "track"),
         };
         let rows: Vec<_> = self
-            .collections
-            .playlists
-            .iter()
+            .own_playlists()
             .enumerate()
             .map(|(n, list)| {
                 let id = list.id.clone();
@@ -8679,7 +8790,7 @@ impl Shell {
                     .child(Icon::new(Lucide::ListMusic).text_color(p.on_surface_variant))
                     .child(div().flex_1().min_w_0().truncate().child(list.name.clone()))
                     .child(
-                        div().flex_none().text_sm().text_color(p.on_surface_variant).child(plural(list.tracks.len(), "track")),
+                        div().flex_none().text_sm().text_color(p.on_surface_variant).child(plural(self.counted(&list.tracks), "track")),
                     )
             })
             .collect();
@@ -9196,6 +9307,7 @@ impl Shell {
 
     fn library_settings(&self, p: Palette, cx: &mut Context<Self>) -> SettingsCard {
         SettingsCard::new("Library", "Library")
+            .child(self.several_sources_row(p, cx))
             .child(setting_row(
                 "Fetch missing lyrics and covers",
                 "Looks them up online (lrclib.net, Apple, MusicBrainz) when a track's source has none. \
@@ -9421,11 +9533,10 @@ impl Shell {
                     .gap_8()
                     .child(
                         v_flex().gap_1().child(headline("Home")).child(
-                            div().text_sm().text_color(p.on_surface_variant).child(format!(
-                                "{} · {} · {}",
-                                plural(self.enabled_sources().count(), "source"),
-                                plural(lib.shown_albums, "album"),
-                                plural(lib.shown_tracks, "track"),
+                            div().text_sm().text_color(p.on_surface_variant).child(holdings(
+                                (!self.picks_source()).then(|| self.shown_sources().count()),
+                                lib.shown_albums,
+                                lib.shown_tracks,
                             )),
                         ),
                     )
@@ -9644,16 +9755,17 @@ impl Shell {
             }
             Section::Playlists => {
                 let mut cards: Vec<AnyElement> = Vec::new();
-                if !self.collections.liked.is_empty() {
-                    let said = plural(self.collections.liked.len(), "song");
+                let liked = self.counted(&self.collections.liked);
+                if liked > 0 {
+                    let said = plural(liked, "song");
                     cards.push(self.playlist_card(cards.len(), "Liked songs", said, &self.liked_tracks(), View::Liked, p, cx));
                 }
-                for list in &self.collections.playlists {
+                for list in self.own_playlists() {
                     let tracks = self.playlist_tracks(&list.id);
-                    let said = plural(list.tracks.len(), "song");
+                    let said = plural(self.counted(&list.tracks), "song");
                     cards.push(self.playlist_card(cards.len(), &list.name, said, &tracks, View::Playlist(list.id.clone()), p, cx));
                 }
-                for source in self.enabled_sources() {
+                for source in self.shown_sources() {
                     for list in self.server_playlists.get(&source.id).into_iter().flat_map(|kept| &kept.lists) {
                         let tracks = self.server_playlist_tracks(&source.id, &list.id).unwrap_or_default();
                         let said = plural(list.songs, "song");
@@ -10055,7 +10167,8 @@ impl Shell {
                     self.is_liked(&track.key()).then(|| Icon::new(IconName::Heart).small().text_color(p.primary)),
                 ),
             )
-            .child(h_flex().w(px(88.)).flex_none().child(chip(source, p)))
+            // Where one is shown at a time, all are of that one.
+            .when(self.settings.several_sources, |row| row.child(h_flex().w(px(88.)).flex_none().child(chip(source, p))))
             .child(
                 div()
                     .w(if saying.is_some() { px(76.) } else { px(52.) })
@@ -10200,14 +10313,12 @@ impl Shell {
             Icon::new(IconName::Heart),
             "Liked songs".to_string(),
             None,
-            self.collections.liked.len(),
+            self.counted(&self.collections.liked),
             View::Liked,
             cx,
         );
         let rows: Vec<_> = self
-            .collections
-            .playlists
-            .iter()
+            .own_playlists()
             .enumerate()
             .map(|(n, list)| {
                 entry(
@@ -10215,14 +10326,14 @@ impl Shell {
                     Icon::new(Lucide::ListMusic),
                     list.name.clone(),
                     None,
-                    list.tracks.len(),
+                    self.counted(&list.tracks),
                     View::Playlist(list.id.clone()),
                     cx,
                 )
             })
             .collect();
         let servers: Vec<_> = self
-            .enabled_sources()
+            .shown_sources()
             .filter_map(|source| {
                 let kept = self.server_playlists.get(&source.id)?;
                 if kept.lists.is_empty() && kept.error.is_none() {
@@ -10370,10 +10481,10 @@ impl Shell {
 
     /// Liked songs (`id` is `None`) or one playlist.
     fn track_list_page(&self, id: Option<String>, p: Palette, cx: &mut Context<Self>) -> AnyElement {
-        let (name, tracks, saved) = match &id {
-            None => ("Liked songs".to_string(), self.liked_tracks(), self.collections.liked.len()),
+        let (name, tracks, songs) = match &id {
+            None => ("Liked songs".to_string(), self.liked_tracks(), &self.collections.liked),
             Some(id) => match self.playlist(id) {
-                Some(list) => (list.name.clone(), self.playlist_tracks(id), list.tracks.len()),
+                Some(list) => (list.name.clone(), self.playlist_tracks(id), &list.tracks),
                 None => {
                     return empty_state(Lucide::ListMusic, "Playlist not found", "It may have been deleted.", p)
                         .into_any_element();
@@ -10381,8 +10492,15 @@ impl Shell {
             },
         };
         let count = tracks.len();
+        let saved = self.counted(songs);
         // Tracks whose source is still loading, or was removed, can't be shown.
         let hidden = saved - count;
+        let elsewhere = songs.len() - saved;
+        let detail = match &id {
+            None => track_count(count, hidden),
+            // It can be deleted here, and those go with it.
+            Some(_) => own_playlist_detail(count, hidden, elsewhere),
+        };
         let confirming = id.is_some() && self.confirm_delete == id;
         let play_all = tracks.clone();
         let list = self.playlist_rows(tracks, id.clone(), cx);
@@ -10419,7 +10537,7 @@ impl Shell {
                             .justify_between()
                             .child(
                                 v_flex().gap_1().min_w_0().child(headline_text(name)).child(
-                                    div().text_sm().text_color(p.on_surface_variant).child(track_count(count, hidden)),
+                                    div().text_sm().text_color(p.on_surface_variant).child(detail),
                                 ),
                             )
                             .child(
@@ -10443,11 +10561,7 @@ impl Shell {
                     .px_8()
                     .text_sm()
                     .text_color(p.on_surface_variant)
-                    .child(if id.is_none() {
-                        "No liked songs yet. Press L while a track plays, or right-click a track and choose Like."
-                    } else {
-                        "This playlist is empty. Right-click a track or album and choose Add to it."
-                    })
+                    .child(empty_list_text(id.is_none(), elsewhere > 0))
             } else {
                 scrolling_list(list, &self.playlist_scroll, p)
             })
@@ -10546,6 +10660,11 @@ impl Shell {
     }
 
     fn search_page(&self, query: &str, p: Palette, cx: &mut Context<Self>) -> AnyElement {
+        // A source that was just switched to may still have to be read.
+        let reading = self.picks_source() && self.shown_sources().any(|s| self.is_syncing(&s.id));
+        if reading && self.library.shown_tracks == 0 {
+            return reading_library(p);
+        }
         if self.results.is_empty() {
             return empty_state(
                 Lucide::Disc3,
@@ -10589,7 +10708,7 @@ impl Shell {
             AlbumSort::Artist => 2,
         };
         let chips: Vec<_> = std::iter::once((None, "All sources".to_string()))
-            .chain(self.enabled_sources().map(|s| (Some(s.id.clone()), s.label().to_string())))
+            .chain(self.shown_sources().map(|s| (Some(s.id.clone()), s.label().to_string())))
             .enumerate()
             .map(|(n, (id, label))| {
                 let selected = self.source_filter == id;
@@ -10600,6 +10719,8 @@ impl Shell {
                 }))
             })
             .collect();
+        // With one source shown there is nothing to choose from.
+        let chips = (self.shown_sources().count() > 1).then_some(chips);
         let count = self.album_view.len();
         let columns = self.columns.max(1);
 
@@ -10683,7 +10804,7 @@ impl Shell {
                             ),
                     ),
             )
-            .child(h_flex().flex_none().px_8().pb_4().gap_2().flex_wrap().children(chips))
+            .children(chips.map(|chips| h_flex().flex_none().px_8().pb_4().gap_2().flex_wrap().children(chips)))
             .child(if count == 0 {
                 div()
                     .flex_1()
@@ -11056,10 +11177,11 @@ impl Shell {
                     .gap_4()
                     .child(
                         v_flex().gap_1().child(headline("Sources")).child(
-                            div()
-                                .text_sm()
-                                .text_color(p.on_surface_variant)
-                                .child("Library, search and playback span every source."),
+                            div().text_sm().text_color(p.on_surface_variant).child(if self.picks_source() {
+                                "One source is shown at a time. What plays goes on when you pick another."
+                            } else {
+                                "Library, search and playback span every source."
+                            }),
                         ),
                     )
                     .child(
@@ -11071,7 +11193,7 @@ impl Shell {
                                     .rounded(ButtonRounded::Size(px(20.)))
                                     .icon(Icon::new(IconName::Plus))
                                     .label("Add folder")
-                                    .on_click(cx.listener(|this, _, _, cx| this.add_folder(cx))),
+                                    .on_click(cx.listener(|this, _, window, cx| this.add_folder(window, cx))),
                             )
                             .child(
                                 Button::new("add-server")
@@ -11087,6 +11209,10 @@ impl Shell {
                             ),
                     ),
             )
+            // With one source there is nothing to show together.
+            .children((cards.len() > 1).then(|| {
+                div().p_4().rounded(px(16.)).bg(p.surface_container_low).child(self.several_sources_row(p, cx).body)
+            }))
             .children(form)
             .child(if cards.is_empty() {
                 div()
@@ -11182,10 +11308,12 @@ impl Shell {
 
     fn source_card(&self, source: &SourceConfig, p: Palette, cx: &mut Context<Self>) -> Div {
         let id = source.id.clone();
-        let icon = if matches!(source.kind, SourceKind::Local { .. }) { Lucide::HardDrive } else { Lucide::Server };
+        // One at a time, a source is shown or not, and its switch counts for nothing.
+        let (several, shown) = (self.settings.several_sources, self.shows(&id));
+        let off = several && !shown;
         let count = self.synced.get(&id).map(|t| t.len());
         let (state, failed) = match self.status.get(&id) {
-            _ if !source.enabled => (count.map_or("Off".into(), |n| format!("{} hidden", plural(n, "track"))), false),
+            _ if off => (count.map_or("Off".into(), |n| format!("{} hidden", plural(n, "track"))), false),
             Some(Status::Syncing) => ("Syncing…".to_string(), false),
             Some(Status::Failed(err)) => (err.clone(), true),
             Some(Status::Ready) | None => (count.map(|n| plural(n, "track")).unwrap_or_default(), false),
@@ -11201,22 +11329,12 @@ impl Shell {
         let row = h_flex()
             .gap_4()
             .items_center()
-            .child(
-                div()
-                    .size(px(40.))
-                    .flex()
-                    .flex_none()
-                    .items_center()
-                    .justify_center()
-                    .rounded_full()
-                    .bg(p.secondary_container)
-                    .child(Icon::new(icon).small().text_color(p.on_secondary_container)),
-            )
+            .child(source_sign(source, p))
             .child(
                 v_flex()
                     .flex_1()
                     .min_w_0()
-                    .when(!source.enabled, |d| d.opacity(0.6))
+                    .when(off, |d| d.opacity(0.6))
                     .child(div().text_sm().font_weight(FontWeight::MEDIUM).child(source.label()))
                     .child(div().text_xs().text_color(p.on_surface_variant).truncate().child(source.location()))
                     .when(failed, |d| d.child(div().text_xs().text_color(p.error).child(state.clone()))),
@@ -11227,7 +11345,7 @@ impl Shell {
                     .ghost()
                     .rounded(ButtonRounded::Size(px(20.)))
                     .label("Rescan")
-                    .disabled(syncing || !source.enabled)
+                    .disabled(syncing || !shown)
                     .on_click(cx.listener({
                         let source = source.clone();
                         move |this, _, _, cx| this.sync(source.clone(), cx)
@@ -11255,12 +11373,18 @@ impl Shell {
                     cx.notify();
                 }
             })))
-            .child(
-                Switch::new(SharedString::from(format!("enable-{id}")))
-                    .checked(source.enabled)
-                    .accessibility_label(format!("Show songs from {} {}", source.label(), source.location()))
-                    .on_click(cx.listener(move |this, on: &bool, window, cx| this.enable_source(&id, *on, window, cx))),
-            );
+            .when(several, |d| {
+                d.child(
+                    Switch::new(SharedString::from(format!("enable-{id}")))
+                        .checked(shown)
+                        .accessibility_label(format!("Show songs from {} {}", source.label(), source.location()))
+                        .on_click(cx.listener({
+                            let id = id.clone();
+                            move |this, on: &bool, window, cx| this.enable_source(&id, *on, window, cx)
+                        })),
+                )
+            })
+            .when(self.picks_source(), |d| d.child(self.show_or_shown(source, shown, p, cx)));
         v_flex()
             .p_4()
             .gap_4()
@@ -11268,6 +11392,32 @@ impl Shell {
             .bg(p.surface_container_low)
             .child(row)
             .when(open, |d| d.child(self.library_options(source, p, cx)))
+    }
+
+    /// What stands in the place of a source's switch while one is shown at a
+    /// time: that it is the one, or a button that makes it so.
+    fn show_or_shown(&self, source: &SourceConfig, shown: bool, p: Palette, cx: &mut Context<Self>) -> Div {
+        let id = source.id.clone();
+        // As wide either way, so that the buttons of all cards stand in line.
+        h_flex().flex_none().w(px(84.)).justify_end().child(if shown {
+            h_flex()
+                .gap_1()
+                .items_center()
+                .text_sm()
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(p.primary)
+                .child(Icon::new(IconName::Check).small())
+                .child("Shown")
+                .into_any_element()
+        } else {
+            Button::new(SharedString::from(format!("show-{id}")))
+                .outline()
+                .rounded(ButtonRounded::Size(px(20.)))
+                .label("Show")
+                .accessibility_label(format!("Show songs from {} {}", source.label(), source.location()))
+                .on_click(cx.listener(move |this, _, window, cx| this.show_source(&id, window, cx)))
+                .into_any_element()
+        })
     }
 
     /// The switches for which of a server's libraries to show.
@@ -11816,6 +11966,7 @@ impl Render for Shell {
         let bar = if covered { None } else { self.sliding_bar(immersive, p, cx) };
         let visualizer = self.visualizer_open.then(|| self.visualizer_view(window, p, cx).into_any_element());
         let company = if covered { None } else { self.company_panel(p, cx) };
+        let switcher = if covered { None } else { self.source_panel(p, cx) };
         let doubt = self.lost_dialog(p, cx);
         let finder = self.equaliser.finder.as_ref().map(|finder| self.finder_dialog(finder, p, cx).into_any_element());
         let picker = self.adding.clone().map(|tracks| self.playlist_picker(&tracks, p, cx).into_any_element());
@@ -11910,6 +12061,7 @@ impl Render for Shell {
             .children(bar)
             .children(visualizer)
             .children(company)
+            .children(switcher)
             .children(picker)
             .children(doubt)
             .children(finder)
@@ -11937,6 +12089,29 @@ fn shortened(text: &str, most: usize) -> String {
 fn track_count(shown: usize, hidden: usize) -> String {
     let count = plural(shown, "track");
     if hidden > 0 { format!("{count} · {hidden} not available right now") } else { count }
+}
+
+/// The line under the name of one of the user's own playlists. `elsewhere` is
+/// how many of its songs are of sources that are not shown.
+fn own_playlist_detail(shown: usize, hidden: usize, elsewhere: usize) -> String {
+    let count = track_count(shown, hidden);
+    if elsewhere > 0 { format!("{count} · {elsewhere} from other sources") } else { count }
+}
+
+/// What the page of the liked songs, or else of one of the user's own
+/// playlists, says in place of rows. `elsewhere`: songs of sources that are
+/// not shown are in it.
+fn empty_list_text(liked: bool, elsewhere: bool) -> &'static str {
+    match (liked, elsewhere) {
+        (true, true) => {
+            "No liked songs from this source yet. Press L while a track plays, or right-click a track and choose Like."
+        }
+        (true, false) => "No liked songs yet. Press L while a track plays, or right-click a track and choose Like.",
+        (false, true) => {
+            "No tracks from this source in this playlist. Show the source its other tracks are from to see them."
+        }
+        (false, false) => "This playlist is empty. Right-click a track or album and choose Add to it.",
+    }
 }
 
 /// What `Shell::fetching` holds while a server playlist's songs are asked for.
@@ -12863,6 +13038,11 @@ fn empty_state(icon: Lucide, title: &str, body: &str, p: Palette) -> Div {
         )
 }
 
+/// What stands in place of a page while the library is read.
+fn reading_library(p: Palette) -> AnyElement {
+    empty_state(Lucide::Disc3, "Reading your library…", "This can take a while the first time.", p).into_any_element()
+}
+
 fn back_button(
     label: SharedString,
     on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
@@ -12892,6 +13072,20 @@ fn cover(path: Option<&PathBuf>, seed: &str, size: Pixels, radius: Pixels) -> An
             .into_any_element(),
         None => art(hue, size, radius).into_any_element(),
     }
+}
+
+/// The sign of a source: a folder on this computer, or a server.
+fn source_sign(source: &SourceConfig, p: Palette) -> Div {
+    let icon = if matches!(source.kind, SourceKind::Local { .. }) { Lucide::HardDrive } else { Lucide::Server };
+    div()
+        .size(px(40.))
+        .flex()
+        .flex_none()
+        .items_center()
+        .justify_center()
+        .rounded_full()
+        .bg(p.secondary_container)
+        .child(Icon::new(icon).small().text_color(p.on_secondary_container))
 }
 
 /// M3 assist chip, used to show which source a track comes from and to mark
@@ -12974,18 +13168,75 @@ fn covers_in_use(synced: &HashMap<String, Vec<Track>>, library: &Library, queue:
     in_use
 }
 
-/// Whether every source is switched on and has been read, its artists
-/// included. Only then is it known what the cover cache is still needed for:
-/// what a source that is off or out of reach holds can't be told from
-/// leftovers.
+/// Whether every source is shown and has been read, its artists included. Only
+/// then is it known what the cover cache is still needed for: what a source
+/// that is not shown or out of reach holds can't be told from leftovers.
 fn all_read(
+    settings: &Settings,
     sources: &[SourceConfig],
     status: &HashMap<String, Status>,
     artists: &HashMap<String, Vec<SourceArtist>>,
 ) -> bool {
     sources.iter().all(|source| {
-        source.enabled && matches!(status.get(&source.id), Some(Status::Ready)) && artists.contains_key(&source.id)
+        settings.shows(sources, &source.id)
+            && matches!(status.get(&source.id), Some(Status::Ready))
+            && artists.contains_key(&source.id)
     })
+}
+
+/// Whether the library has the album or the artist this page is about. Other
+/// pages are not about anything in it.
+fn in_library(library: &Library, view: &View) -> bool {
+    match view {
+        View::Album { artist, title } => library.albums.iter().any(|a| a.artist == *artist && a.title == *title),
+        View::Artist(name) => library.artists.iter().any(|a| a.name == *name),
+        _ => true,
+    }
+}
+
+/// Those of a source's `songs` that are wanted, by where they are in it, each
+/// with the cover of its album, if that is on disk.
+fn known_songs<'a>(
+    songs: impl Iterator<Item = &'a Track> + Clone,
+    wanted: &HashSet<&Locator>,
+) -> HashMap<Locator, Track> {
+    let wanted = |song: &&Track| wanted.contains(&song.locator);
+    let album = |song: &'a Track| (song.album_artist.as_str(), song.album.as_str());
+    let albums: HashSet<(&str, &str)> = songs.clone().filter(wanted).map(album).collect();
+    let library = Library::build_with(songs.filter(|song| albums.contains(&album(song))).cloned().collect(), Vec::new());
+    let with_cover = |(place, song): (usize, &Track)| {
+        (song.locator.clone(), Track { cover: library.cover_of(place).cloned(), ..song.clone() })
+    };
+    library.tracks.iter().enumerate().filter(|(_, song)| wanted(song)).map(with_cover).collect()
+}
+
+/// Where songs to go on with come from while the music is of a source that is
+/// not shown: from that one's `songs`. Which one is looked at makes no
+/// difference to the music, unless the other was not read yet.
+fn spare_library(is_shown: bool, songs: Option<&Vec<Track>>) -> Option<Library> {
+    let songs = songs.filter(|_| !is_shown)?;
+    Some(Library::build_with(songs.clone(), Vec::new()))
+}
+
+/// How many of these songs count, of those the user likes or has put in a
+/// playlist. While one source is shown at a time, songs of the others don't.
+fn counted(settings: &Settings, sources: &[SourceConfig], songs: &[TrackKey]) -> usize {
+    let Some(shown) = settings.one_source(sources) else { return songs.len() };
+    let elsewhere = |song: &TrackKey| song.source_id != shown.id && sources.iter().any(|source| source.id == song.source_id);
+    songs.iter().filter(|song| !elsewhere(song)).count()
+}
+
+/// The sources that are asked who listens and which groups there are: those
+/// that are shown, and those one has to do `with`, whatever is shown.
+fn to_ask<'a>(settings: &Settings, sources: &'a [SourceConfig], with: &[Option<&str>]) -> Vec<&'a SourceConfig> {
+    let asked = |source: &&SourceConfig| settings.shows(sources, &source.id) || with.contains(&Some(source.id.as_str()));
+    sources.iter().filter(asked).collect()
+}
+
+/// What Home says there is. Without `sources`, how many of them goes unsaid.
+fn holdings(sources: Option<usize>, albums: usize, tracks: usize) -> String {
+    let music = format!("{} · {}", plural(albums, "album"), plural(tracks, "track"));
+    sources.map_or(music.clone(), |many| format!("{} · {music}", plural(many, "source")))
 }
 
 /// The pictures a source has of artists the library shows, each once, as
@@ -13101,7 +13352,8 @@ mod tests {
     use super::{
         Arc, Asked, AtomicU64, Dictionary, DictionaryChoice, DictionaryDownload, DictionaryRow, Duration, HashMap, HashSet, Library, Locator, LyricFit, LyricLine, PathBuf,
         ABOUT_BUILT_WITH, ABOUT_INSPIRED_BY, ABOUT_SERVICES, Biographies, Credit, Place, PlaylistInfo, album_grid, list_fade, lyrics_detail, timing_on_screen, PlayerPanel, QUIET_ENERGY, ServerPlaylists, SourceArtist, Trail, View, point, px,
-        SourceConfig, Status, Thinned, Track, TrackKey, album_tracks, all_read, covers_in_use, dictionary_actions, dictionary_row,
+        Settings, SourceConfig, Status, Thinned, Track, TrackKey, album_tracks, all_read, counted, covers_in_use, dictionary_actions, dictionary_row, empty_list_text, holdings, in_library, known_songs,
+        own_playlist_detail, spare_library, to_ask,
         lyric_block,
         readings_of,
         ring_turn, ruby_spread, should_fetch,
@@ -13238,24 +13490,40 @@ mod tests {
     fn a_biography_is_kept_under_its_own_artist() {
         let mut kept = Biographies::default();
         assert!(kept.wanted("a"));
-        kept.asked("a");
+        kept.asked("a", "src");
         assert!(!kept.wanted("a"), "not asked twice while the answer is on its way");
         // The answer for "a" comes when another artist's page is open.
-        kept.answered("a", Ok(Some("A's".into())));
+        kept.answered("a", "src", Ok(Some("A's".into())));
         assert_eq!((kept.of("a"), kept.of("b")), (Some("A's"), None));
         assert!(!kept.wanted("a"));
         // A request that failed is not repeated until a page is opened again.
-        kept.asked("b");
-        kept.answered("b", Err("offline".into()));
+        kept.asked("b", "src");
+        kept.answered("b", "src", Err("offline".into()));
         assert!(!kept.wanted("b"));
         kept.visit();
         assert!(kept.wanted("b"));
         // A server with nothing to say is not asked again at all.
-        kept.asked("c");
-        kept.answered("c", Ok(None));
+        kept.asked("c", "src");
+        kept.answered("c", "src", Ok(None));
         kept.visit();
         assert_eq!(kept.of("c"), None);
         assert!(!kept.wanted("c") && !kept.wanted("a"));
+    }
+
+    #[test]
+    fn a_late_answer_of_a_source_left_behind_is_not_the_biography() {
+        let mut kept = Biographies::default();
+        kept.asked("x", "a");
+        // Another source is shown before the answer is here.
+        kept = Biographies::default();
+        kept.answered("x", "a", Ok(None));
+        assert!(kept.wanted("x"), "the one that is shown now was not asked yet");
+        kept.asked("x", "b");
+        kept.answered("x", "a", Ok(Some("what a says".into())));
+        assert_eq!(kept.of("x"), None);
+        kept.answered("x", "b", Ok(Some("what b says".into())));
+        kept.answered("x", "a", Err("offline".into()));
+        assert_eq!(kept.of("x"), Some("what b says"));
     }
 
     /// The search results for `query`, over `view`, scrolled down a little.
@@ -13352,6 +13620,139 @@ mod tests {
         }
         // The last step is the one to the list of albums.
         assert_eq!((steps, from), (Trail::MOST + 1, View::Albums));
+    }
+
+    #[test]
+    fn the_way_back_passes_by_pages_that_are_gone() {
+        let (theirs, ours) = (album("Theirs"), album("Ours"));
+        let gone = |view: &View| *view == album("Theirs");
+        let way = |places: &[Place], open: &View| -> Vec<Place> {
+            let mut trail = Trail(places.to_vec());
+            trail.forget(open, gone);
+            trail.0
+        };
+        let top = |view: &View| Place::top_of(view.clone());
+        assert_eq!(way(&[top(&View::Home), top(&theirs), top(&ours)], &View::Player), [top(&View::Home), top(&ours)]);
+        // A search over such a page would lead back to it as well.
+        assert_eq!(way(&[top(&View::Home), searched(theirs.clone(), "sea")], &View::Player), [top(&View::Home)]);
+        // What lay between two visits is gone, so they are one.
+        assert_eq!(way(&[top(&View::Player), top(&theirs), top(&View::Player)], &ours), [top(&View::Player)]);
+        assert_eq!(way(&[top(&View::Home), top(&View::Player), top(&theirs)], &View::Player), [top(&View::Home)], "it is open");
+        // The results of a search are a place of their own.
+        let found = searched(View::Home, "sea");
+        assert_eq!(way(&[top(&View::Home), found.clone(), top(&theirs)], &ours), [top(&View::Home), found.clone()]);
+        assert_eq!(way(&[found.clone(), top(&theirs)], &View::Home), [found]);
+    }
+
+    #[test]
+    fn a_page_is_there_only_for_what_the_library_has() {
+        let mut library = Library::build(vec![song("1")]);
+        let album = |artist: &str, title: &str| View::Album { artist: artist.into(), title: title.into() };
+        assert!(in_library(&library, &album("a", "b")) && in_library(&library, &View::Artist("a".into())));
+        assert!(!in_library(&library, &album("a", "other")) && !in_library(&library, &album("other", "b")));
+        assert!(!in_library(&library, &View::Artist("b".into())));
+        library = Library::default();
+        assert!(!in_library(&library, &album("a", "b")) && !in_library(&library, &View::Artist("a".into())));
+        for view in [View::Home, View::Albums, View::Liked, View::Player, View::Settings, View::Sources] {
+            assert!(in_library(&library, &view), "{view:?} is about no album or artist");
+        }
+    }
+
+    /// A folder as a source, by its id.
+    fn folder(id: &str, enabled: bool) -> SourceConfig {
+        let kind = super::SourceKind::Local { path: format!("/{id}").into() };
+        SourceConfig { enabled, ..SourceConfig::new(id.into(), kind) }
+    }
+
+    /// One song of each of these sources.
+    fn of(sources: &[&str]) -> Vec<TrackKey> {
+        sources.iter().map(|source| TrackKey { source_id: source.to_string(), ..song("1").key() }).collect()
+    }
+
+    #[test]
+    fn songs_of_a_source_that_is_not_shown_do_not_count() {
+        let sources = [folder("a", true), folder("b", false)];
+        let mut settings = Settings { several_sources: true, ..Default::default() };
+        let songs = of(&["a", "b", "a", "gone"]);
+        assert_eq!(counted(&settings, &sources, &songs), 4, "all of them, as ever, with several");
+        settings.several_sources = false;
+        assert_eq!(counted(&settings, &sources, &songs), 3);
+        settings.shown_source = Some("b".into());
+        assert_eq!(counted(&settings, &sources, &songs), 2);
+        // With one source there is nothing to leave out, and the page of the
+        // playlist says which songs are not there.
+        assert_eq!(counted(&settings, &sources[..1], &of(&["a", "gone"])), 2);
+        assert_eq!(counted(&settings, &[], &of(&["gone"])), 1);
+    }
+
+    #[test]
+    fn a_playlist_says_what_it_holds_of_other_sources() {
+        assert_eq!(own_playlist_detail(3, 0, 0), "3 tracks");
+        assert_eq!(own_playlist_detail(3, 0, 50), "3 tracks · 50 from other sources", "deleting it deletes those too");
+        assert_eq!(own_playlist_detail(1, 2, 1), "1 track · 2 not available right now · 1 from other sources");
+        // Nor is it empty where only those are left, and what is right-clicked
+        // here cannot be added to it: it is not listed here any more.
+        let left = empty_list_text(false, true);
+        assert!(!left.contains("empty") && !left.contains("Add to"), "{left}");
+        assert!(empty_list_text(false, false).starts_with("This playlist is empty."));
+        assert!(empty_list_text(true, false).starts_with("No liked songs yet."));
+        assert!(empty_list_text(true, true).starts_with("No liked songs from this source yet."));
+    }
+
+    #[test]
+    fn songs_of_a_source_that_is_not_shown_have_their_covers() {
+        let dir = std::env::temp_dir().join(format!("symphh-known-songs-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (here, coming) = (dir.join("here"), dir.join("coming"));
+        std::fs::write(&here, crate::sources::tiny_picture()).unwrap();
+        let on = |id: &str, album: &str, cover: Option<&PathBuf>| Track { album: album.into(), cover: cover.cloned(), ..song(id) };
+        let songs = [on("1", "b", Some(&here)), on("2", "b", None), on("3", "c", Some(&coming)), on("4", "d", None)];
+        let at = |id: &str| Locator::Subsonic(id.into());
+        // "9" is not in what was read of it.
+        let wanted = [at("2"), at("3"), at("9")];
+        let covers = || -> Vec<(Locator, Option<PathBuf>)> {
+            let mut known: Vec<_> =
+                known_songs(songs.iter(), &wanted.iter().collect()).into_iter().map(|(at, song)| (at, song.cover)).collect();
+            known.sort_by_key(|(at, _)| format!("{at:?}"));
+            known
+        };
+        // One has its album's. The file of the other is still to come.
+        assert_eq!(covers(), [(at("2"), Some(here.clone())), (at("3"), None)]);
+        std::fs::write(&coming, crate::sources::tiny_picture()).unwrap();
+        assert_eq!(covers(), [(at("2"), Some(here.clone())), (at("3"), Some(coming.clone()))]);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn the_music_goes_on_with_the_source_it_is_of_whatever_is_looked_at() {
+        let playing = vec![song("2"), song("3")];
+        let titles = |library: Library| -> Vec<String> { library.tracks.into_iter().map(|track| track.title).collect() };
+        assert_eq!(spare_library(false, Some(&playing)).map(titles), Some(vec!["2".to_string(), "3".to_string()]));
+        assert!(spare_library(true, Some(&playing)).is_none(), "the library has them");
+        assert!(spare_library(false, None).is_none(), "it was not read yet");
+    }
+
+    #[test]
+    fn whoever_one_is_with_is_asked_about_whatever_is_shown() {
+        let sources = [folder("a", true), folder("b", true), folder("c", false)];
+        let ask = |settings: &Settings, with: &[Option<&str>]| -> String {
+            to_ask(settings, &sources, with).into_iter().map(|source| source.id.as_str()).collect()
+        };
+        let mut settings = Settings { shown_source: Some("b".into()), ..Default::default() };
+        assert_eq!(ask(&settings, &[None, None]), "b");
+        assert_eq!(ask(&settings, &[Some("a"), None]), "ab", "sam may be listening to it too");
+        assert_eq!(ask(&settings, &[Some("b"), Some("c"), Some("b")]), "bc", "each once");
+        assert_eq!(ask(&settings, &[Some("gone")]), "b");
+        settings.several_sources = true;
+        assert_eq!(ask(&settings, &[None]), "ab");
+        assert_eq!(ask(&settings, &[Some("a")]), "ab");
+    }
+
+    #[test]
+    fn home_counts_the_sources_where_they_are_together() {
+        assert_eq!(holdings(Some(2), 3, 40), "2 sources · 3 albums · 40 tracks");
+        assert_eq!(holdings(Some(1), 1, 1), "1 source · 1 album · 1 track");
+        assert_eq!(holdings(None, 3, 40), "3 albums · 40 tracks");
     }
 
     #[test]
@@ -13758,6 +14159,8 @@ mod tests {
         let artists = |ids: &[&str]| -> HashMap<String, Vec<SourceArtist>> {
             ids.iter().map(|id| (id.to_string(), Vec::new())).collect()
         };
+        let several = Settings { several_sources: true, ..Default::default() };
+        let all_read = |sources: &[SourceConfig], status: &_, artists: &_| all_read(&several, sources, status, artists);
         let both = [source("a", true), source("b", true)];
         let ready = || status(vec![("a", Status::Ready), ("b", Status::Ready)]);
         assert!(all_read(&both, &ready(), &artists(&["a", "b"])));
@@ -13770,6 +14173,21 @@ mod tests {
         // What a source that is switched off holds is not known either.
         let one_off = [source("a", true), source("b", false)];
         assert!(!all_read(&one_off, &status(vec![("a", Status::Ready)]), &artists(&["a"])));
+        assert!(!all_read(&one_off, &ready(), &artists(&["a", "b"])), "what it held when it was read may have changed");
+    }
+
+    #[test]
+    fn covers_of_a_source_that_is_not_shown_are_not_cleared_out() {
+        let read = |ids: &[&str]| -> (HashMap<String, Status>, HashMap<String, Vec<SourceArtist>>) {
+            (ids.iter().map(|id| (id.to_string(), Status::Ready)).collect(), ids.iter().map(|id| (id.to_string(), Vec::new())).collect())
+        };
+        let one = Settings::default();
+        let (status, artists) = read(&["a", "b"]);
+        let both = [folder("a", true), folder("b", true)];
+        assert!(!all_read(&one, &both, &status, &artists), "the library is of one of them, also where both were read");
+        // The only one there is is shown, whatever its switch said.
+        let (status, artists) = read(&["a"]);
+        assert!(all_read(&one, &[folder("a", false)], &status, &artists));
     }
 
     fn listed(id: &str, name: &str) -> PlaylistInfo {

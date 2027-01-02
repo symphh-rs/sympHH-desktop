@@ -77,6 +77,11 @@ impl Circle {
         self.member.as_ref()?.kept.as_ref()
     }
 
+    /// The source of the group one is in or on the way into.
+    pub(super) fn source(&self) -> Option<&str> {
+        self.member.as_ref().map(|member| member.source_id.as_str())
+    }
+
     /// Whether this source is to be asked again. `looked_at`: the panel is open.
     fn is_due(&self, source: &SourceConfig, looked_at: bool, now: Instant) -> bool {
         let Some(server) = self.servers.get(&source.id).filter(|server| server.kind == source.kind) else { return true };
@@ -121,15 +126,22 @@ fn is_jellyfin(source: &SourceConfig) -> bool {
 impl Shell {
     // ---- Which groups there are ----------------------------------------
 
-    /// Whether any source that is on has groups.
-    pub(super) fn has_groups(&self) -> bool {
-        self.enabled_sources().any(is_jellyfin)
+    /// The sources that have groups: those shown, and the one of the group one
+    /// is in.
+    fn group_sources(&self) -> impl Iterator<Item = &SourceConfig> {
+        let own = self.circle.source();
+        self.sources.iter().filter(move |source| is_jellyfin(source) && (self.shows(&source.id) || own == Some(&source.id)))
     }
 
-    /// The groups on all one's servers, by name.
+    /// Whether there is anything to say of groups.
+    pub(super) fn has_groups(&self) -> bool {
+        self.group_sources().next().is_some()
+    }
+
+    /// The groups on the servers that are shown, and the one one is in, by name.
     fn groups(&self) -> Vec<&Group> {
-        let servers = self.circle.servers.iter().filter(|(source, _)| self.is_enabled(source));
-        let mut groups: Vec<&Group> = servers.flat_map(|(_, server)| &server.groups).collect();
+        let all = self.circle.servers.values().flat_map(|server| &server.groups);
+        let mut groups: Vec<&Group> = all.filter(|group| self.shows(&group.source_id) || self.is_in(group)).collect();
         groups.sort_by_key(|group| (group.name.to_lowercase(), group.id.as_str()));
         groups
     }
@@ -141,7 +153,7 @@ impl Shell {
 
     fn no_groups(&self) -> NoGroups {
         let known: Vec<Option<&Server>> =
-            self.enabled_sources().filter(|source| is_jellyfin(source)).map(|source| self.circle.servers.get(&source.id)).collect();
+            self.group_sources().map(|source| self.circle.servers.get(&source.id)).collect();
         let all = |is: fn(&Server) -> bool| !known.is_empty() && known.iter().all(|server| server.is_some_and(is));
         match () {
             _ if all(|server| server.may_not) => NoGroups::MayNot,
@@ -154,7 +166,8 @@ impl Shell {
     pub(super) fn ask_for_groups(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let (now, looked_at) = (Instant::now(), self.company.open);
         let due: Vec<SourceConfig> = self
-            .enabled_sources()
+            .asked_sources()
+            .into_iter()
             .filter(|source| is_jellyfin(source) && self.circle.is_due(source, looked_at, now))
             .cloned()
             .collect();
@@ -257,7 +270,7 @@ impl Shell {
             self.leave_along(window, cx);
         }
         let on = self.current().and_then(|track| self.source(&track.source_id)).filter(|source| is_jellyfin(source));
-        let Some(source) = on.or_else(|| self.enabled_sources().find(|source| is_jellyfin(source))) else { return };
+        let Some(source) = on.or_else(|| self.shown_sources().find(|source| is_jellyfin(source))) else { return };
         let SourceKind::Jellyfin { username, .. } = &source.kind else { return };
         let (id, name) = (source.id.clone(), format!("{username}'s group"));
         let place = Duration::from_secs_f32(self.exact_position().max(0.));
@@ -552,14 +565,22 @@ impl Shell {
         }
         let (rev, at, source) = (member.it.rev(), member.it.at(), member.source_id.clone());
         let ids: Vec<String> = member.it.queue().iter().map(|entry| entry.song.clone()).collect();
-        self.queue = ids.iter().map(|id| self.shared_song(&source, id)).collect();
+        // While the group's source is not shown, its songs are not in the library.
+        let songs: Vec<Locator> = ids.iter().cloned().map(Locator::Jellyfin).collect();
+        let known = self.songs_out_of_sight(&source, &songs.iter().collect());
+        let as_known = |(id, song): (&String, &Locator)| {
+            known.get(song).cloned().unwrap_or_else(|| self.shared_song(&source, id))
+        };
+        self.queue = ids.iter().zip(&songs).map(as_known).collect();
         // None is on in an empty queue only, or for the moment of a change.
         self.position = at.unwrap_or(0);
         self.queue_rev += 1;
         if let Some(member) = &mut self.circle.member {
             member.shown = Some(rev);
         }
-        self.look_up(&source, ids, cx);
+        let unknown = ids.into_iter().zip(&songs).filter(|(_, song)| !known.contains_key(song));
+        let unknown = unknown.map(|(id, _)| id).collect();
+        self.look_up(&source, unknown, cx);
         self.plan_next(cx);
         cx.notify();
     }

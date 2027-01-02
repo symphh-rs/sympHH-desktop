@@ -2,8 +2,8 @@
 
 <h1 align="center">sympHH</h1>
 
-A Material-style desktop music player that plays from several sources at once:
-folders on your computer, Navidrome and other Subsonic servers, and Jellyfin.
+A Material-style desktop music player that plays from folders on your computer,
+Navidrome and other Subsonic servers, and Jellyfin, one at a time or together.
 Written in Rust with [GPUI](https://github.com/zed-industries/gpui) and
 [GPUI Kit](https://github.com/longbridge/gpui-kit).
 Its engine (sources, library, lyrics and sound) is in a repository of its own,
@@ -49,8 +49,10 @@ is untested and there is no macOS build yet.
 
 ## What it does
 
-- **One library from many sources.** Albums, artists and search span every
-  source you add. Covers are cached locally.
+- **One source at a time, or all together.** The title bar names the source
+  that is shown and switches to another, while the music goes on. With Multiple
+  sources on, albums, artists and search span every source you add. Covers are
+  cached locally.
 - **Playback** with a queue, shuffle, repeat, seeking and volume. The queue and
   your place in it come back after a restart. It plays MP3, AAC, FLAC, Vorbis,
   Opus and WAV.
@@ -189,8 +191,12 @@ Open **Sources** and choose **Add folder** or **Add server**.
   the music the song stops now and then to wait for more.
   The seek bar is fainter where the song is not here yet. A song you leave
   stays for up to ten minutes, so that going back to it need not start over.
-- The switch beside a source hides its songs everywhere, without removing it.
-  Likes and playlists come back with it when you switch it on again.
+- With two or more sources, one is shown at a time. Pick another by the name in
+  the title bar or on the Sources page; what plays goes on, and the queue stays.
+- **Multiple sources**, on the Sources page and in Settings under Library, shows
+  them together. The switch beside a source then hides its songs everywhere,
+  without removing it. Likes and playlists come back with it when you switch it
+  on again.
 - **Options** beside a Navidrome or other Subsonic server lists its libraries.
   Songs in one you switch off stay out of your tracks, albums, artists, search
   and shuffle, but the server's playlists still play them.
