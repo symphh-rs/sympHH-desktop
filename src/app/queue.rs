@@ -68,8 +68,11 @@ impl Shell {
     /// Make the song at this place the current one, as the queue goes on.
     pub(super) fn go_on_to(&mut self, next: usize) {
         let mut places = self.places();
-        places.go_on_to(next);
+        let asked = places.go_on_to(next);
         (self.position, self.asked) = (places.position, places.asked);
+        if let Some(song) = self.queue.get(next).filter(|_| asked) {
+            self.heard.asked_for(song.id);
+        }
     }
 
     /// The same for one that is put on by hand.

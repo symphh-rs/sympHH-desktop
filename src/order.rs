@@ -60,14 +60,22 @@ pub struct Heard {
     at: usize,
     /// Those that had their turn since all had.
     once: HashSet<Id>,
+    /// A song that Play next brings on. It has its turn and begins no round.
+    asked: Option<Id>,
 }
 
 impl Heard {
     /// How many songs back the way is known.
     const MOST: usize = 1000;
 
+    /// This song was asked for with Play next, and is about to be on.
+    pub fn asked_for(&mut self, id: Id) {
+        self.asked = Some(id);
+    }
+
     /// The song with this number is on now.
     pub fn began(&mut self, id: Id, queue: &[Id]) {
+        let asked = self.asked.take() == Some(id);
         if self.way.get(self.at) == Some(&id) {
             return;
         }
@@ -76,7 +84,7 @@ impl Heard {
             return;
         }
         // All had their turn, so a new round begins with this one.
-        if queue.iter().all(|id| self.once.contains(id)) {
+        if !asked && queue.iter().all(|id| self.once.contains(id)) {
             self.once.clear();
         }
         self.once.insert(id);
@@ -223,12 +231,14 @@ impl Places {
         self.next_up.is_some_and(|next| self.followers(order, true).contains(&next))
     }
 
-    /// The song at `next` has its turn.
-    pub fn go_on_to(&mut self, next: usize) {
+    /// The song at `next` has its turn. Gives whether it was asked for.
+    pub fn go_on_to(&mut self, next: usize) -> bool {
+        let asked = self.asked > 0 && next == self.position + 1;
         if next != self.position {
             self.asked = if next == self.position + 1 { self.asked.saturating_sub(1) } else { 0 };
             self.position = next;
         }
+        asked
     }
 
     /// The song at `position` is put on by hand. What was asked for was to
@@ -735,7 +745,9 @@ mod tests {
                 *rng ^= *rng << 17;
                 (*rng % below as u64) as usize
             })?;
-            self.places.go_on_to(next);
+            if self.places.go_on_to(next) {
+                self.heard.asked_for(self.playing());
+            }
             self.begins();
             Some(self.playing())
         }
@@ -770,6 +782,24 @@ mod tests {
         assert!(!again.contains(&first));
         // Without it songs come twice, and it never ends.
         assert_eq!(Played::new(100, false, Repeat::Off).rest().len(), 1000);
+    }
+
+    #[test]
+    fn a_heard_song_asked_for_at_the_end_begins_no_new_round() {
+        for auto in [true, false] {
+            let mut played = Played::new(10, true, Repeat::Off);
+            played.rest();
+            for n in [2, 5] {
+                let from = (played.places.position + n) % 10;
+                let asked = played.queue[from];
+                played.places.move_up(&mut played.queue, from);
+                assert_eq!(played.next(auto), Some(asked));
+            }
+            assert_eq!(played.next(true), None, "all were on");
+            // By hand it goes round, with all of them again.
+            assert!(played.next(false).is_some());
+            assert_eq!(played.rest().len(), 9);
+        }
     }
 
     #[test]
