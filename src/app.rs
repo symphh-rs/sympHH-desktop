@@ -1347,6 +1347,9 @@ pub struct Shell {
     reporter: Reporter,
     /// Who else listens, and who is listened along with.
     company: along::Company,
+    /// When the track that was put on is first heard, if the one before fades
+    /// out until then. Its server is told of it then.
+    sounds_at: Option<std::time::Instant>,
     /// When a server was last told something about the track that sounds.
     told: std::time::Instant,
     /// Stop when the current track ends, once.
@@ -1706,6 +1709,7 @@ impl Shell {
             listening: None,
             reporter: Reporter::start(),
             company: along::Company::default(),
+            sounds_at: None,
             told: std::time::Instant::now(),
             stop_after: false,
             sleep_at: None,
@@ -3910,6 +3914,13 @@ impl Shell {
     /// on this computer has no server, and no server is told anything while
     /// scrobbling is switched off.
     fn tell(&mut self, what: sources::PlayReport) {
+        // It first has to know that the track is on.
+        if self.sounds_at.take().is_some()
+            && !matches!(what, sources::PlayReport::Started { .. })
+            && let Some(started) = self.listening.as_ref().map(Listening::started)
+        {
+            self.tell(started);
+        }
         if !self.settings.scrobble {
             return;
         }
@@ -3953,12 +3964,14 @@ impl Shell {
         }
     }
 
-    /// The current track has started to sound, this far in: its server is told
-    /// that it is on.
-    fn track_started(&mut self, at: Duration) {
+    /// The current track has started, this far in: its server is told that it
+    /// is on, once it has been `silent` for as long as the one before fades out.
+    fn track_started(&mut self, at: Duration, silent: Duration) {
         let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default();
         self.listening = self.current().map(|track| Listening::begin(track, at, now.as_millis() as u64));
-        if let Some(what) = self.listening.as_ref().map(Listening::started) {
+        if !silent.is_zero() {
+            self.sounds_at = Some(std::time::Instant::now() + silent);
+        } else if let Some(what) = self.listening.as_ref().map(Listening::started) {
             self.tell(what);
         }
     }
@@ -3987,7 +4000,9 @@ impl Shell {
 
     /// The track that sounded is over: its server is told where it stopped.
     fn track_over(&mut self) {
-        if let Some(what) = self.listening.as_ref().map(Listening::over) {
+        // One that was never heard, its server knows nothing of.
+        let unheard = self.sounds_at.take().is_some();
+        if let Some(what) = self.listening.as_ref().filter(|_| !unheard).map(Listening::over) {
             self.tell(what);
         }
         self.listening = None;
@@ -4319,7 +4334,7 @@ impl Shell {
                 });
                 match taken_up {
                     Some(what) => self.tell(what),
-                    None => self.track_started(from),
+                    None => self.track_started(from, if blend == 0. { self.steps.still_fades() } else { Duration::ZERO }),
                 }
             }
             (Err(err), _) => {
@@ -4564,7 +4579,7 @@ impl Shell {
                 }
                 self.keep_hold(song);
                 self.playing = true;
-                self.track_started(Duration::ZERO);
+                self.track_started(Duration::ZERO, Duration::ZERO);
                 self.plan_next(cx);
                 self.publish_media();
                 // Its source may have been switched off once it was lined up.
@@ -4576,6 +4591,11 @@ impl Shell {
         let position = player.position();
         if let Some(what) = self.listening.as_mut().and_then(|listening| listening.reached(position)) {
             self.note_play();
+            self.tell(what);
+        }
+        if self.sounds_at.is_some_and(|at| std::time::Instant::now() >= at)
+            && let Some(what) = self.listening.as_ref().map(Listening::started)
+        {
             self.tell(what);
         }
         self.put_right();
@@ -4778,9 +4798,15 @@ impl Shell {
         let Some(player) = &self.player else { return };
         // Whether this pauses the track (true) or takes it up again (false).
         let mut paused = None;
+        // Where the song is then, or comes to stand: that is what is told.
+        let mut place = player.position();
         if self.playing {
             self.playing = false;
             paused = Some(true);
+            if fade && self.sounds_at.is_none() && !player.waiting() {
+                let secs = self.queue.get(self.position).map_or(0, |track| track.secs);
+                place = fades::stands_at(place, fades::until_down(self.own.fade_secs), self.speed(), secs);
+            }
             if fade {
                 // Dip the level, then pause once it is down.
                 player.fade_to(0., self.own.fade_secs);
@@ -4818,7 +4844,11 @@ impl Shell {
             self.playing = true;
             paused = Some(false);
         }
-        if let Some(what) = paused.and_then(|paused| Some(self.listening.as_ref()?.paused(paused))) {
+        let what = paused.zip(self.listening.as_mut()).map(|(paused, listening)| {
+            listening.moved_to(place);
+            listening.paused(paused)
+        });
+        if let Some(what) = what {
             self.tell(what);
         }
         self.publish_media();
