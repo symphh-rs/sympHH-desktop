@@ -123,7 +123,10 @@ impl Shell {
         let Some(undo) = self.undo.take() else { return };
         let same = undo.after.is_some() && self.queue.get(self.position).map(|entry| entry.id) == undo.after;
         // Its source may have been switched off since.
-        let taken: Vec<_> = undo.taken.into_iter().filter(|(_, track)| self.is_enabled(&track.source_id)).collect();
+        let stays = |(_, track): &(usize, Entry)| self.is_enabled(&track.source_id);
+        // Those asked for stood right behind the playing one, so they come first.
+        let asked = if same { undo.taken.iter().take(undo.asked).filter(|song| stays(song)).count() } else { 0 };
+        let taken: Vec<_> = undo.taken.into_iter().filter(stays).collect();
         let lined_up = self.next_up.filter(|_| self.gapless_queued);
         let extra: Vec<usize> = (self.position + 1..self.queue.len())
             .filter(|n| Some(*n) != lined_up && undo.filled.contains(&self.queue[*n].id))
@@ -132,7 +135,7 @@ impl Shell {
             for n in extra.into_iter().rev() {
                 places.take_out(queue, n);
             }
-            places.put_back(queue, taken, if same { undo.asked } else { 0 });
+            places.put_back(queue, taken, asked);
         });
         self.plan_next(cx);
         cx.notify();

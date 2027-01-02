@@ -292,13 +292,22 @@ impl Places {
         taken
     }
 
-    /// Put songs back that had these places, which go up. `asked`: how many of
-    /// them were asked for, to follow the song that is on.
+    /// Put songs back that had these places, which go up. The first `asked` of
+    /// them were asked for, to follow the song that is on. They are so again
+    /// where no song stands between that was not, as those asked for are the
+    /// ones right behind the playing one.
     pub fn put_back<T>(&mut self, queue: &mut Vec<T>, songs: Vec<(usize, T)>, asked: usize) {
-        for (at, song) in songs {
-            self.put_in(queue, at.min(queue.len()), song);
+        for (n, (at, song)) in songs.into_iter().enumerate() {
+            let at = at.min(queue.len());
+            if let Some(behind) = at.checked_sub(self.position + 1) {
+                self.asked = match n < asked {
+                    true if behind <= self.asked => self.asked + 1,
+                    true => self.asked,
+                    false => self.asked.min(behind),
+                };
+            }
+            self.put_in(queue, at, song);
         }
-        self.asked += asked;
     }
 
     /// Put a song in at this place, in front of the playing one where that is
@@ -660,6 +669,34 @@ mod tests {
             places.put_back(&mut songs, taken, 0);
             assert_eq!(told(&places, &songs), ("abcde".into(), now, None, 0));
         }
+    }
+
+    #[test]
+    fn only_what_was_asked_for_is_so_again_once_it_is_put_back() {
+        let asked_for = || {
+            let (mut places, mut songs) = queue("abcd", 'a', None);
+            places.play_next(&mut songs, vec!['x', 'y']);
+            (places, songs)
+        };
+        // The second of two is taken out. Another song and the first one again
+        // are put on by hand, which ends what was asked for.
+        let (mut places, mut songs) = asked_for();
+        let taken = vec![(2, places.take_out(&mut songs, 2))];
+        places.jump_to(3);
+        places.jump_to(0);
+        places.put_back(&mut songs, taken, 1);
+        assert_eq!(told(&places, &songs), ("axybcd".into(), 'a', None, 0), "x is not, and y stands behind it");
+        // With nothing of that in between both are.
+        let (mut places, mut songs) = asked_for();
+        let taken = vec![(1, places.take_out(&mut songs, 1))];
+        places.put_back(&mut songs, taken, 1);
+        assert_eq!(told(&places, &songs), ("axybcd".into(), 'a', None, 2));
+        // All was cleared, and another asked for since: it comes behind the rest.
+        let (mut places, mut songs) = asked_for();
+        let taken = places.clear(&mut songs, None);
+        places.play_next(&mut songs, vec!['z']);
+        places.put_back(&mut songs, taken, 2);
+        assert_eq!(told(&places, &songs), ("axybcdz".into(), 'a', None, 2), "b was not asked for");
     }
 
     /// A queue that is played under shuffle, with a repeatable stand-in for
