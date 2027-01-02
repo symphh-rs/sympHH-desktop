@@ -1,0 +1,142 @@
+# Builds sympHH from the branch bleeding-edge for Linux, macOS and Windows, to try
+# it before it goes to main. Makes no release: the files are at the bottom of the
+# run's page under "Artifacts", for two weeks. The steps are those of release.yml.
+name: Bleeding edge
+
+on:
+  push:
+    branches: [bleeding-edge]
+
+permissions:
+  contents: read
+
+# A newer push stops the build of an older one.
+concurrency:
+  group: bleeding-edge
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  # Stands in the names of the files.
+  TAG: bleeding-edge
+
+jobs:
+  build:
+    name: Build for ${{ matrix.name }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    strategy:
+      # One system failing to build should not hold back the others.
+      fail-fast: false
+      matrix:
+        include:
+          - name: linux-x86_64
+            os: ubuntu-22.04
+          - name: macos-arm64
+            os: macos-26
+          - name: windows-x86_64
+            os: windows-latest
+    steps:
+      - uses: actions/checkout@v5
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Read the version
+        shell: bash
+        run: echo "VERSION=$(grep -m1 '^version = ' Cargo.toml | cut -d'"' -f2)" >> "$GITHUB_ENV"
+
+      - name: Install what the Linux build needs
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            pkg-config libasound2-dev libxcb1-dev libxkbcommon-dev \
+            libxkbcommon-x11-dev libwayland-dev libfontconfig1-dev \
+            libvulkan-dev libdbus-1-dev libssl-dev
+
+      - name: Build
+        run: cargo build --release --locked
+
+      - name: Package for Linux
+        if: runner.os == 'Linux'
+        run: |
+          mkdir dist
+          strip target/release/symphh
+          # The bare program, for self-update.
+          cp target/release/symphh "dist/symphh-${{ matrix.name }}"
+          # The installer: the program, its icons and menu entry, and install.sh.
+          dir="symphh-${TAG#v}-${{ matrix.name }}"
+          mkdir -p "$dir/icons"
+          cp target/release/symphh LICENSE README.md "$dir/"
+          cp packaging/linux/install.sh packaging/linux/symphh.desktop "$dir/"
+          # Every size up to 512; the 1024 one is for macOS.
+          cp assets/symphh.svg assets/symphh-??.png assets/symphh-???.png "$dir/icons/"
+          tar -czf "dist/$dir.tar.gz" "$dir"
+
+      - name: Package for macOS
+        if: runner.os == 'macOS'
+        run: |
+          mkdir dist
+          strip target/release/symphh
+          cp target/release/symphh "dist/symphh-${{ matrix.name }}"
+          # The application bundle.
+          app="stage/sympHH.app"
+          mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
+          cp target/release/symphh "$app/Contents/MacOS/symphh"
+          sed "s/@VERSION@/$VERSION/g" packaging/macos/Info.plist > "$app/Contents/Info.plist"
+          # The icon, in the sizes macOS wants. Tags before 0.0.5 lack some of
+          # the drawings; theirs are scaled down from the largest they have.
+          set="symphh.iconset"
+          mkdir "$set"
+          icon() {
+            if [ -f "assets/symphh-$1.png" ]; then
+              cp "assets/symphh-$1.png" "$set/$2.png"
+            elif [ "$1" -le 512 ]; then
+              sips -z "$1" "$1" assets/symphh-512.png --out "$set/$2.png" >/dev/null
+            fi
+          }
+          for size in 16 32 128 256 512; do
+            icon "$size" "icon_${size}x${size}"
+            icon $((size * 2)) "icon_${size}x${size}@2x"
+          done
+          iconutil -c icns "$set" -o "$app/Contents/Resources/symphh.icns"
+          # Not signed with a developer certificate; an ad-hoc signature lets it run.
+          codesign --force --deep --sign - "$app"
+          ln -s /Applications stage/Applications
+          # An explicit size: left to guess, hdiutil makes the image too small
+          # and fails with "No space left on device".
+          hdiutil create -volname sympHH -srcfolder stage -ov -format UDZO -fs HFS+ -size 400m \
+            "dist/symphh-${TAG#v}-${{ matrix.name }}.dmg"
+
+      # The icon is compiled in together with these. Tags before 0.0.5 have neither.
+      - name: Check what Windows shows for the program
+        if: runner.os == 'Windows' && hashFiles('packaging/windows/symphh.rc') != ''
+        shell: pwsh
+        run: |
+          $info = (Get-Item target\release\symphh.exe).VersionInfo
+          $info | Format-List FileDescription, ProductName, CompanyName, FileVersion, ProductVersion, OriginalFilename, InternalName
+          if ($info.FileDescription -ne 'sympHH' -or $info.ProductVersion -ne $env:VERSION) {
+            throw "symphh.exe calls itself '$($info.FileDescription)' $($info.ProductVersion), not sympHH $env:VERSION"
+          }
+
+      - name: Package for Windows
+        if: runner.os == 'Windows'
+        shell: bash
+        run: |
+          mkdir dist
+          cp target/release/symphh.exe "dist/symphh-${{ matrix.name }}.exe"
+          # Inno Setup comes with the runner; the script writes into dist/.
+          iscc "//DAppVersion=$VERSION" 'packaging\windows\symphh.iss'
+          if [ "$TAG" = latest ]; then
+            mv "dist/symphh-$VERSION-${{ matrix.name }}-setup.exe" "dist/symphh-latest-${{ matrix.name }}-setup.exe"
+          fi
+
+      - name: Keep the files
+        uses: actions/upload-artifact@v7
+        with:
+          name: symphh-bleeding-edge-${{ matrix.name }}
+          path: dist/
+          if-no-files-found: error
+          retention-days: 14
