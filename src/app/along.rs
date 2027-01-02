@@ -24,6 +24,9 @@ const OUT_OF_REACH: Duration = Duration::from_secs(60);
 /// Somebody this few seconds from one's own place in the same song listens
 /// along: a pause or a skip of one's own takes them a moment.
 const WITH_ME: f32 = 2.5;
+/// Somebody who is this little into a song that was as good as over here has
+/// it on once more. It takes no longer to hear of that.
+const JUST_BEGUN: Duration = Duration::from_secs(10);
 
 #[derive(Default)]
 pub(super) struct Company {
@@ -159,6 +162,16 @@ fn one_each<'a>(listeners: impl Iterator<Item = &'a Listener>) -> Vec<&'a Listen
     all.sort_by_key(|l| (l.user.to_lowercase(), l.user.as_str(), l.source_id.as_str(), l.paused));
     all.dedup_by(|next, kept| same_person(next, kept));
     all
+}
+
+/// Whether they have gone on from a song: to another, or to the same one again
+/// where they have it on repeat.
+fn is_their_next(step: &Step) -> bool {
+    match step {
+        Step::Start => true,
+        Step::Seek(to) => *to < JUST_BEGUN,
+        _ => false,
+    }
 }
 
 /// What the interface shows of somebody.
@@ -419,11 +432,15 @@ impl Shell {
         let last = self.stops_here() && self.playing && ends;
         let left_off = self.is_left_off();
         let Some(following) = &mut self.company.following else { return };
-        match following.along.step(&here, Instant::now()) {
+        let step = following.along.step(&here, Instant::now());
+        // They were a moment ahead: this was to be the last song here.
+        if last && is_their_next(&step) {
+            self.song_over_along(cx);
+            return;
+        }
+        match step {
             Step::Keep => {}
             Step::Show => self.show_theirs(cx),
-            // They were a moment ahead: this was to be the last song here.
-            Step::Start if last => self.song_over_along(cx),
             // The same song, whose output was gone: it is still listened to.
             Step::Start if left_off && here.song.as_ref() == Some(&following.along.theirs().track.key()) => {
                 self.take_up(cx);
@@ -777,7 +794,7 @@ mod tests {
     // Not `super::*`: GPUI has a `test` attribute of its own.
     use super::{
         Along, Asking, Company, Duration, Entry, Following, Heard, Here, Instant, Kept, Listener, Sound, SourceConfig, SourceKind,
-        Step, Track, one_each,
+        Step, Track, is_their_next, one_each,
     };
 
     fn on(source: &str, user: &str, player: &str, paused: bool) -> Listener {
@@ -867,6 +884,23 @@ mod tests {
             ..home.clone()
         };
         assert!(company.is_due(&moved, now));
+    }
+
+    #[test]
+    fn a_song_they_have_on_repeat_ends_here_too() {
+        let secs = Duration::from_secs_f32;
+        let start = Instant::now();
+        let sam = |at: f32, seen: Instant| Listener { at: secs(at), seen, ..on("home", "sam", "web", false) };
+        let mut along = Along::with(sam(195., start), start);
+        let here = |at: f32| Here { song: Some(sam(0., start).track.key()), at: secs(at), sound: Sound::Playing };
+        assert!(!is_their_next(&along.step(&here(195.), start)));
+        // It begins again there while its last seconds are on here.
+        along.hear(&[sam(0.6, start + secs(4.))]);
+        let step = along.step(&here(199.), start + secs(4.));
+        assert_eq!(step, Step::Seek(secs(0.6)));
+        assert!(is_their_next(&step) && is_their_next(&Step::Start));
+        assert!(!is_their_next(&Step::Seek(secs(120.))), "they only went to another place in it");
+        assert!(!is_their_next(&Step::Pause));
     }
 
     #[test]
