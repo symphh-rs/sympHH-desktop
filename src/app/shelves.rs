@@ -19,6 +19,10 @@ pub(super) struct Shelves {
     /// When each was last read, in this run or before, in seconds since 1970.
     at: HashMap<String, i64>,
     again: HashMap<String, Again>,
+    /// Those whose list from before is being loaded. It is not written over
+    /// until then: it may know songs of playlists that the server does not tell
+    /// of by itself.
+    loading: HashSet<String>,
 }
 
 /// A source that could not be read.
@@ -41,6 +45,11 @@ impl Shelves {
     /// Whether the source was read in this run, and is not only known from before.
     pub(super) fn is_read(&self, id: &str) -> bool {
         self.read.contains(id)
+    }
+
+    /// Whether what is known of the source now is to be written down.
+    fn may_be_kept(&self, id: &str) -> bool {
+        self.is_read(id) && !self.loading.contains(id)
     }
 
     /// What came of reading a source. When that failed, the songs it had stay.
@@ -95,6 +104,7 @@ impl Shelves {
         self.artists.remove(id);
         self.at.remove(id);
         self.again.remove(id);
+        self.loading.remove(id);
     }
 
     /// What is said of a source that could not be read and has songs all the same.
@@ -150,6 +160,24 @@ impl ServerPlaylists {
         }
         this
     }
+
+    /// Take over what was known before of playlists that the server has told of
+    /// meanwhile: the songs of those that have not been opened in this run. Of
+    /// a server that could not be asked, the playlists as well.
+    fn add_kept(&mut self, kept: Vec<KeptPlaylist>) {
+        let unknown = self.error.is_some() && self.lists.is_empty();
+        for KeptPlaylist { info, tracks } in kept {
+            if !unknown && !self.lists.iter().any(|list| list.id == info.id) {
+                continue;
+            }
+            if let Some(tracks) = tracks {
+                self.songs.entry(info.id.clone()).or_insert(tracks);
+            }
+            if unknown {
+                self.lists.push(info);
+            }
+        }
+    }
 }
 
 impl Shell {
@@ -157,26 +185,39 @@ impl Shell {
     /// been read again.
     pub(super) fn take_from_shelves(&mut self, sources: Vec<SourceConfig>, window: &mut Window, cx: &mut Context<Self>) {
         let Some(folder) = folder() else { return };
+        let ids: Vec<String> = sources.iter().map(|source| source.id.clone()).collect();
+        self.shelves.loading.extend(ids.iter().cloned());
         let loading = cx.background_executor().spawn(async move { load(&folder, sources) });
         cx.spawn_in(window, async move |this, cx| {
             let loaded = loading.await;
             this.update_in(cx, |this, window, cx| {
                 let mut new = false;
+                for id in &ids {
+                    this.shelves.loading.remove(id);
+                }
                 for (source, shelf) in loaded {
                     // It may have been changed meanwhile.
-                    if this.source(&source.id) != Some(&source)
-                        || !this.shelves.put_out(&source.id, shelf.read_at, shelf.tracks, &mut this.synced)
-                    {
+                    if this.source(&source.id) != Some(&source) {
                         continue;
                     }
-                    new = true;
+                    // Or read already, faster than this.
+                    new |= this.shelves.put_out(&source.id, shelf.read_at, shelf.tracks, &mut this.synced);
                     this.artist_pictures.entry(source.id.clone()).or_insert(shelf.artists);
-                    this.server_playlists.entry(source.id).or_insert_with(|| ServerPlaylists::from_kept(shelf.playlists));
+                    match this.server_playlists.get_mut(&source.id) {
+                        Some(playlists) => playlists.add_kept(shelf.playlists),
+                        None => _ = this.server_playlists.insert(source.id, ServerPlaylists::from_kept(shelf.playlists)),
+                    }
+                }
+                for id in &ids {
+                    this.keep_shelf(id, cx);
                 }
                 if new {
                     this.rebuild(cx);
                     // Covers are looked for online once the servers were asked.
                     this.cover_epoch += 1;
+                } else {
+                    this.show_artist_pictures(cx);
+                    cx.notify();
                 }
                 this.open_page_waiting(window, cx);
             })
@@ -187,7 +228,7 @@ impl Shell {
 
     /// Write down what is known of a source that was read in this run.
     pub(super) fn keep_shelf(&self, id: &str, cx: &mut Context<Self>) {
-        let (Some(folder), Some(tracks)) = (folder(), self.synced.get(id).filter(|_| self.shelves.is_read(id))) else { return };
+        let (Some(folder), Some(tracks)) = (folder(), self.synced.get(id).filter(|_| self.shelves.may_be_kept(id))) else { return };
         let shelf = Shelf {
             read_at: self.shelves.at.get(id).copied().unwrap_or(0),
             tracks: tracks.clone(),
@@ -324,6 +365,37 @@ mod tests {
         let read = ServerPlaylists::from_kept(kept.clone());
         assert_eq!((read.lists.len(), read.songs.len()), (2, 1), "one was never opened");
         assert_eq!(read.kept(), kept);
+    }
+
+    #[test]
+    fn a_list_from_before_is_not_written_over_until_it_is_loaded() {
+        let (mut shelves, mut synced) = (Shelves::default(), HashMap::new());
+        shelves.loading.insert("home".into());
+        shelves.answered("home", Ok(songs(2)), &mut synced, (9000, Instant::now()));
+        assert!(shelves.is_read("home") && !shelves.may_be_kept("home"), "the server was faster");
+        shelves.loading.remove("home");
+        assert!(shelves.may_be_kept("home"));
+        assert!(!Shelves::default().may_be_kept("home"), "never read");
+    }
+
+    #[test]
+    fn songs_of_playlists_are_taken_over_also_when_the_server_was_faster() {
+        let info = |id: &str| PlaylistInfo { id: id.into(), name: id.to_uppercase(), songs: 1, smart: false };
+        let key = |n: &str| vec![TrackKey { source_id: "home".into(), locator: Locator::Subsonic(n.into()) }];
+        let kept = ["a", "b", "gone"].map(|id| KeptPlaylist { info: info(id), tracks: Some(key("old")) }).to_vec();
+        let mut told = ServerPlaylists::default();
+        told.list_answered(Ok(vec![info("b"), info("a"), info("new")]));
+        told.songs.insert("b".into(), key("now"));
+        told.add_kept(kept.clone());
+        let ids: Vec<_> = told.lists.iter().map(|list| list.id.as_str()).collect();
+        assert_eq!(ids, ["b", "a", "new"], "as the server has them");
+        let of = |id: &str| told.songs.get(id).cloned();
+        assert_eq!([of("a"), of("b"), of("new"), of("gone")], [Some(key("old")), Some(key("now")), None, None]);
+        // The server could not be asked: what was known stands.
+        let mut failed = ServerPlaylists::default();
+        failed.list_answered(Err(anyhow::anyhow!("no answer")));
+        failed.add_kept(kept.clone());
+        assert_eq!((failed.kept(), failed.error.is_some()), (kept, true));
     }
 
     #[test]
