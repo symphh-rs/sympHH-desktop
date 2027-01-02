@@ -44,7 +44,10 @@ impl WindowPlace {
             let both = screens[*n].intersect(&wanted).size.map(f32::from);
             (both.width >= SEEN && both.height >= SEEN).then_some((*n, both.width * both.height))
         };
-        let there = (0..screens.len()).filter_map(|n| on(&n)).max_by(|a, b| a.1.total_cmp(&b.1)).map(|(n, _)| n);
+        // macOS counts on each screen from its own corner, so the window seems to
+        // be on all of them: then it is the main one.
+        let most = |a: &(usize, f32), b: &(usize, f32)| a.1.total_cmp(&b.1).then((a.0 == main).cmp(&(b.0 == main)));
+        let there = (0..screens.len()).filter_map(|n| on(&n)).max_by(most).map(|(n, _)| n);
         let Some(screen) = there.or(Some(main)).filter(|n| *n < screens.len()) else {
             return (Bounds::new(point(px(0.), px(0.)), wanted.size), None);
         };
@@ -191,6 +194,14 @@ mod tests {
         assert_eq!(place(-300., 100., 1200., 800.).opens_at(&screens, 1).1, Some(0));
         // On none, it is in the middle of the main one.
         assert_eq!(place(-9000., 0., 1000., 640.).opens_at(&screens, 1), (at(-1780., 0., 1000., 640.), Some(1)));
+    }
+
+    #[test]
+    fn on_several_screens_at_once_it_is_on_the_main_one() {
+        let screens = [at(0., 25., 1440., 875.), at(0., 25., 2560., 1415.), at(0., 25., 1920., 1055.)];
+        for main in 0..3 {
+            assert_eq!(place(100., 60., 1200., 800.).opens_at(&screens, main), (at(100., 60., 1200., 800.), Some(main)));
+        }
     }
 
     #[test]
