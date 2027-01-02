@@ -21,6 +21,8 @@ pub(super) struct Undo {
     /// How many of them were asked for with Play next, to follow this song.
     asked: usize,
     after: Option<Id>,
+    /// What was left in the queue.
+    known: Vec<Id>,
     /// Songs of the library that were put in their place, as the queue would
     /// have ended.
     filled: Vec<Id>,
@@ -81,7 +83,7 @@ impl Shell {
         self.rearrange(|places, queue| taken = take(places, queue));
         if !taken.is_empty() {
             let asked = asked - self.asked;
-            self.undo = Some(Undo { taken, asked, after, filled: Vec::new(), until: Instant::now() + UNDO_FOR });
+            self.undo = Some(Undo { taken, asked, after, known: order::ids(&self.queue), filled: Vec::new(), until: Instant::now() + UNDO_FOR });
         }
         self.plan_next(cx);
         cx.notify();
@@ -126,7 +128,7 @@ impl Shell {
         let stays = |(_, track): &(usize, Entry)| self.is_enabled(&track.source_id);
         // Those asked for stood right behind the playing one, so they come first.
         let asked = if same { undo.taken.iter().take(undo.asked).filter(|song| stays(song)).count() } else { 0 };
-        let taken: Vec<_> = undo.taken.into_iter().filter(stays).collect();
+        let mut taken: Vec<_> = undo.taken.into_iter().filter(stays).collect();
         let lined_up = self.next_up.filter(|_| self.gapless_queued);
         let extra: Vec<usize> = (self.position + 1..self.queue.len())
             .filter(|n| Some(*n) != lined_up && undo.filled.contains(&self.queue[*n].id))
@@ -134,6 +136,9 @@ impl Shell {
         self.rearrange(|places, queue| {
             for n in extra.into_iter().rev() {
                 places.take_out(queue, n);
+            }
+            if let Some(after) = undo.after {
+                places.leave_room(&order::ids(queue), after, &undo.known, &mut taken);
             }
             places.put_back(queue, taken, asked);
         });
@@ -324,7 +329,7 @@ mod tests {
         .unwrap();
         let said = |many: usize| {
             let taken = (0..many).map(|n| (n, song.clone().into())).collect();
-            Undo { taken, asked: 0, after: None, filled: Vec::new(), until: Instant::now() }.said()
+            Undo { taken, asked: 0, after: None, known: Vec::new(), filled: Vec::new(), until: Instant::now() }.said()
         };
         assert_eq!([said(1), said(2)], ["Removed “Alone”", "Removed 2 tracks"]);
     }
