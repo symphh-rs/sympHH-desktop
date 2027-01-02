@@ -156,7 +156,7 @@ impl Shell {
     /// of it is wanted.
     pub(super) fn remember_window(&mut self, window: &Window) {
         let stands = Stands::now(window.window_bounds(), window.is_fullscreen());
-        let moved = self.follower.look(stands, self.own.window);
+        let moved = self.follower.look(stands, window.bounds().size, self.own.window);
         self.remember(moved);
     }
 

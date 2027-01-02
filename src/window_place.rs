@@ -95,23 +95,30 @@ pub struct Follower {
     /// little to the side, or its screen may be away only for today.
     opened: Option<Stands>,
     settled: bool,
-    /// What it was as it last filled the screen. X11 says of a window that is
-    /// minimised then that it is not maximised.
-    filled: Option<Bounds<Pixels>>,
+    /// How large it was drawn as it last filled the screen. X11 and Windows say
+    /// of one that is minimised then that it is not maximised, and only this
+    /// tells it from one that was made smaller again.
+    filled: Option<Size<Pixels>>,
 }
 
 impl Follower {
     /// Looks are half a second apart, so that is one second.
     const STILL: u32 = 2;
 
-    /// One look at the window. Gives the place to remember in place of the
-    /// one that is `known`, if it is another.
-    pub fn look(&mut self, stands: Stands, known: Option<WindowPlace>) -> Option<WindowPlace> {
-        if let Stands::Maximised(bounds) = stands {
-            self.filled = Some(bounds);
+    /// One look at the window, which is `drawn` this large. Gives the place to
+    /// remember in place of the one that is `known`, if it is another.
+    pub fn look(&mut self, stands: Stands, drawn: Size<Pixels>, known: Option<WindowPlace>) -> Option<WindowPlace> {
+        if matches!(stands, Stands::Free(_)) && self.filled == Some(drawn) {
+            return None;
         }
         self.still = if self.last == Some(stands) { self.still + 1 } else { 0 };
         self.last = Some(stands);
+        match stands {
+            // Not on the first look, which may fall in the middle of a change.
+            Stands::Maximised(_) if self.still > 0 => self.filled = Some(drawn),
+            Stands::Free(_) => self.filled = None,
+            _ => {}
+        }
         if self.still < Self::STILL || stands == Stands::FullScreen {
             return None;
         }
@@ -130,7 +137,6 @@ impl Follower {
         self.opened = None;
         let place = match stands {
             Stands::FullScreen => return None,
-            Stands::Free(bounds) if self.filled == Some(bounds) => return None,
             Stands::Free(bounds) => WindowPlace::of(bounds, false),
             Stands::Maximised(bounds) => {
                 let usual = || WindowPlace::of(Bounds::centered_at(bounds.center(), USUAL.min(&bounds.size)), true);
@@ -209,9 +215,18 @@ mod tests {
         assert_eq!(place(9000., 70., 1300., 900.).opens_at(&one, 7), (at(0., 0., 1300., 900.), None));
     }
 
+    /// A look at a window that is drawn as large as is said of it.
+    fn look(follower: &mut Follower, stands: Stands, known: Option<WindowPlace>) -> Option<WindowPlace> {
+        let drawn = match stands {
+            Stands::Free(bounds) | Stands::Maximised(bounds) => bounds.size,
+            Stands::FullScreen => size(px(1920.), px(1080.)),
+        };
+        follower.look(stands, drawn, known)
+    }
+
     /// Three looks, in which the window stands still.
     fn stays(follower: &mut Follower, stands: Stands, known: Option<WindowPlace>) -> [Option<WindowPlace>; 3] {
-        [(); 3].map(|()| follower.look(stands, known))
+        [(); 3].map(|()| look(follower, stands, known))
     }
 
     #[test]
@@ -219,12 +234,12 @@ mod tests {
         let mut follower = Follower::default();
         let here = place(10., 20., 1000., 700.);
         for x in 0..9 {
-            assert_eq!(follower.look(Stands::Free(at(x as f32, 20., 1000., 700.)), None), None, "it is being moved");
+            assert_eq!(look(&mut follower, Stands::Free(at(x as f32, 20., 1000., 700.)), None), None, "it is being moved");
         }
         assert_eq!(stays(&mut follower, Stands::Free(at(10., 20., 1000., 700.)), None), [None, None, Some(here)]);
-        assert_eq!(follower.look(Stands::Free(at(10., 20., 1000., 700.)), Some(here)), None, "once");
+        assert_eq!(look(&mut follower, Stands::Free(at(10., 20., 1000., 700.)), Some(here)), None, "once");
         // Closed just after it was moved.
-        assert_eq!(follower.look(Stands::Free(at(50., 20., 1000., 700.)), Some(here)), None);
+        assert_eq!(look(&mut follower, Stands::Free(at(50., 20., 1000., 700.)), Some(here)), None);
         assert_eq!(follower.found(Some(here)), Some(place(50., 20., 1000., 700.)));
     }
 
@@ -246,13 +261,34 @@ mod tests {
         assert_eq!(Stands::now(WindowBounds::Windowed(screen), true), Stands::FullScreen);
     }
 
+    /// Wayland and Windows give the size a window has otherwise while it fills
+    /// the screen, so that it is no other once it is made smaller again.
+    #[test]
+    fn a_window_that_no_longer_fills_the_screen_is_remembered_so() {
+        let (own, small, full) = (at(10., 20., 1000., 700.), size(px(1000.), px(700.)), size(px(1920.), px(1080.)));
+        let here = place(10., 20., 1000., 700.);
+        let filled = Some(WindowPlace { maximised: true, ..here });
+        let thrice = |follower: &mut Follower, stands, drawn, known| [(); 3].map(|()| follower.look(stands, drawn, known))[2];
+        let mut follower = Follower::default();
+        assert_eq!(thrice(&mut follower, Stands::Free(own), small, None), Some(here));
+        assert_eq!(thrice(&mut follower, Stands::Maximised(own), full, Some(here)), filled);
+        // Minimised on Windows, it is still drawn for the whole screen.
+        assert_eq!(thrice(&mut follower, Stands::Free(own), full, filled), None);
+        assert_eq!(follower.found(filled), None, "closed like that");
+        assert_eq!(thrice(&mut follower, Stands::Free(own), small, filled), Some(here));
+        // The same when it opened filling the screen.
+        let mut follower = Follower::default();
+        assert_eq!(thrice(&mut follower, Stands::Maximised(own), full, filled), None);
+        assert_eq!(thrice(&mut follower, Stands::Free(own), small, filled), Some(here));
+    }
+
     #[test]
     fn a_window_that_is_left_where_it_opened_keeps_its_place() {
         let known = Some(place(5000., 20., 1000., 700.));
         let mut follower = Follower::default();
         // Its screen is not there today, so it is in the middle of another.
         let opened = Stands::Free(at(460., 190., 1000., 700.));
-        assert_eq!(follower.look(opened, known), None);
+        assert_eq!(look(&mut follower, opened, known), None);
         assert_eq!(follower.found(known), None, "closed at once");
         assert_eq!(stays(&mut follower, opened, known), [None; 3]);
         assert_eq!(follower.found(known), None);
@@ -262,6 +298,6 @@ mod tests {
         let mut follower = Follower::default();
         stays(&mut follower, opened, known);
         follower.begin();
-        assert_eq!(follower.look(opened, None), Some(place(460., 190., 1000., 700.)));
+        assert_eq!(look(&mut follower, opened, None), Some(place(460., 190., 1000., 700.)));
     }
 }
