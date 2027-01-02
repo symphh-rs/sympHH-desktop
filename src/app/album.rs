@@ -27,16 +27,6 @@ fn lines(discs: &[u32]) -> Vec<Line> {
     lines
 }
 
-/// The year most songs of an album have, and the later one of two that as
-/// many have.
-fn year(songs: impl Iterator<Item = Option<u32>>) -> Option<u32> {
-    let mut many: HashMap<u32, usize> = HashMap::new();
-    for year in songs.flatten().filter(|year| *year > 0) {
-        *many.entry(year).or_default() += 1;
-    }
-    many.into_iter().max_by_key(|(year, songs)| (*songs, *year)).map(|(year, _)| year)
-}
-
 /// What an album's line says after the artist.
 fn detail(year: Option<u32>, songs: usize, secs: u32) -> String {
     let year = year.map(|year| format!("{year} · ")).unwrap_or_default();
@@ -112,7 +102,7 @@ impl Shell {
         let tracks = Rc::new(album.tracks.clone());
         let songs = || tracks.iter().map(|&i| &self.library.tracks[i]);
         let total: u32 = songs().map(|track| track.secs).sum();
-        let detail = detail(year(songs().map(|track| track.year)), tracks.len(), total);
+        let detail = detail(album.year, tracks.len(), total);
         let discs: Vec<u32> = songs().map(|track| track.disc).collect();
         let rows: Vec<_> = lines(&discs)
             .into_iter()
@@ -174,7 +164,7 @@ impl Shell {
 
 #[cfg(test)]
 mod tests {
-    use super::{Line, detail, lines, year};
+    use super::{Line, detail, lines};
 
     #[test]
     fn an_album_of_several_discs_has_a_heading_for_each() {
@@ -197,12 +187,7 @@ mod tests {
     }
 
     #[test]
-    fn an_album_has_the_year_most_of_its_songs_have() {
-        let of = |years: &[u32]| year(years.iter().map(|year| Some(*year)));
-        assert_eq!(of(&[2001, 2001, 2019]), Some(2001));
-        assert_eq!(of(&[2001, 2019]), Some(2019));
-        assert_eq!(year([None, Some(1999), None].into_iter()), Some(1999));
-        assert_eq!((of(&[0, 0, 1999]), of(&[0]), of(&[])), (Some(1999), None, None));
+    fn an_albums_line_names_its_year_where_it_has_one() {
         assert_eq!(detail(Some(1999), 12, 2700), "1999 · 12 tracks · 45:00");
         assert_eq!(detail(None, 1, 60), "1 track · 1:00");
     }
